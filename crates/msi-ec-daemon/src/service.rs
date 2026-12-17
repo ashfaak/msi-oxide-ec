@@ -1,0 +1,400 @@
+//! Windows Service integration: SCM dispatcher, control handler, power /
+//! session notifications, and `install` / `uninstall`.
+//!
+//! # Event flow
+//!
+//! The SCM calls our control handler on its own thread. The handler only
+//! translates controls into [`ServiceEvent`]s on an `mpsc` channel; the
+//! service main thread owns the [`DaemonRuntime`] and consumes the channel.
+//!
+//! # Power setting notifications
+//!
+//! Registered with `RegisterPowerSettingNotification(status_handle, guid,
+//! DEVICE_NOTIFY_SERVICE_HANDLE)` *after* the service reports `Running` with
+//! `POWER_EVENT` accepted, because Windows sends each setting's current value
+//! right after registration and the SCM drops events a service does not
+//! accept yet.
+//!
+//! * `GUID_CONSOLE_DISPLAY_STATE`: display on / off / dimmed (S0ix entry/exit).
+//! * `GUID_LIDSWITCH_STATE_CHANGE`: lid open / closed.
+//! * `GUID_SESSION_USER_PRESENCE`: registered as specified, but Windows
+//!   delivers it only to interactive sessions, and `windows-service` 0.8
+//!   cannot decode it, so in Session 0 it never reaches the handler.
+//! * `GUID_GLOBAL_USER_PRESENCE`: the Session-0 counterpart (combined user
+//!   presence across sessions); this is what actually drives `UserPresent`.
+
+use std::ffi::OsString;
+use std::os::windows::io::AsRawHandle;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use msi_ec_core::MsiAcpiBackend;
+use tracing::{debug, error, info, warn};
+use windows::core::GUID;
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Power::{
+    RegisterPowerSettingNotification, UnregisterPowerSettingNotification, HPOWERNOTIFY,
+};
+use windows::Win32::System::SystemServices::{
+    GUID_CONSOLE_DISPLAY_STATE, GUID_GLOBAL_USER_PRESENCE, GUID_LIDSWITCH_STATE_CHANGE,
+    GUID_SESSION_USER_PRESENCE,
+};
+use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_SERVICE_HANDLE;
+use windows_service::service::{
+    DisplayState, LidSwitchStateChange, PowerBroadcastSetting, PowerEventParam, ServiceAccess,
+    ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+    ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
+    ServiceState, ServiceStatus, ServiceType, SessionChangeReason, UserStatus,
+};
+use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_service::{define_windows_service, service_dispatcher};
+
+use crate::runtime::{DaemonRuntime, PresenceEvent, RuntimeOptions};
+use crate::telemetry::NativeSensors;
+
+/// SCM service name.
+pub const SERVICE_NAME: &str = "msi-oxide-ec";
+/// SCM display name.
+pub const SERVICE_DISPLAY_NAME: &str = "MSI Oxide EC Daemon";
+/// SCM description.
+pub const SERVICE_DESCRIPTION: &str =
+    "Driver-free fan, Shift and Cooler Boost control for MSI laptops (msi-oxide-ec).";
+
+const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
+/// Service-specific exit code reported when startup fails.
+const EXIT_STARTUP_FAILED: u32 = 1;
+
+/// Messages from the SCM control handler to the service main thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceEvent {
+    Stop,
+    Presence(PresenceEvent),
+}
+
+/// Translates a power event into a presence event, if it is one we use.
+pub fn map_power_event(p: PowerEventParam) -> Option<PresenceEvent> {
+    match p {
+        PowerEventParam::PowerStatusChange => Some(PresenceEvent::PowerStatusChanged),
+        PowerEventParam::ResumeAutomatic | PowerEventParam::ResumeSuspend => {
+            Some(PresenceEvent::ResumeAutomatic)
+        }
+        PowerEventParam::PowerSettingChange(s) => match s {
+            PowerBroadcastSetting::ConsoleDisplayState(d) => {
+                Some(PresenceEvent::DisplayOn(!matches!(d, DisplayState::Off)))
+            }
+            PowerBroadcastSetting::LidSwitchStateChange(l) => {
+                Some(PresenceEvent::LidOpen(matches!(l, LidSwitchStateChange::Open)))
+            }
+            PowerBroadcastSetting::GlobalUserPresence(u) => {
+                Some(PresenceEvent::UserPresent(matches!(u, UserStatus::Present)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Translates a control into a [`ServiceEvent`] and the handler's result.
+pub fn map_control(control: ServiceControl) -> (Option<ServiceEvent>, ServiceControlHandlerResult) {
+    use ServiceControlHandlerResult::{NoError, NotImplemented};
+    match control {
+        ServiceControl::Stop | ServiceControl::Shutdown => (Some(ServiceEvent::Stop), NoError),
+        ServiceControl::Interrogate => (None, NoError),
+        ServiceControl::PowerEvent(p) => (map_power_event(p).map(ServiceEvent::Presence), NoError),
+        ServiceControl::SessionChange(s) => {
+            let ev = match s.reason {
+                SessionChangeReason::SessionLock => Some(PresenceEvent::SessionLocked(true)),
+                SessionChangeReason::SessionUnlock => Some(PresenceEvent::SessionLocked(false)),
+                _ => None,
+            };
+            (ev.map(ServiceEvent::Presence), NoError)
+        }
+        _ => (None, NotImplemented),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Power setting notification registrations (RAII)
+// ---------------------------------------------------------------------------
+
+/// Registered power-setting notifications; unregistered on drop.
+pub struct PowerNotifications(Vec<(&'static str, HPOWERNOTIFY)>);
+
+impl PowerNotifications {
+    /// Registers every GUID we care about against the service status handle.
+    /// Individual failures are logged and skipped.
+    pub fn register(status: &ServiceStatusHandle) -> Self {
+        let recipient = HANDLE(status.as_raw_handle());
+        let guids: [(&'static str, &GUID); 4] = [
+            ("GUID_CONSOLE_DISPLAY_STATE", &GUID_CONSOLE_DISPLAY_STATE),
+            ("GUID_LIDSWITCH_STATE_CHANGE", &GUID_LIDSWITCH_STATE_CHANGE),
+            ("GUID_SESSION_USER_PRESENCE", &GUID_SESSION_USER_PRESENCE),
+            ("GUID_GLOBAL_USER_PRESENCE", &GUID_GLOBAL_USER_PRESENCE),
+        ];
+        let mut regs = Vec::new();
+        for (name, guid) in guids {
+            // SAFETY: valid service status handle and GUID pointer.
+            match unsafe { RegisterPowerSettingNotification(recipient, guid, DEVICE_NOTIFY_SERVICE_HANDLE) } {
+                Ok(h) => {
+                    debug!(setting = name, "registered power setting notification");
+                    regs.push((name, h));
+                }
+                Err(e) => warn!(setting = name, "RegisterPowerSettingNotification failed: {e}"),
+            }
+        }
+        Self(regs)
+    }
+}
+
+impl Drop for PowerNotifications {
+    fn drop(&mut self) {
+        for (name, h) in self.0.drain(..) {
+            // SAFETY: handle came from RegisterPowerSettingNotification.
+            if let Err(e) = unsafe { UnregisterPowerSettingNotification(h) } {
+                warn!(setting = name, "UnregisterPowerSettingNotification failed: {e}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Service main
+// ---------------------------------------------------------------------------
+
+define_windows_service!(ffi_service_main, service_main);
+
+/// Hands the process to the SCM dispatcher. Blocks until the service stops.
+/// Fails with `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT` when run from a console.
+pub fn run_dispatcher() -> windows_service::Result<()> {
+    service_dispatcher::start(SERVICE_NAME, ffi_service_main)
+}
+
+fn service_main(_args: Vec<OsString>) {
+    let _log_guard = crate::logging::init_service_logging();
+    info!(version = msi_ec_protocol::PROTOCOL_VERSION, "service starting");
+    if let Err(e) = run_service() {
+        error!("service failed: {e}");
+    }
+}
+
+fn status(state: ServiceState, accept: ServiceControlAccept, exit: ServiceExitCode, wait: Duration) -> ServiceStatus {
+    ServiceStatus {
+        service_type: SERVICE_TYPE,
+        current_state: state,
+        controls_accepted: accept,
+        exit_code: exit,
+        checkpoint: 0,
+        process_id: None,
+        wait_hint: wait,
+    }
+}
+
+fn run_service() -> Result<(), Box<dyn std::error::Error>> {
+    let (tx, rx) = mpsc::channel::<ServiceEvent>();
+    let status_handle = service_control_handler::register(SERVICE_NAME, move |control| {
+        let (ev, result) = map_control(control);
+        if let Some(ev) = ev {
+            let _ = tx.send(ev);
+        }
+        result
+    })?;
+
+    status_handle.set_service_status(status(
+        ServiceState::StartPending,
+        ServiceControlAccept::empty(),
+        ServiceExitCode::Win32(0),
+        Duration::from_secs(30),
+    ))?;
+
+    let rt = MsiAcpiBackend::connect()
+        .map_err(crate::runtime::DaemonError::from)
+        .and_then(|backend| {
+            DaemonRuntime::start(backend, Box::new(NativeSensors::new(true)), RuntimeOptions::default())
+        });
+    let mut rt = match rt {
+        Ok(rt) => rt,
+        Err(e) => {
+            error!("startup failed: {e}");
+            status_handle.set_service_status(status(
+                ServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::ServiceSpecific(EXIT_STARTUP_FAILED),
+                Duration::ZERO,
+            ))?;
+            return Err(e.into());
+        }
+    };
+
+    status_handle.set_service_status(status(
+        ServiceState::Running,
+        ServiceControlAccept::STOP
+            | ServiceControlAccept::SHUTDOWN
+            | ServiceControlAccept::POWER_EVENT
+            | ServiceControlAccept::SESSION_CHANGE,
+        ServiceExitCode::Win32(0),
+        Duration::ZERO,
+    ))?;
+    let notifications = PowerNotifications::register(&status_handle);
+    info!("service running");
+
+    loop {
+        match rx.recv() {
+            Ok(ServiceEvent::Stop) | Err(_) => break,
+            Ok(ServiceEvent::Presence(ev)) => {
+                rt.notify(ev);
+                debug!(presence = ?rt.presence(), "presence updated");
+            }
+        }
+    }
+
+    status_handle.set_service_status(status(
+        ServiceState::StopPending,
+        ServiceControlAccept::empty(),
+        ServiceExitCode::Win32(0),
+        Duration::from_secs(10),
+    ))?;
+    drop(notifications);
+    rt.shutdown();
+    status_handle.set_service_status(status(
+        ServiceState::Stopped,
+        ServiceControlAccept::empty(),
+        ServiceExitCode::Win32(0),
+        Duration::ZERO,
+    ))?;
+    info!("service stopped");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// install / uninstall
+// ---------------------------------------------------------------------------
+
+/// SCM recovery: restart after 5 s, 15 s, 60 s; reset the failure count after a day.
+pub fn failure_actions() -> ServiceFailureActions {
+    let restart = |secs| ServiceAction {
+        action_type: ServiceActionType::Restart,
+        delay: Duration::from_secs(secs),
+    };
+    ServiceFailureActions {
+        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(24 * 60 * 60)),
+        reboot_msg: None,
+        command: None,
+        actions: Some(vec![restart(5), restart(15), restart(60)]),
+    }
+}
+
+/// Installs the service (LocalSystem, auto-start) for the current executable
+/// and configures failure recovery. Requires elevation.
+pub fn install() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(
+        None::<&str>,
+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
+    )?;
+    let exe = std::env::current_exe().map_err(windows_service::Error::Winapi)?;
+    let info = ServiceInfo {
+        name: SERVICE_NAME.into(),
+        display_name: SERVICE_DISPLAY_NAME.into(),
+        service_type: SERVICE_TYPE,
+        start_type: ServiceStartType::AutoStart,
+        error_control: ServiceErrorControl::Normal,
+        executable_path: exe.clone(),
+        launch_arguments: vec![],
+        dependencies: vec![],
+        account_name: None, // LocalSystem
+        account_password: None,
+    };
+    let service = manager.create_service(
+        &info,
+        ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START,
+    )?;
+    service.set_description(SERVICE_DESCRIPTION)?;
+    service.update_failure_actions(failure_actions())?;
+    // Also restart when the service stops itself with a non-zero exit code.
+    service.set_failure_actions_on_non_crash_failures(true)?;
+    info!(exe = %exe.display(), "installed service {SERVICE_NAME}");
+    Ok(())
+}
+
+/// Stops the service if it is running (waiting up to 15 s) and deletes it.
+pub fn uninstall() -> windows_service::Result<()> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = manager.open_service(
+        SERVICE_NAME,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+    )?;
+    if service.query_status()?.current_state != ServiceState::Stopped {
+        info!("stopping service {SERVICE_NAME}");
+        if let Err(e) = service.stop() {
+            warn!("stop request failed: {e}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while service.query_status()?.current_state != ServiceState::Stopped {
+            if Instant::now() >= deadline {
+                warn!("service did not stop within 15 s; deleting anyway (removed once it exits)");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    service.delete()?;
+    info!("uninstalled service {SERVICE_NAME}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_mapping() {
+        let (ev, r) = map_control(ServiceControl::Stop);
+        assert_eq!(ev, Some(ServiceEvent::Stop));
+        assert!(matches!(r, ServiceControlHandlerResult::NoError));
+        assert_eq!(map_control(ServiceControl::Shutdown).0, Some(ServiceEvent::Stop));
+        let (ev, r) = map_control(ServiceControl::Interrogate);
+        assert!(ev.is_none() && matches!(r, ServiceControlHandlerResult::NoError));
+        assert!(matches!(map_control(ServiceControl::Pause).1, ServiceControlHandlerResult::NotImplemented));
+
+        let p = |s| map_control(ServiceControl::PowerEvent(s)).0;
+        assert_eq!(
+            p(PowerEventParam::ResumeAutomatic),
+            Some(ServiceEvent::Presence(PresenceEvent::ResumeAutomatic))
+        );
+        assert_eq!(
+            p(PowerEventParam::PowerStatusChange),
+            Some(ServiceEvent::Presence(PresenceEvent::PowerStatusChanged))
+        );
+        assert_eq!(
+            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::ConsoleDisplayState(DisplayState::Dimmed))),
+            Some(ServiceEvent::Presence(PresenceEvent::DisplayOn(true)))
+        );
+        assert_eq!(
+            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::ConsoleDisplayState(DisplayState::Off))),
+            Some(ServiceEvent::Presence(PresenceEvent::DisplayOn(false)))
+        );
+        assert_eq!(
+            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::LidSwitchStateChange(
+                LidSwitchStateChange::Closed
+            ))),
+            Some(ServiceEvent::Presence(PresenceEvent::LidOpen(false)))
+        );
+        assert_eq!(
+            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::GlobalUserPresence(UserStatus::Inactive))),
+            Some(ServiceEvent::Presence(PresenceEvent::UserPresent(false)))
+        );
+        assert_eq!(p(PowerEventParam::Suspend), None);
+    }
+
+    #[test]
+    fn recovery_policy() {
+        let f = failure_actions();
+        let actions = f.actions.unwrap();
+        assert_eq!(
+            actions.iter().map(|a| a.delay.as_secs()).collect::<Vec<_>>(),
+            vec![5, 15, 60]
+        );
+        assert!(actions.iter().all(|a| a.action_type == ServiceActionType::Restart));
+        assert_eq!(f.reset_period, ServiceFailureResetPeriod::After(Duration::from_secs(86_400)));
+    }
+}

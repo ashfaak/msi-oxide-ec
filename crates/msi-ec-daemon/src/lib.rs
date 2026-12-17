@@ -1,0 +1,30 @@
+//! `msi-oxide-ec` daemon: runs as a Windows Service (LocalSystem, Session 0)
+//! or interactively with `--console`.
+//!
+//! * [`pipe`] – zero-admin Win32 Named Pipe server (overlapped I/O, explicit DACL).
+//! * [`telemetry`] – Session-0 sensors: `GetSystemTimes`, `GetSystemPowerStatus`,
+//!   WMI `BatteryStatus`.
+//! * [`presence`] – Modern Standby aware presence state machine.
+//! * [`runtime`] – [`DaemonRuntime`]: config, startup safety, policy tick loop,
+//!   IPC request handling, clean shutdown.
+//! * [`service`] – SCM integration, power/session notifications, install/uninstall.
+//! * [`logging`] – tracing setup.
+//!
+//! The pipe server, runtime and service are Windows-only; [`presence`] and the
+//! pure parts of [`telemetry`] build everywhere.
+
+pub mod logging;
+pub mod presence;
+pub mod telemetry;
+
+#[cfg(windows)]
+pub mod pipe;
+#[cfg(windows)]
+pub mod runtime;
+#[cfg(windows)]
+pub mod service;
+
+pub use presence::PresenceTracker;
+#[cfg(windows)]
+pub use runtime::{DaemonError, DaemonRuntime, PresenceEvent, RuntimeOptions};
+pub use telemetry::{CpuLoadSampler, FixedSensors, NativeSensors, OsSample, OsSensors, PowerSampler};

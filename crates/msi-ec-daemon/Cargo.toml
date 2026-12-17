@@ -1,0 +1,30 @@
+[package]
+name = "msi-ec-daemon"
+description = "Windows service / console daemon for msi-oxide-ec: Named Pipe IPC, Auto-Mode runtime, Session-0 sensors (clean-room)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "msi_ec_daemon"
+path = "src/lib.rs"
+
+[[bin]]
+name = "msi-ec-daemon"
+path = "src/main.rs"
+
+[dependencies]
+msi-ec-protocol.workspace = true
+msi-ec-core.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tracing-appender.workspace = true
+clap.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows.workspace = true
+windows-service.workspace = true

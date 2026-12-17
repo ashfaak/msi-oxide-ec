@@ -1,0 +1,331 @@
+//! Human-readable rendering of daemon responses.
+
+use std::fmt::Write as _;
+
+use msi_ec_protocol::{
+    FanMode, NoiseBudget, PresenceState, ShiftMode, StatusSnapshot, VerificationReceipt,
+};
+
+use crate::duration::format_duration;
+
+const LABEL_WIDTH: usize = 14;
+
+pub fn shift_name(m: ShiftMode) -> &'static str {
+    match m {
+        ShiftMode::MaxBattery => "Max Battery",
+        ShiftMode::Silent => "Silent",
+        ShiftMode::Balanced => "Balanced",
+        ShiftMode::HighPerformance => "High Performance",
+    }
+}
+
+pub fn fan_mode_name(m: FanMode) -> &'static str {
+    match m {
+        FanMode::Auto => "Auto",
+        FanMode::Silent => "Silent",
+        FanMode::Basic => "Basic",
+        FanMode::Advanced => "Advanced",
+    }
+}
+
+pub fn budget_name(b: NoiseBudget) -> &'static str {
+    match b {
+        NoiseBudget::Quiet => "Quiet",
+        NoiseBudget::Balanced => "Balanced",
+        NoiseBudget::Uncapped => "Uncapped",
+    }
+}
+
+pub fn presence_name(p: PresenceState) -> &'static str {
+    match p {
+        PresenceState::Active => "Active",
+        PresenceState::IdlePresent => "Idle (present)",
+        PresenceState::Away => "Away",
+        PresenceState::Locked => "Locked",
+        PresenceState::BagGuard => "Bag guard (lid closed)",
+    }
+}
+
+pub fn on_off(b: bool) -> &'static str {
+    if b {
+        "ON"
+    } else {
+        "off"
+    }
+}
+
+/// `+1.50 W` / `-12.35 W`; `0 W` when idle.
+pub fn watts(mw: i32) -> String {
+    if mw == 0 {
+        "0 W".into()
+    } else {
+        format!("{:+.2} W", f64::from(mw) / 1000.0)
+    }
+}
+
+/// `[######----]` for `t` in `0.0..=1.0` (clamped; NaN renders empty).
+pub fn blend_bar(t: f32, width: usize) -> String {
+    let t = if t.is_nan() { 0.0 } else { t.clamp(0.0, 1.0) };
+    let filled = ((t * width as f32).round() as usize).min(width);
+    format!("[{}{}]", "#".repeat(filled), "-".repeat(width - filled))
+}
+
+fn row(out: &mut String, label: &str, value: impl std::fmt::Display) {
+    let _ = writeln!(out, "  {label:<LABEL_WIDTH$}{value}");
+}
+
+fn power_line(s: &StatusSnapshot) -> String {
+    let t = &s.telemetry;
+    let source = if t.ac_online { "AC" } else { "Battery" };
+    let flow = match t.charge_rate_mw {
+        r if r > 0 => "charging",
+        r if r < 0 => "discharging",
+        _ => "idle",
+    };
+    format!(
+        "{source}  |  battery {}%  |  {flow} {}",
+        t.battery_pct,
+        watts(t.charge_rate_mw)
+    )
+}
+
+fn override_line(s: &StatusSnapshot) -> String {
+    match (s.auto_mode_enabled, s.active_override_remaining_secs) {
+        (true, _) => "none (Auto-Mode in control)".into(),
+        (false, Some(secs)) => format!("active, {} remaining", format_duration(secs)),
+        (false, None) => "active, no timer (indefinite or until idle)".into(),
+    }
+}
+
+pub fn receipt_summary(r: &VerificationReceipt) -> String {
+    let total = r.operations.len();
+    if r.verified {
+        format!("VERIFIED ({total} register{})", if total == 1 { "" } else { "s" })
+    } else {
+        let bad = r.operations.iter().filter(|o| !o.is_ok()).count();
+        format!("UNVERIFIED ({bad} of {total} mismatched)")
+    }
+}
+
+/// Aligned multi-line status dashboard.
+pub fn render_status(s: &StatusSnapshot) -> String {
+    let t = &s.telemetry;
+    let mut out = String::new();
+    let _ = writeln!(out, "msi-oxide-ec status");
+    row(&mut out, "Firmware", &t.firmware);
+    row(&mut out, "CPU Temp", format!("{} °C", t.cpu_temp_c));
+    row(&mut out, "Fan", format!("{}%  ({} RPM)", t.fan_pct, t.fan_rpm));
+    row(&mut out, "Shift", shift_name(t.shift_mode));
+    row(&mut out, "Fan Mode", fan_mode_name(t.fan_mode));
+    row(&mut out, "Cooler Boost", on_off(t.cooler_boost));
+    row(&mut out, "Power", power_line(s));
+    row(&mut out, "CPU Util", format!("{:.1}%", t.cpu_util_pct));
+    row(&mut out, "Presence", presence_name(s.presence));
+    row(&mut out, "Budget", budget_name(s.noise_budget));
+    row(&mut out, "Blend t", format!("{:.2}  {}", s.blend_t, blend_bar(s.blend_t, 20)));
+    row(
+        &mut out,
+        "Control",
+        if s.auto_mode_enabled { "Auto-Mode" } else { "Manual override" },
+    );
+    row(&mut out, "Override", override_line(s));
+    row(&mut out, "Reason", if s.reason.is_empty() { "-" } else { &s.reason });
+    let last = match &s.last_receipt {
+        None => "none yet".to_owned(),
+        Some(r) => match &r.note {
+            Some(n) => format!("{}  ({n})", receipt_summary(r)),
+            None => receipt_summary(r),
+        },
+    };
+    row(&mut out, "Last Receipt", last);
+    out
+}
+
+/// Register-level write receipt for `mode` / `budget` / `boost`.
+pub fn render_receipt(action: &str, r: &VerificationReceipt) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{action}: {}", receipt_summary(r));
+    if r.operations.is_empty() {
+        let _ = writeln!(out, "  (no register writes were needed)");
+    } else {
+        out.push_str("  Reg   Before  Expected  Actual  Retries  Result\n");
+        for o in &r.operations {
+            let _ = writeln!(
+                out,
+                "  0x{:02X}  0x{:02X}    0x{:02X}      0x{:02X}    {:<9}{}",
+                o.reg,
+                o.before,
+                o.expected,
+                o.actual,
+                o.retries,
+                if o.is_ok() { "ok" } else { "MISMATCH" }
+            );
+        }
+    }
+    if let Some(n) = &r.note {
+        let _ = writeln!(out, "  note: {n}");
+    }
+    out
+}
+
+/// Register-by-register expected vs actual table for `verify`.
+pub fn render_verify(r: &VerificationReceipt) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "EC state: {}", receipt_summary(r));
+    if r.operations.is_empty() {
+        let _ = writeln!(out, "  (daemon has no expected register state yet)");
+    } else {
+        out.push_str("  Register  Expected  Actual  Status\n");
+        for o in &r.operations {
+            let _ = writeln!(
+                out,
+                "  0x{:02X}      0x{:02X}      0x{:02X}    {}",
+                o.reg,
+                o.expected,
+                o.actual,
+                if o.is_ok() { "ok" } else { "MISMATCH" }
+            );
+        }
+    }
+    if let Some(n) = &r.note {
+        let _ = writeln!(out, "  note: {n}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use msi_ec_protocol::{RegisterVerification, TelemetrySnapshot};
+
+    fn op(reg: u8, expected: u8, actual: u8) -> RegisterVerification {
+        RegisterVerification {
+            reg,
+            before: 0xC0,
+            expected,
+            actual,
+            retries: 0,
+        }
+    }
+
+    fn status() -> StatusSnapshot {
+        StatusSnapshot {
+            telemetry: TelemetrySnapshot {
+                firmware: "14C4EMS1.116".into(),
+                cpu_temp_c: 61,
+                fan_pct: 42,
+                fan_rpm: 3120,
+                shift_mode: ShiftMode::HighPerformance,
+                fan_mode: FanMode::Auto,
+                cooler_boost: true,
+                ac_online: false,
+                battery_pct: 87,
+                charge_rate_mw: -12_345,
+                cpu_util_pct: 17.4,
+            },
+            auto_mode_enabled: false,
+            noise_budget: NoiseBudget::Quiet,
+            presence: PresenceState::IdlePresent,
+            blend_t: 0.5,
+            active_override_remaining_secs: Some(5_400),
+            reason: "manual override".into(),
+            last_receipt: Some(VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1)])),
+        }
+    }
+
+    #[test]
+    fn status_dashboard_has_every_field_aligned() {
+        let out = render_status(&status());
+        for needle in [
+            "Firmware      14C4EMS1.116",
+            "CPU Temp      61 °C",
+            "Fan           42%  (3120 RPM)",
+            "Shift         High Performance",
+            "Fan Mode      Auto",
+            "Cooler Boost  ON",
+            "Power         Battery  |  battery 87%  |  discharging -12.35 W",
+            "CPU Util      17.4%",
+            "Presence      Idle (present)",
+            "Budget        Quiet",
+            "Blend t       0.50  [##########----------]",
+            "Control       Manual override",
+            "Override      active, 1h30m remaining",
+            "Reason        manual override",
+            "Last Receipt  VERIFIED (1 register)",
+        ] {
+            assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+        }
+        // Every row's value starts at the same column.
+        for line in out.lines().skip(1) {
+            assert_eq!(&line[..2], "  ", "{line:?}");
+            let b = line.as_bytes();
+            assert_eq!(b[1 + LABEL_WIDTH], b' ', "label too long? {line:?}");
+            assert_ne!(b[2 + LABEL_WIDTH], b' ', "value misaligned: {line:?}");
+        }
+    }
+
+    #[test]
+    fn status_auto_and_no_receipt() {
+        let mut s = status();
+        s.auto_mode_enabled = true;
+        s.active_override_remaining_secs = None;
+        s.last_receipt = None;
+        s.reason.clear();
+        s.telemetry.ac_online = true;
+        s.telemetry.charge_rate_mw = 0;
+        let out = render_status(&s);
+        assert!(out.contains("Control       Auto-Mode"), "{out}");
+        assert!(out.contains("Override      none (Auto-Mode in control)"), "{out}");
+        assert!(out.contains("Last Receipt  none yet"), "{out}");
+        assert!(out.contains("Reason        -"), "{out}");
+        assert!(out.contains("AC  |  battery 87%  |  idle 0 W"), "{out}");
+
+        s.auto_mode_enabled = false;
+        assert!(render_status(&s).contains("no timer"));
+    }
+
+    #[test]
+    fn receipts() {
+        let ok = VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1), op(0x98, 0x80, 0x80)]);
+        let out = render_receipt("Shift mode -> Silent", &ok);
+        assert!(out.starts_with("Shift mode -> Silent: VERIFIED (2 registers)"), "{out}");
+        assert!(out.contains("0xD2  0xC0    0xC1      0xC1    0        ok"), "{out}");
+
+        let bad = VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC0), op(0x98, 1, 1)])
+            .with_note("write dropped");
+        let out = render_receipt("x", &bad);
+        assert!(out.contains("UNVERIFIED (1 of 2 mismatched)"), "{out}");
+        assert!(out.contains("MISMATCH"), "{out}");
+        assert!(out.contains("note: write dropped"), "{out}");
+
+        let empty = VerificationReceipt::from_operations(vec![]);
+        assert!(render_receipt("x", &empty).contains("no register writes"));
+    }
+
+    #[test]
+    fn verify_table() {
+        let r = VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1), op(0xD4, 0x0D, 0x8D)]);
+        let out = render_verify(&r);
+        assert!(out.contains("UNVERIFIED (1 of 2 mismatched)"), "{out}");
+        assert!(out.contains("Register  Expected  Actual  Status"), "{out}");
+        assert!(out.contains("0xD2      0xC1      0xC1    ok"), "{out}");
+        assert!(out.contains("0xD4      0x0D      0x8D    MISMATCH"), "{out}");
+        assert!(render_verify(&VerificationReceipt::from_operations(vec![])).contains("VERIFIED (0 registers)"));
+    }
+
+    #[test]
+    fn helpers() {
+        assert_eq!(watts(1_500), "+1.50 W");
+        assert_eq!(watts(-12_345), "-12.35 W");
+        assert_eq!(watts(0), "0 W");
+        assert_eq!(blend_bar(0.0, 4), "[----]");
+        assert_eq!(blend_bar(1.0, 4), "[####]");
+        assert_eq!(blend_bar(2.0, 4), "[####]");
+        assert_eq!(blend_bar(-1.0, 4), "[----]");
+        assert_eq!(blend_bar(f32::NAN, 4), "[----]");
+        assert_eq!(on_off(true), "ON");
+        for m in ShiftMode::ALL {
+            assert!(!shift_name(m).is_empty());
+        }
+    }
+}

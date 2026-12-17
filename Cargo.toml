@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/msi-ec-protocol", "crates/msi-ec-core"]
+members = [
+    "crates/msi-ec-protocol",
+    "crates/msi-ec-core",
+    "crates/msi-ec-daemon",
+    "crates/msi-ec-cli",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,16 +16,31 @@ rust-version = "1.82"
 
 [workspace.dependencies]
 msi-ec-protocol = { path = "crates/msi-ec-protocol", version = "0.1.0" }
+msi-ec-core = { path = "crates/msi-ec-core", version = "0.1.0" }
+msi-ec-daemon = { path = "crates/msi-ec-daemon", version = "0.1.0" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 thiserror = "2"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-appender = "0.2"
+clap = { version = "4", features = ["derive"] }
+windows-service = "0.8"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_IO",
     "Win32_System_Ole",
+    "Win32_System_Pipes",
+    "Win32_System_Power",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_System_Wmi",
+    "Win32_UI_WindowsAndMessaging",
 ] }
