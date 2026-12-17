@@ -140,7 +140,7 @@ end;
 procedure StopDaemon();
 var
   ResultCode: Integer;
-  StartTick: DWORD;
+  ElapsedMs: Integer;
 begin
   if IsServiceStopped() then
     Exit;
@@ -148,12 +148,13 @@ begin
   Exec(ExpandConstant('{sys}\sc.exe'), 'stop ' + ServiceName, '',
     SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
-  StartTick := GetTickCount();
-  while (GetTickCount() - StartTick) < ServiceStopTimeoutMs do
+  ElapsedMs := 0;
+  while ElapsedMs < ServiceStopTimeoutMs do
   begin
     if IsServiceStopped() then
       Exit;
     Sleep(500);
+    ElapsedMs := ElapsedMs + 500;
   end;
 
   Log('Service did not stop within 15 s; force-killing ' + DaemonExeName);
