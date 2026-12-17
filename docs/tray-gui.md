@@ -11,6 +11,8 @@ Launching `msi-ec-tray.exe` with no arguments opens the GUI directly with no con
 | `--minimized` | Start hidden in the system tray (e.g. for login / Startup shortcuts). |
 | `--show` | Open the 3-tab `egui` window on startup (overrides `--minimized`). |
 | `--check` | Run a headless `Ping` + `GetStatus` check against the daemon pipe, print a summary line, and exit `0` (or `1` on error). |
+| `--enable-startup` | Register **Start with Windows** for the current user (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OxideEC` = `"<path>\msi-ec-tray.exe" --minimized`) and exit. No admin rights needed; the installer's *Start Oxide EC tray minimized when Windows starts* task runs this as the user who launched Setup. Turn it off again from **Settings → Start with Windows**. |
+| `--quit` | Ask a running tray instance in the current session to exit (signals it and waits up to 1.5 s for it to release its single-instance mutex), then exit. A no-op if no tray is running. Used by the installer before upgrades and on uninstall. |
 | `--pipe <PATH>` | Override the Named Pipe path (default: `\\.\pipe\msi-oxide-ec`). |
 
 ## System tray

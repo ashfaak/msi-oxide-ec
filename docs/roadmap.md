@@ -86,8 +86,11 @@
 - [x] **GitHub Actions CI & tagged release zip:** Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, mock-only `cargo test`, and `cargo-deny`; publish tagged checksummed zip (`msi-ec-daemon.exe`, `msi-ec.exe`, `msi-ec-tray.exe`, `boards/`, `SHA256SUMS.txt`, `actions/attest-build-provenance`).
 
 ### Phase 11b — Installer & `winget` Distribution
-- **Inno Setup installer:** Integrates with `msi-ec-daemon install` (SCM + recovery), `AppMutex` clean tray shutdown across sessions, stop-wait-replace-start upgrade flow, shared `HKCU\...\Run\OxideEC` startup entry, and `msi-ec-daemon reset-ec` on uninstall.
-- **`winget` & signing:** Publish a `winget` community manifest, ship the PowerToys CmdPal MSIX as a separate release asset, and evaluate SignPath Foundation free OSS code signing.
+- [x] **Inno Setup installer (`installer/msi-oxide-ec.iss`):** Integrates with `msi-ec-daemon install` (SCM + recovery), clean tray shutdown via `msi-ec-tray --quit` + `taskkill` fallback (no `AppMutex`: the tray mutex is per-session `Local\`), stop-wait-replace-start upgrade flow (`sc stop` + 15 s `STOPPED` poll, recovery-safe force-kill fallback), shared `HKCU\...\Run\OxideEC` startup entry via `msi-ec-tray --enable-startup` as the original user, optional duplicate-free system `PATH` entry, and `msi-ec-daemon uninstall` + `reset-ec` on uninstall while preserving `%ProgramData%\msi-oxide-ec\config.toml`.
+- [x] **Release pipeline:** `release.yml` builds the installer with ISCC alongside the zip, writes `SHA256SUMS.txt` for both, and attests both with `actions/attest-build-provenance`; CI runs `cargo-deny` in a separate parallel Linux job.
+- [x] **`winget` manifests:** `packaging/winget/` (`ManifestVersion: 1.9.0`, `Ashfaak.MsiOxideEc`, `inno`, machine scope) plus `scripts/update-winget-manifest.ps1` (version / SHA-256 bump + `winget validate`). Submission checklist in [`installation.md`](installation.md#maintainer-submission-checklist).
+- [x] **Signing evaluation:** SignPath Foundation OSS signing plan documented in [`installation.md`](installation.md#code-signing-roadmap); SmartScreen guidance and `gh attestation verify` instructions for unsigned releases.
+- [ ] **Follow-ups:** First `winget-pkgs` submission after the `v0.1.0` tag, SignPath application, and shipping the PowerToys CmdPal MSIX as a separate release asset.
 
 ### Phase 12 — Dual-Fan / GPU Laptop Support & Auto-Adapting UI
 - **12a — Read-only GPU telemetry, schema refinements & adaptive UI:**

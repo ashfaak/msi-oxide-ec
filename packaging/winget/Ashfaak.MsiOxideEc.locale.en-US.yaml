@@ -1,0 +1,32 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+
+PackageIdentifier: Ashfaak.MsiOxideEc
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Ashfaak
+PublisherUrl: https://github.com/Ashfaak
+PublisherSupportUrl: https://github.com/Ashfaak/msi-oxide-ec/issues
+PackageName: MSI Oxide EC
+PackageUrl: https://github.com/Ashfaak/msi-oxide-ec
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/Ashfaak/msi-oxide-ec/blob/main/LICENSE-MIT
+ShortDescription: Driver-free fan curves, Shift modes, Cooler Boost and battery charge limits for MSI laptops.
+Description: |-
+  MSI Oxide EC is a Rust Windows service, CLI (msi-ec) and system tray app that controls MSI laptop
+  fan curves, Shift performance modes, Cooler Boost, battery charge limits, keyboard backlight and
+  Win/Fn key swap through Windows' built-in MSI_ACPI WMI bridge - no WinRing0 kernel driver and no
+  UAC prompts after installation. Replaces MSI Center for the supported features.
+Moniker: msi-oxide-ec
+Tags:
+  - msi
+  - fan-control
+  - laptop
+  - battery
+  - cooler-boost
+  - embedded-controller
+ReleaseNotesUrl: https://github.com/Ashfaak/msi-oxide-ec/releases/tag/v0.1.0
+Documentations:
+  - DocumentLabel: Installation
+    DocumentUrl: https://github.com/Ashfaak/msi-oxide-ec/blob/main/docs/installation.md
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

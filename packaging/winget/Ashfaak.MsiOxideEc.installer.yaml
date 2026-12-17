@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+
+PackageIdentifier: Ashfaak.MsiOxideEc
+PackageVersion: 0.1.0
+MinimumOSVersion: 10.0.17763.0
+InstallerType: inno
+Scope: machine
+ElevationRequirement: elevatesSelf
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+ProductCode: '{B5E7D2A1-4F3C-4E9B-8A12-7C9D3F1E5B24}_is1'
+AppsAndFeaturesEntries:
+  - DisplayName: MSI Oxide EC
+    Publisher: Ashfaak
+    ProductCode: '{B5E7D2A1-4F3C-4E9B-8A12-7C9D3F1E5B24}_is1'
+Commands:
+  - msi-ec
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Ashfaak/msi-oxide-ec/releases/download/v0.1.0/msi-oxide-ec-0.1.0-x64-setup.exe
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.9.0

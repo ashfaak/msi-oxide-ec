@@ -68,6 +68,25 @@ const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 /// Service-specific exit code reported when startup fails.
 const EXIT_STARTUP_FAILED: u32 = 1;
 
+/// Win32 `ERROR_SERVICE_EXISTS`: `CreateService` on an already-installed name.
+pub const ERROR_SERVICE_EXISTS: i32 = 1073;
+/// Win32 `ERROR_SERVICE_DOES_NOT_EXIST`: `OpenService` on an unknown name.
+pub const ERROR_SERVICE_DOES_NOT_EXIST: i32 = 1060;
+
+fn is_winapi_err(e: &windows_service::Error, code: i32) -> bool {
+    matches!(e, windows_service::Error::Winapi(io) if io.raw_os_error() == Some(code))
+}
+
+/// True when `e` is the SCM reporting that the service is already installed.
+pub fn is_service_exists_err(e: &windows_service::Error) -> bool {
+    is_winapi_err(e, ERROR_SERVICE_EXISTS)
+}
+
+/// True when `e` is the SCM reporting that the service is not installed.
+pub fn is_service_missing_err(e: &windows_service::Error) -> bool {
+    is_winapi_err(e, ERROR_SERVICE_DOES_NOT_EXIST)
+}
+
 /// Messages from the SCM control handler to the service main thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceEvent {
@@ -317,6 +336,9 @@ pub fn failure_actions() -> ServiceFailureActions {
 
 /// Installs the service (LocalSystem, auto-start) for the current executable
 /// and configures failure recovery. Requires elevation.
+///
+/// Idempotent: if the service already exists, its configuration (binary
+/// path, start type, dependencies, description, recovery) is updated in place.
 pub fn install() -> windows_service::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
@@ -335,25 +357,44 @@ pub fn install() -> windows_service::Result<()> {
         account_name: None, // LocalSystem
         account_password: None,
     };
-    let service = manager.create_service(
-        &info,
-        ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START,
-    )?;
+    let access = ServiceAccess::CHANGE_CONFIG | ServiceAccess::QUERY_STATUS | ServiceAccess::START;
+    let (service, existed) = match manager.create_service(&info, access) {
+        Ok(s) => (s, false),
+        Err(e) if is_service_exists_err(&e) => {
+            let s = manager.open_service(SERVICE_NAME, access)?;
+            s.change_config(&info)?;
+            (s, true)
+        }
+        Err(e) => return Err(e),
+    };
     service.set_description(SERVICE_DESCRIPTION)?;
     service.update_failure_actions(failure_actions())?;
     // Also restart when the service stops itself with a non-zero exit code.
     service.set_failure_actions_on_non_crash_failures(true)?;
-    info!(exe = %exe.display(), "installed service {SERVICE_NAME}");
+    if existed {
+        info!(exe = %exe.display(), "updated existing service {SERVICE_NAME}");
+    } else {
+        info!(exe = %exe.display(), "installed service {SERVICE_NAME}");
+    }
     Ok(())
 }
 
 /// Stops the service if it is running (waiting up to 15 s) and deletes it.
+///
+/// Idempotent: succeeds without changes when the service is not installed.
 pub fn uninstall() -> windows_service::Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
+    let service = match manager.open_service(
         SERVICE_NAME,
         ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    )?;
+    ) {
+        Ok(s) => s,
+        Err(e) if is_service_missing_err(&e) => {
+            info!("service {SERVICE_NAME} is not installed; nothing to remove");
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
     if service.query_status()?.current_state != ServiceState::Stopped {
         info!("stopping service {SERVICE_NAME}");
         if let Err(e) = service.stop() {
@@ -440,6 +481,24 @@ mod tests {
         assert!(names.contains(&"GUID_GLOBAL_USER_PRESENCE"));
         assert!(names.contains(&"GUID_CONSOLE_DISPLAY_STATE"));
         assert!(names.contains(&"GUID_LIDSWITCH_STATE_CHANGE"));
+    }
+
+    #[test]
+    fn scm_error_classification() {
+        let win = |code| windows_service::Error::Winapi(std::io::Error::from_raw_os_error(code));
+
+        assert!(is_service_exists_err(&win(ERROR_SERVICE_EXISTS)));
+        assert!(!is_service_exists_err(&win(ERROR_SERVICE_DOES_NOT_EXIST)));
+        assert!(!is_service_exists_err(&win(5))); // ERROR_ACCESS_DENIED
+
+        assert!(is_service_missing_err(&win(ERROR_SERVICE_DOES_NOT_EXIST)));
+        assert!(!is_service_missing_err(&win(ERROR_SERVICE_EXISTS)));
+        assert!(!is_service_missing_err(&win(5)));
+
+        // Non-OS errors never match.
+        let other = windows_service::Error::Winapi(std::io::Error::other("not an OS error"));
+        assert!(!is_service_exists_err(&other));
+        assert!(!is_service_missing_err(&other));
     }
 
     #[test]

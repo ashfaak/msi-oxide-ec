@@ -10,7 +10,7 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  check-test-deny:
+  check-test:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,6 +30,13 @@ jobs:
 
       - name: Test workspace
         run: cargo test --workspace
+
+  # cargo-deny-action is a Docker container action, so it only runs on Linux
+  # runners. It only reads Cargo.lock / deny.toml, so no Windows build needed.
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Cargo deny
         uses: EmbarkStudios/cargo-deny-action@v2

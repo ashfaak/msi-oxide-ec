@@ -37,7 +37,17 @@ Instead of maintaining five static curves, you set two boundary curves (`quiet_a
 
 See [`docs/auto-mode.md`](docs/auto-mode.md) and [`docs/ipc-protocol.md`](docs/ipc-protocol.md) for the full design.
 
-## Build and install
+## Download and install
+
+Grab the latest build from [GitHub Releases](https://github.com/Ashfaak/msi-oxide-ec/releases):
+
+- **`msi-oxide-ec-<version>-x64-setup.exe`** (recommended): registers and starts the `msi-oxide-ec` service, adds Start-menu shortcuts, and can optionally start the tray at login and add `msi-ec` to `PATH`. Upgrades in place and keeps `config.toml`.
+- **`msi-oxide-ec-v<version>-x86_64-pc-windows-msvc.zip`**: portable binaries for a manual setup.
+- **`SHA256SUMS.txt`**: checksums. Both artifacts also carry GitHub build-provenance attestations (`gh attestation verify`).
+
+Releases aren't code-signed yet, so SmartScreen may warn on first run. [`docs/installation.md`](docs/installation.md) covers installer vs. portable setup, upgrade/uninstall behavior, download verification, and `winget`.
+
+## Build from source
 
 Requires the Rust MSVC toolchain (`x86_64-pc-windows-msvc`), Visual Studio Build Tools (`VCTools`), and `MSI_ACPI` registered in `root\WMI` (already present if MSI firmware software has been initialized on the laptop).
 
@@ -90,5 +100,5 @@ A **Command Palette** extension (`Win + Alt + Space` → `Oxide`, exposing `Oxid
 
 See [`docs/roadmap.md`](docs/roadmap.md) for the full plan. Next up:
 
-- GitHub Actions release builds, installer, and `winget` packaging
-- Optional AC/battery display refresh-rate switching (`ChangeDisplaySettingsEx`)
+- `winget` community manifest submission and SignPath Foundation code signing
+- Dual-fan / GPU laptop support with capability-driven, auto-adapting UI (Phase 12)

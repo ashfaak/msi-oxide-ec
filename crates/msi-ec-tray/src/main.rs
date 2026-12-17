@@ -45,6 +45,14 @@ struct Cli {
     /// Headless non-admin smoke check: Ping + GetStatus over the Named Pipe and exit.
     #[arg(long)]
     check: bool,
+
+    /// Register "Start with Windows" for the current user (HKCU Run key) and exit.
+    #[arg(long)]
+    enable_startup: bool,
+
+    /// Ask a running tray instance to quit (no-op if none is running) and exit.
+    #[arg(long)]
+    quit: bool,
 }
 
 #[cfg(windows)]
@@ -53,9 +61,12 @@ fn attach_parent_console_if_needed() {
         AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
     };
 
-    let needs_console = std::env::args()
-        .skip(1)
-        .any(|a| matches!(a.as_str(), "--check" | "--help" | "-h" | "--version" | "-V"));
+    let needs_console = std::env::args().skip(1).any(|a| {
+        matches!(
+            a.as_str(),
+            "--check" | "--enable-startup" | "--quit" | "--help" | "-h" | "--version" | "-V"
+        )
+    });
     if !needs_console {
         return;
     }
@@ -396,6 +407,26 @@ fn main() -> ExitCode {
     if cli.check {
         return run_headless_check(&cli.pipe);
     }
+    if cli.enable_startup {
+        return match startup::set_startup_enabled(true) {
+            Ok(msg) => {
+                println!("{msg}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("failed to enable startup: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if cli.quit {
+        if single_instance::request_quit() {
+            println!("asked the running msi-ec-tray to quit");
+        } else {
+            println!("msi-ec-tray is not running");
+        }
+        return ExitCode::SUCCESS;
+    }
 
     let start_minimized = cli.minimized && !cli.show;
     let mut instance = match single_instance::acquire(!start_minimized) {
@@ -441,5 +472,37 @@ fn main() -> ExitCode {
             eprintln!("eframe error: {e}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_defaults_have_no_oneshot_flags() {
+        let cli = Cli::try_parse_from(["msi-ec-tray"]).unwrap();
+        assert!(!cli.enable_startup);
+        assert!(!cli.quit);
+        assert!(!cli.check);
+    }
+
+    #[test]
+    fn cli_parses_enable_startup() {
+        let cli = Cli::try_parse_from(["msi-ec-tray", "--enable-startup"]).unwrap();
+        assert!(cli.enable_startup);
+        assert!(!cli.quit);
+    }
+
+    #[test]
+    fn cli_parses_quit() {
+        let cli = Cli::try_parse_from(["msi-ec-tray", "--quit"]).unwrap();
+        assert!(cli.quit);
+        assert!(!cli.enable_startup);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_flag() {
+        assert!(Cli::try_parse_from(["msi-ec-tray", "--quit-now"]).is_err());
     }
 }
