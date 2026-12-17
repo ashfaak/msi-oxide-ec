@@ -1,14 +1,14 @@
-//! `eframe`/`egui` 3-tab UI: Dashboard (with 4-stop Profile Slider ending on `Auto`),
-//! Anchor Curve Editor, and Automation Rules.
+//! `eframe`/`egui` 3-tab UI: Dashboard, Curves, and Settings.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve};
 use msi_ec_protocol::{
-    ContextHint, NoiseBudget, OverrideDuration, Request, Response, ShiftMode, StatusSnapshot,
+    ContextHint, FanCurveSpec, NoiseBudget, OverrideDuration, Request, Response, ShiftMode,
+    StatusSnapshot,
 };
 
 use crate::icon::{build_tray_icon, TrayVisualState};
@@ -45,28 +45,41 @@ pub enum CurveTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverrideChoice {
-    Indefinite,
     Mins30,
     Hour1,
     UntilIdle,
+    Indefinite,
 }
 
 impl OverrideChoice {
     pub fn to_duration(self) -> OverrideDuration {
         match self {
-            OverrideChoice::Indefinite => OverrideDuration::Indefinite,
             OverrideChoice::Mins30 => OverrideDuration::ForSecs(1800),
             OverrideChoice::Hour1 => OverrideDuration::ForSecs(3600),
             OverrideChoice::UntilIdle => OverrideDuration::UntilIdle,
+            OverrideChoice::Indefinite => OverrideDuration::Indefinite,
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            OverrideChoice::Indefinite => "Indefinite",
-            OverrideChoice::Mins30 => "30m",
-            OverrideChoice::Hour1 => "1h",
-            OverrideChoice::UntilIdle => "Until Idle",
+            OverrideChoice::Mins30 => "30 min",
+            OverrideChoice::Hour1 => "1 hour",
+            OverrideChoice::UntilIdle => "Until idle",
+            OverrideChoice::Indefinite => "Until I change it",
+        }
+    }
+
+    pub fn tooltip(self) -> &'static str {
+        match self {
+            OverrideChoice::Mins30 => "Hold this manual profile for 30 minutes, then return to Auto.",
+            OverrideChoice::Hour1 => "Hold this manual profile for 1 hour, then return to Auto.",
+            OverrideChoice::UntilIdle => {
+                "Hold until CPU load settles below low-load threshold, then return to Auto."
+            }
+            OverrideChoice::Indefinite => {
+                "Keep this manual profile active until you switch back to Auto."
+            }
         }
     }
 }
@@ -81,6 +94,25 @@ pub fn profile_slider_stop(st: &StatusSnapshot) -> u8 {
             NoiseBudget::Balanced => 1,
             NoiseBudget::Uncapped => 2,
         }
+    }
+}
+
+/// User-friendly label for EC `ShiftMode` (CPU power ceiling).
+pub fn perf_mode_label(mode: ShiftMode) -> &'static str {
+    match mode {
+        ShiftMode::MaxBattery => "Battery Saver",
+        ShiftMode::Silent => "Silent",
+        ShiftMode::Balanced => "Balanced",
+        ShiftMode::HighPerformance => "Performance",
+    }
+}
+
+/// Formats milliwatts into compact signed Watts (`+18.4 W`, `-9.2 W`, `0.0 W`).
+pub fn format_watts(mw: i32) -> String {
+    if mw == 0 {
+        "0.0 W".to_owned()
+    } else {
+        format!("{:+.1} W", mw as f32 / 1000.0)
     }
 }
 
@@ -239,13 +271,17 @@ pub struct TrayApp {
     curve_target: CurveTarget,
     preview_blend_t: f32,
     curve_feedback: Option<String>,
+    advanced_feedback: Option<String>,
     quiet_apps_text: String,
     uncapped_apps_text: String,
     rules_feedback: Option<String>,
     charge_limit_input: u8,
+    charge_limit_synced: bool,
+    charge_limit_dirty: bool,
     top_up_target_input: u8,
     override_choice: OverrideChoice,
     start_at_login: bool,
+    preview_test_until: Option<Instant>,
     hide_after_first_frame: bool,
     frames_rendered: u32,
 }
@@ -284,35 +320,25 @@ impl TrayApp {
             curve_target: CurveTarget::QuietAnchor,
             preview_blend_t: 0.35,
             curve_feedback: None,
+            advanced_feedback: None,
             quiet_apps_text,
             uncapped_apps_text,
             rules_feedback: None,
             charge_limit_input: 80,
+            charge_limit_synced: false,
+            charge_limit_dirty: false,
             top_up_target_input: 100,
             override_choice: OverrideChoice::Indefinite,
             start_at_login: crate::startup::is_startup_enabled(),
+            preview_test_until: None,
             hide_after_first_frame: start_minimized,
             frames_rendered: 0,
         }
     }
 
-    fn handle_startup_toggle(&mut self, ui: &mut egui::Ui, label: &str) {
-        if ui.checkbox(&mut self.start_at_login, label).changed() {
-            match crate::startup::set_startup_enabled(self.start_at_login) {
-                Ok(msg) => {
-                    self.shared.lock().unwrap().last_action_msg = Some(msg);
-                }
-                Err(e) => {
-                    self.start_at_login = !self.start_at_login;
-                    self.shared.lock().unwrap().last_action_msg =
-                        Some(format!("Startup setting failed: {e}"));
-                }
-            }
-        }
-    }
-
-    fn send_command(&self, req: Request, label: &str) {
+    fn send_command(&self, req: Request, label: &str) -> bool {
         let pipe = self.shared.lock().unwrap().pipe_name.clone();
+        let mut ok = true;
         let msg = match pipe_client::call_ok(&pipe, &req) {
             Ok(Response::Status(st)) => {
                 let mut g = self.shared.lock().unwrap();
@@ -341,36 +367,48 @@ impl TrayApp {
                 format!("{label}: reloaded ({})", note.unwrap_or_default())
             }
             Ok(other) => format!("{label}: {other:?}"),
-            Err(e) => format!("{label} failed: {e}"),
+            Err(e) => {
+                ok = false;
+                format!("{label} failed: {e}")
+            }
         };
         let mut g = self.shared.lock().unwrap();
         g.last_action_msg = Some(msg);
+        ok
     }
 
     fn apply_slider_stop(&self, stop: u8) {
         match stop {
-            0 => self.send_command(
-                Request::SetNoiseBudget {
-                    budget: NoiseBudget::Quiet,
-                    duration: Some(self.override_choice.to_duration()),
-                },
-                "Profile Quiet",
-            ),
-            1 => self.send_command(
-                Request::SetNoiseBudget {
-                    budget: NoiseBudget::Balanced,
-                    duration: Some(self.override_choice.to_duration()),
-                },
-                "Profile Balanced",
-            ),
-            2 => self.send_command(
-                Request::SetNoiseBudget {
-                    budget: NoiseBudget::Uncapped,
-                    duration: Some(self.override_choice.to_duration()),
-                },
-                "Profile Uncapped",
-            ),
-            _ => self.send_command(Request::SetAutoMode, "Profile Auto"),
+            0 => {
+                self.send_command(
+                    Request::SetNoiseBudget {
+                        budget: NoiseBudget::Quiet,
+                        duration: Some(self.override_choice.to_duration()),
+                    },
+                    "Profile Quiet",
+                );
+            }
+            1 => {
+                self.send_command(
+                    Request::SetNoiseBudget {
+                        budget: NoiseBudget::Balanced,
+                        duration: Some(self.override_choice.to_duration()),
+                    },
+                    "Profile Balanced",
+                );
+            }
+            2 => {
+                self.send_command(
+                    Request::SetNoiseBudget {
+                        budget: NoiseBudget::Uncapped,
+                        duration: Some(self.override_choice.to_duration()),
+                    },
+                    "Profile Uncapped",
+                );
+            }
+            _ => {
+                self.send_command(Request::SetAutoMode, "Profile Auto");
+            }
         }
     }
 
@@ -392,8 +430,10 @@ impl TrayApp {
                         }
                     };
                     format!(
-                        "Oxide EC: {mode} | {}°C | {} RPM | {:?}",
-                        st.telemetry.cpu_temp_c, st.telemetry.fan_rpm, st.telemetry.shift_mode
+                        "Oxide EC: {mode} | {}°C | {} RPM | {}",
+                        st.telemetry.cpu_temp_c,
+                        st.telemetry.fan_rpm,
+                        perf_mode_label(st.telemetry.shift_mode)
                     )
                 }
                 None => "Oxide EC: disconnected".to_owned(),
@@ -431,22 +471,13 @@ impl TrayApp {
             ui.add_space(16.0);
             ui.selectable_value(&mut self.tab, ActiveTab::Dashboard, "Dashboard");
             ui.selectable_value(&mut self.tab, ActiveTab::CurveEditor, "Curves");
-            ui.selectable_value(&mut self.tab, ActiveTab::Automation, "Automation");
+            ui.selectable_value(&mut self.tab, ActiveTab::Automation, "Settings");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (pill_text, pill_col) = match status {
                     Some(st) => {
-                        let verified = st
-                            .last_receipt
-                            .as_ref()
-                            .map(|r| r.verified)
-                            .unwrap_or(true);
-                        let fw = st
-                            .telemetry
-                            .firmware
-                            .chars()
-                            .take(7)
-                            .collect::<String>();
+                        let verified = st.last_receipt.as_ref().map(|r| r.verified).unwrap_or(true);
+                        let fw = st.telemetry.firmware.chars().take(7).collect::<String>();
                         if verified {
                             (format!("● Verified • {fw}"), COL_QUIET)
                         } else {
@@ -461,7 +492,10 @@ impl TrayApp {
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(pill_text).size(11.5).color(pill_col));
+                        ui.label(egui::RichText::new(pill_text).size(11.5).color(pill_col))
+                            .on_hover_text(
+                                "Live EC read-back verification status and active firmware ID.",
+                            );
                     });
             });
         });
@@ -478,8 +512,10 @@ impl TrayApp {
                 msg.to_owned()
             } else if let Some(st) = status {
                 format!(
-                    "{:?} • Shift: {:?} • {}",
-                    st.presence, st.telemetry.shift_mode, st.reason
+                    "{:?} • {} • {}",
+                    st.presence,
+                    perf_mode_label(st.telemetry.shift_mode),
+                    st.reason
                 )
             } else {
                 "Waiting for msi-oxide-ec pipe...".to_owned()
@@ -487,7 +523,13 @@ impl TrayApp {
             ui.label(egui::RichText::new(summary).size(11.5).color(TEXT_MUTED));
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Verify EC").clicked() {
+                if ui
+                    .button("Verify EC")
+                    .on_hover_text(
+                        "Re-read all managed EC registers now and verify they match daemon state.",
+                    )
+                    .clicked()
+                {
                     self.send_command(Request::VerifyState, "Verify EC");
                 }
             });
@@ -495,9 +537,13 @@ impl TrayApp {
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
-        let (status, last_err) = {
+        let (status, last_err, active_hint) = {
             let g = self.shared.lock().unwrap();
-            (g.latest_status.clone(), g.last_error.clone())
+            (
+                g.latest_status.clone(),
+                g.last_error.clone(),
+                g.last_hint.clone(),
+            )
         };
 
         if let Some(err) = last_err {
@@ -516,73 +562,328 @@ impl TrayApp {
             return;
         };
 
-        // 1. 3-column telemetry row.
-        ui.columns(3, |cols| {
-            card_frame().show(&mut cols[0], |ui| {
-                ui.label(egui::RichText::new("CPU").size(11.5).color(TEXT_MUTED));
-                ui.label(
-                    egui::RichText::new(format!("{} °C", st.telemetry.cpu_temp_c))
-                        .size(22.0)
-                        .strong(),
-                );
-                let frac = (st.telemetry.cpu_temp_c as f32 / 100.0).clamp(0.0, 1.0);
-                let col = if st.telemetry.cpu_temp_c >= 85 {
-                    COL_BOOST
-                } else if st.telemetry.cpu_temp_c >= 70 {
-                    COL_UNCAPPED
-                } else {
-                    COL_QUIET
-                };
-                draw_thin_bar(ui, frac, col);
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(format!("Load {:.0}%", st.telemetry.cpu_util_pct))
+        // Sync live EC charge cap once on first snapshot or whenever not actively editing.
+        if (!self.charge_limit_synced || !self.charge_limit_dirty)
+            && st.telemetry.charge_limit_pct.is_some()
+        {
+            if let Some(pct) = st.telemetry.charge_limit_pct {
+                self.charge_limit_input = pct;
+                self.charge_limit_synced = true;
+            }
+        }
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. 2-column CPU & Fan telemetry row.
+            ui.columns(2, |cols| {
+                card_frame().show(&mut cols[0], |ui| {
+                    ui.label(egui::RichText::new("CPU").size(11.5).color(TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(format!("{} °C", st.telemetry.cpu_temp_c))
+                            .size(22.0)
+                            .strong(),
+                    );
+                    let frac = (st.telemetry.cpu_temp_c as f32 / 100.0).clamp(0.0, 1.0);
+                    let col = if st.telemetry.cpu_temp_c >= 85 {
+                        COL_BOOST
+                    } else if st.telemetry.cpu_temp_c >= 70 {
+                        COL_UNCAPPED
+                    } else {
+                        COL_QUIET
+                    };
+                    draw_thin_bar(ui, frac, col);
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Load {:.0}% • Mode: {}",
+                            st.telemetry.cpu_util_pct,
+                            perf_mode_label(st.telemetry.shift_mode)
+                        ))
                         .size(11.5)
                         .color(TEXT_MUTED),
-                );
+                    );
+                });
+
+                card_frame().show(&mut cols[1], |ui| {
+                    ui.label(egui::RichText::new("Fan").size(11.5).color(TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new(format!("{} RPM", st.telemetry.fan_rpm))
+                            .size(22.0)
+                            .strong(),
+                    );
+                    let frac = (st.telemetry.fan_pct as f32 / 100.0).clamp(0.0, 1.0);
+                    draw_thin_bar(ui, frac, COL_BALANCED);
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Auto blend {:.0}% • {:?} ({}%)",
+                            st.blend_t * 100.0,
+                            st.telemetry.fan_mode,
+                            st.telemetry.fan_pct
+                        ))
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
             });
 
-            card_frame().show(&mut cols[1], |ui| {
-                ui.label(egui::RichText::new("Fan").size(11.5).color(TEXT_MUTED));
-                ui.label(
-                    egui::RichText::new(format!("{} RPM", st.telemetry.fan_rpm))
-                        .size(22.0)
-                        .strong(),
-                );
-                let frac = (st.telemetry.fan_pct as f32 / 100.0).clamp(0.0, 1.0);
-                draw_thin_bar(ui, frac, COL_BALANCED);
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Blend {:.0}% • {:?}",
-                        st.blend_t * 100.0,
-                        st.telemetry.fan_mode
-                    ))
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                );
-            });
+            ui.add_space(10.0);
 
-            card_frame().show(&mut cols[2], |ui| {
-                ui.label(egui::RichText::new("Power").size(11.5).color(TEXT_MUTED));
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} • {}%",
-                        if st.telemetry.ac_online { "AC" } else { "Battery" },
-                        st.telemetry.battery_pct
-                    ))
-                    .size(22.0)
-                    .strong(),
-                );
+            // 2. Hero Thermal & Fan Profile Card.
+            card_frame().show(ui, |ui| {
+                let active_stop = profile_slider_stop(&st);
+                let (badge_text, badge_col) = match active_stop {
+                    0 => ("Quiet", COL_QUIET),
+                    1 => ("Balanced", COL_BALANCED),
+                    2 => ("Uncapped", COL_UNCAPPED),
+                    _ => ("Auto", COL_AUTO),
+                };
+
                 ui.horizontal(|ui| {
-                    let cap_str = st
-                        .telemetry
-                        .charge_limit_pct
-                        .map(|p| format!("Cap {p}%"))
-                        .unwrap_or_else(|| "Cap n/a".to_owned());
-                    ui.label(egui::RichText::new(cap_str).size(11.5).color(TEXT_MUTED));
+                    ui.label(
+                        egui::RichText::new("Thermal & Fan Profile")
+                            .size(15.0)
+                            .strong(),
+                    );
+                    ui.add_space(8.0);
+                    egui::Frame::new()
+                        .fill(BG_WELL)
+                        .stroke(egui::Stroke::new(1.0_f32, badge_col))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new(badge_text).size(11.5).color(badge_col));
+                        });
+                    if let Some(rem) = st.active_override_remaining_secs {
+                        ui.label(
+                            egui::RichText::new(format!("({}m {}s left)", rem / 60, rem % 60))
+                                .size(11.5)
+                                .color(TEXT_MUTED),
+                        );
+                        if ui
+                            .small_button("Resume Auto")
+                            .on_hover_text("Cancel this timed override and return to Auto-Mode now.")
+                            .clicked()
+                        {
+                            self.send_command(Request::SetAutoMode, "Resume Auto");
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                if let Some(new_stop) = draw_profile_slider(ui, active_stop) {
+                    self.apply_slider_stop(new_stop);
+                }
+
+                let caption = match active_stop {
+                    0 => "Quiet — caps fan RPM and scales down CPU power first under heat."
+                        .to_owned(),
+                    1 => "Balanced — stays quiet at idle and ramps smoothly under sustained load."
+                        .to_owned(),
+                    2 => "Uncapped — prioritizes full thermal headroom over fan noise.".to_owned(),
+                    _ => {
+                        let base = "Auto — dynamically blending Quiet ↔ Max curves";
+                        match active_hint.as_ref() {
+                            Some(h) => format!("{base} • {} ({:?})", h.source, h.budget_override),
+                            None => base.to_owned(),
+                        }
+                    }
+                };
+                ui.label(egui::RichText::new(caption).size(12.0).color(TEXT_MUTED));
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    // Only show override duration chips when a manual budget (0..=2) is active.
+                    if active_stop < 3 {
+                        ui.label(
+                            egui::RichText::new("Hold for:")
+                                .size(12.0)
+                                .color(TEXT_MUTED),
+                        )
+                        .on_hover_text(
+                            "Choose how long to hold this manual profile before returning to Auto.",
+                        );
+                        for choice in [
+                            OverrideChoice::Mins30,
+                            OverrideChoice::Hour1,
+                            OverrideChoice::UntilIdle,
+                            OverrideChoice::Indefinite,
+                        ] {
+                            let resp = ui
+                                .selectable_value(&mut self.override_choice, choice, choice.label())
+                                .on_hover_text(choice.tooltip());
+                            if resp.clicked() {
+                                self.apply_slider_stop(active_stop);
+                            }
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cb_on = st.telemetry.cooler_boost;
+                        let btn = egui::Button::new(
+                            egui::RichText::new(if cb_on {
+                                "Cooler Boost: ON"
+                            } else {
+                                "Cooler Boost"
+                            })
+                            .color(if cb_on { TEXT_PRIMARY } else { COL_BOOST }),
+                        )
+                        .fill(if cb_on {
+                            egui::Color32::from_rgb(153, 27, 27)
+                        } else {
+                            BG_WELL
+                        })
+                        .stroke(egui::Stroke::new(1.0_f32, COL_BOOST));
+                        if ui
+                            .add(btn)
+                            .on_hover_text(
+                                "Runs fan at 100% max speed until turned off or timer expires. Very loud.",
+                            )
+                            .clicked()
+                        {
+                            self.send_command(
+                                Request::SetCoolerBoost {
+                                    enabled: !cb_on,
+                                    duration: if !cb_on {
+                                        Some(self.override_choice.to_duration())
+                                    } else {
+                                        None
+                                    },
+                                },
+                                "Cooler Boost",
+                            );
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Performance Mode:")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    )
+                    .on_hover_text(
+                        "CPU power ceiling (MSI 'Shift' EC register 0xD2). Auto-Mode manages this automatically; clicking a mode applies an override.",
+                    );
+                    for (mode, tip) in [
+                        (
+                            ShiftMode::MaxBattery,
+                            "Lowest CPU power limits for maximum battery life.",
+                        ),
+                        (ShiftMode::Silent, "Reduced power ceiling to keep fans quiet."),
+                        (ShiftMode::Balanced, "Standard CPU power and boost behaviour."),
+                        (
+                            ShiftMode::HighPerformance,
+                            "Maximum CPU boost power limits (runs hotter/louder).",
+                        ),
+                    ] {
+                        let active = st.telemetry.shift_mode == mode;
+                        let btn = egui::Button::new(perf_mode_label(mode)).selected(active);
+                        if ui.add(btn).on_hover_text(tip).clicked() {
+                            self.send_command(
+                                Request::SetShiftMode {
+                                    mode,
+                                    duration: Some(self.override_choice.to_duration()),
+                                },
+                                perf_mode_label(mode),
+                            );
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(10.0);
+
+            // 3. Dedicated Battery Card.
+            card_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Battery").size(15.0).strong());
+                    ui.add_space(8.0);
+                    let src = if st.telemetry.ac_online {
+                        "Plugged in"
+                    } else {
+                        "On battery"
+                    };
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}% • {} • {}",
+                            st.telemetry.battery_pct,
+                            src,
+                            format_watts(st.telemetry.charge_rate_mw)
+                        ))
+                        .size(12.5)
+                        .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Charge cap:")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    )
+                    .on_hover_text(
+                        "Stops charging at this percentage to extend battery lifespan (persists in EC across reboots).",
+                    );
+
+                    for preset in [60u8, 80, 100] {
+                        let active = st.telemetry.charge_limit_pct == Some(preset);
+                        if ui
+                            .add(egui::Button::new(format!("{preset}%")).selected(active))
+                            .clicked()
+                        {
+                            self.charge_limit_input = preset;
+                            self.charge_limit_dirty = false;
+                            self.send_command(
+                                Request::SetChargeLimit { percent: preset },
+                                &format!("Charge Cap {preset}%"),
+                            );
+                        }
+                    }
+
+                    let drag = ui
+                        .add(
+                            egui::DragValue::new(&mut self.charge_limit_input)
+                                .range(50..=100)
+                                .suffix("%"),
+                        )
+                        .on_hover_text("Custom charge limit (50–100%). Click Apply to write to EC.");
+                    if drag.changed() {
+                        self.charge_limit_dirty = true;
+                    }
+                    if ui.button("Apply").clicked() {
+                        self.charge_limit_dirty = false;
+                        self.send_command(
+                            Request::SetChargeLimit {
+                                percent: self.charge_limit_input,
+                            },
+                            "Set Charge Cap",
+                        );
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("One-shot top-up:")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    )
+                    .on_hover_text(
+                        "Temporarily raises the charge limit to the target once, then automatically restores your previous cap when reached or unplugged.",
+                    );
                     if st.top_up_active {
-                        if ui.small_button("Cancel Top-Up").clicked() {
+                        let t = st.top_up_target_pct.unwrap_or(100);
+                        let r = st.top_up_revert_pct.unwrap_or(60);
+                        ui.label(
+                            egui::RichText::new(format!("Active: charging to {t}% (reverts to {r}%)"))
+                                .size(12.0)
+                                .color(COL_BALANCED),
+                        );
+                        if ui.button("Cancel Top-Up").clicked() {
                             self.send_command(Request::CancelTopUp, "Cancel Top-Up");
                         }
                     } else {
@@ -590,8 +891,13 @@ impl TrayApp {
                             egui::DragValue::new(&mut self.top_up_target_input)
                                 .range(50..=100)
                                 .suffix("%"),
-                        );
-                        if ui.small_button("Top-Up").clicked() {
+                        )
+                        .on_hover_text("Target percentage to charge to once (default 100%).");
+                        if ui
+                            .button("Charge Once")
+                            .on_hover_text("Start one-shot charge to target %, then auto-revert.")
+                            .clicked()
+                        {
                             self.send_command(
                                 Request::StartTopUp {
                                     target_pct: Some(self.top_up_target_input),
@@ -602,249 +908,310 @@ impl TrayApp {
                         }
                     }
                 });
-                ui.label(
-                    egui::RichText::new(format!("{} mW", st.telemetry.charge_rate_mw))
-                        .size(11.0)
-                        .color(TEXT_MUTED),
-                );
             });
-        });
-
-        ui.add_space(10.0);
-
-        // 2. Hero Profile Card with 4-stop slider (Quiet — Balanced — Uncapped — Auto).
-        card_frame().show(ui, |ui| {
-            let active_stop = profile_slider_stop(&st);
-            let (badge_text, badge_col) = match active_stop {
-                0 => ("Quiet", COL_QUIET),
-                1 => ("Balanced", COL_BALANCED),
-                2 => ("Uncapped", COL_UNCAPPED),
-                _ => ("Auto", COL_AUTO),
-            };
-
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Profile").size(15.0).strong());
-                ui.add_space(8.0);
-                egui::Frame::new()
-                    .fill(BG_WELL)
-                    .stroke(egui::Stroke::new(1.0_f32, badge_col))
-                    .corner_radius(egui::CornerRadius::same(10))
-                    .inner_margin(egui::Margin::symmetric(8, 2))
-                    .show(ui, |ui| {
-                        ui.label(egui::RichText::new(badge_text).size(11.5).color(badge_col));
-                    });
-                if let Some(rem) = st.active_override_remaining_secs {
-                    ui.label(
-                        egui::RichText::new(format!("({}m {}s left)", rem / 60, rem % 60))
-                            .size(11.5)
-                            .color(TEXT_MUTED),
-                    );
-                }
-            });
-
-            ui.add_space(8.0);
-            if let Some(new_stop) = draw_profile_slider(ui, active_stop) {
-                self.apply_slider_stop(new_stop);
-            }
-
-            let caption = match active_stop {
-                0 => "Quiet — caps fan RPM and scales down power first under heat.",
-                1 => "Balanced — stays quiet at idle and ramps smoothly under sustained load.",
-                2 => "Uncapped — prioritizes full thermal headroom over fan noise.",
-                _ => "Auto Fan & Power — dynamically blending Quiet ↔ Max curves.",
-            };
-            ui.label(egui::RichText::new(caption).size(12.0).color(TEXT_MUTED));
 
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Override:").size(12.0).color(TEXT_MUTED));
-                for choice in [
-                    OverrideChoice::Indefinite,
-                    OverrideChoice::Mins30,
-                    OverrideChoice::Hour1,
-                    OverrideChoice::UntilIdle,
-                ] {
-                    ui.selectable_value(&mut self.override_choice, choice, choice.label());
-                }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let cb_on = st.telemetry.cooler_boost;
-                    let btn = egui::Button::new(
-                        egui::RichText::new(if cb_on {
-                            "Cooler Boost: ON"
-                        } else {
-                            "Cooler Boost"
-                        })
-                        .color(if cb_on { TEXT_PRIMARY } else { COL_BOOST }),
+            // 4. Device Controls Card (Keyboard Backlight & Win/Fn Swap).
+            card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Keyboard Backlight:")
+                            .size(12.0)
+                            .color(TEXT_MUTED),
                     )
-                    .fill(if cb_on {
-                        egui::Color32::from_rgb(153, 27, 27)
-                    } else {
-                        BG_WELL
-                    })
-                    .stroke(egui::Stroke::new(1.0_f32, COL_BOOST));
-                    if ui.add(btn).clicked() {
-                        self.send_command(
-                            Request::SetCoolerBoost {
-                                enabled: !cb_on,
-                                duration: None,
-                            },
-                            "Cooler Boost",
-                        );
+                    .on_hover_text("Set EC keyboard backlight brightness (register 0xD3).");
+                    for (level, label) in [(0u8, "Off"), (1, "Low"), (2, "Med"), (3, "High")] {
+                        let active = st.telemetry.keyboard_backlight == Some(level);
+                        if ui
+                            .add(egui::Button::new(label).selected(active))
+                            .clicked()
+                        {
+                            self.send_command(
+                                Request::SetKeyboardBacklight { level },
+                                &format!("Keyboard {label}"),
+                            );
+                        }
+                    }
+
+                    ui.add_space(16.0);
+                    let mut swapped = st.telemetry.fn_swapped.unwrap_or(false);
+                    if ui
+                        .checkbox(&mut swapped, "Swap Win & Fn keys")
+                        .on_hover_text(
+                            "Swaps the Windows and Fn keys in EC firmware (register 0xE8 bit 4).",
+                        )
+                        .changed()
+                    {
+                        self.send_command(Request::SetFnSwap { swapped }, "Win/Fn Swap");
                     }
                 });
-            });
-        });
-
-        ui.add_space(10.0);
-
-        // 3. Compact Advanced Card (Shift override & Charge Cap).
-        card_frame().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("Shift:").size(12.0).color(TEXT_MUTED));
-                for (label, mode) in [
-                    ("MaxBattery", ShiftMode::MaxBattery),
-                    ("Silent", ShiftMode::Silent),
-                    ("Balanced", ShiftMode::Balanced),
-                    ("HighPerf", ShiftMode::HighPerformance),
-                ] {
-                    if ui.button(label).clicked() {
-                        self.send_command(
-                            Request::SetShiftMode {
-                                mode,
-                                duration: Some(self.override_choice.to_duration()),
-                            },
-                            label,
-                        );
-                    }
-                }
-                ui.add_space(12.0);
-                ui.label(egui::RichText::new("Charge Cap %:").size(12.0).color(TEXT_MUTED));
-                ui.add(egui::DragValue::new(&mut self.charge_limit_input).range(50..=100));
-                if ui.button("Apply Cap").clicked() {
-                    self.send_command(
-                        Request::SetChargeLimit {
-                            percent: self.charge_limit_input,
-                        },
-                        "Set Charge Limit",
-                    );
-                }
-                ui.add_space(12.0);
-                self.handle_startup_toggle(ui, "Start with Windows");
             });
         });
     }
 
     fn draw_curve_editor(&mut self, ui: &mut egui::Ui) {
         let board = BoardProfile::ms_14c4();
-        card_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Anchor:");
-                ui.selectable_value(
-                    &mut self.curve_target,
-                    CurveTarget::QuietAnchor,
-                    "Quiet Anchor (t=0.0)",
-                );
-                ui.selectable_value(
-                    &mut self.curve_target,
-                    CurveTarget::MaxAnchor,
-                    "Max Anchor (t=1.0)",
-                );
-                ui.add_space(16.0);
-                ui.label("Preview Blend:");
-                ui.add(egui::Slider::new(&mut self.preview_blend_t, 0.0..=1.0).step_by(0.05));
-            });
+        let status_snap = self.shared.lock().unwrap().latest_status.clone();
 
-            let blended = blend_curves(
-                &self.daemon_cfg.quiet_anchor,
-                &self.daemon_cfg.max_anchor,
-                self.preview_blend_t,
-                self.daemon_cfg.min_low_hysteresis_c,
-            );
-            let cpu_temp = self
-                .shared
-                .lock()
-                .unwrap()
-                .latest_status
-                .as_ref()
-                .map(|s| s.telemetry.cpu_temp_c);
+        if let Some(deadline) = self.preview_test_until {
+            if Instant::now() >= deadline {
+                self.preview_test_until = None;
+            }
+        }
 
-            ui.add_space(6.0);
-            draw_curve_plot(
-                ui,
-                &self.daemon_cfg.quiet_anchor,
-                &self.daemon_cfg.max_anchor,
-                &blended,
-                board.max_speed,
-                cpu_temp,
-            );
-        });
-
-        ui.add_space(10.0);
-
-        card_frame().show(ui, |ui| {
-            let curve = match self.curve_target {
-                CurveTarget::QuietAnchor => &mut self.daemon_cfg.quiet_anchor,
-                CurveTarget::MaxAnchor => &mut self.daemon_cfg.max_anchor,
-            };
-
-            egui::Grid::new("curve_table")
-                .num_columns(8)
-                .spacing([8.0, 4.0])
-                .show(ui, |ui| {
-                    ui.label("Band");
-                    for i in 0..7 {
-                        ui.label(format!("B{i}"));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            card_frame().show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Anchor:");
+                    let quiet_sel = self.curve_target == CurveTarget::QuietAnchor;
+                    let quiet_btn = egui::Button::new(
+                        egui::RichText::new("Quiet").color(if quiet_sel {
+                            TEXT_PRIMARY
+                        } else {
+                            COL_QUIET
+                        }),
+                    )
+                    .fill(if quiet_sel {
+                        egui::Color32::from_rgba_unmultiplied(32, 178, 140, 55)
+                    } else {
+                        BG_WELL
+                    })
+                    .stroke(egui::Stroke::new(1.2_f32, COL_QUIET));
+                    if ui
+                        .add(quiet_btn)
+                        .on_hover_text("Edit the quietest boundary curve (used at 0% Auto blend).")
+                        .clicked()
+                    {
+                        self.curve_target = CurveTarget::QuietAnchor;
                     }
-                    ui.end_row();
 
-                    ui.label("Speed (%)");
-                    for s in &mut curve.speeds {
-                        ui.add(egui::DragValue::new(s).range(board.min_speed..=board.max_speed));
+                    let max_sel = self.curve_target == CurveTarget::MaxAnchor;
+                    let max_btn = egui::Button::new(
+                        egui::RichText::new("Max").color(if max_sel {
+                            TEXT_PRIMARY
+                        } else {
+                            COL_UNCAPPED
+                        }),
+                    )
+                    .fill(if max_sel {
+                        egui::Color32::from_rgba_unmultiplied(245, 158, 11, 55)
+                    } else {
+                        BG_WELL
+                    })
+                    .stroke(egui::Stroke::new(1.2_f32, COL_UNCAPPED));
+                    if ui
+                        .add(max_btn)
+                        .on_hover_text(
+                            "Edit the maximum cooling boundary curve (used at 100% Auto blend).",
+                        )
+                        .clicked()
+                    {
+                        self.curve_target = CurveTarget::MaxAnchor;
                     }
-                    ui.end_row();
 
-                    ui.label("Up (°C)");
-                    for t in &mut curve.up_thresholds {
-                        ui.add(egui::DragValue::new(t).range(25..=100));
-                    }
-                    ui.label("-");
-                    ui.end_row();
-
-                    ui.label("Hyst (°C)");
-                    for d in &mut curve.down_deltas {
-                        ui.add(egui::DragValue::new(d).range(1..=25));
-                    }
-                    ui.label("-");
-                    ui.end_row();
+                    ui.add_space(16.0);
+                    ui.label("Preview (Quiet ↔ Max):")
+                        .on_hover_text(
+                            "Preview how Auto-Mode blends between Quiet (0%) and Max (100%).",
+                        );
+                    ui.add(
+                        egui::Slider::new(&mut self.preview_blend_t, 0.0..=1.0)
+                            .step_by(0.05)
+                            .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                    );
                 });
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui.button("Validate").clicked() {
-                    self.curve_feedback = Some(match self.daemon_cfg.validate(&board) {
-                        Ok(()) => "Config & curves are valid for MS-14C4.".to_owned(),
-                        Err(e) => format!("Validation error: {e}"),
-                    });
-                }
-                if ui.button("Reload").clicked() {
-                    self.daemon_cfg = load_daemon_config_or_default();
-                    self.curve_feedback =
-                        Some("Reloaded config from disk (or defaults).".to_owned());
-                }
-                let save_btn = egui::Button::new(
-                    egui::RichText::new("Save & Reload").color(TEXT_PRIMARY),
-                )
-                .fill(egui::Color32::from_rgb(30, 96, 160));
-                if ui.add(save_btn).clicked() {
-                    self.curve_feedback = Some(self.save_and_reload_config(&board));
-                }
+                let blended = blend_curves(
+                    &self.daemon_cfg.quiet_anchor,
+                    &self.daemon_cfg.max_anchor,
+                    self.preview_blend_t,
+                    self.daemon_cfg.min_low_hysteresis_c,
+                );
+                let cpu_temp = status_snap.as_ref().map(|s| s.telemetry.cpu_temp_c);
+
+                ui.add_space(6.0);
+                draw_curve_plot(
+                    ui,
+                    &self.daemon_cfg.quiet_anchor,
+                    &self.daemon_cfg.max_anchor,
+                    &blended,
+                    board.max_speed,
+                    cpu_temp,
+                );
+
+                ui.add_space(4.0);
+                let readout = match &status_snap {
+                    Some(st) => format!(
+                        "Now: {} °C  •  {} RPM ({}%)  •  Live Auto blend {:.0}%",
+                        st.telemetry.cpu_temp_c,
+                        st.telemetry.fan_rpm,
+                        st.telemetry.fan_pct,
+                        st.blend_t * 100.0
+                    ),
+                    None => "Daemon disconnected — showing offline curve preview".to_owned(),
+                };
+                ui.label(egui::RichText::new(readout).size(12.0).color(TEXT_MUTED));
             });
 
-            if let Some(fb) = &self.curve_feedback {
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
-            }
+            ui.add_space(10.0);
+
+            let (tint_fill, tint_stroke) = match self.curve_target {
+                CurveTarget::QuietAnchor => (
+                    egui::Color32::from_rgba_unmultiplied(32, 178, 140, 22),
+                    COL_QUIET,
+                ),
+                CurveTarget::MaxAnchor => (
+                    egui::Color32::from_rgba_unmultiplied(245, 158, 11, 22),
+                    COL_UNCAPPED,
+                ),
+            };
+
+            card_frame().show(ui, |ui| {
+                egui::Frame::new()
+                    .fill(tint_fill)
+                    .stroke(egui::Stroke::new(1.0_f32, tint_stroke))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(10))
+                    .show(ui, |ui| {
+                        let curve = match self.curve_target {
+                            CurveTarget::QuietAnchor => &mut self.daemon_cfg.quiet_anchor,
+                            CurveTarget::MaxAnchor => &mut self.daemon_cfg.max_anchor,
+                        };
+
+                        egui::Grid::new("curve_table")
+                            .num_columns(8)
+                            .spacing([8.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label("Step");
+                                for i in 0..7 {
+                                    ui.label(format!("B{i}"));
+                                }
+                                ui.end_row();
+
+                                ui.label("Speed (%)").on_hover_text(
+                                    "Target fan speed in EC units for each temperature band.",
+                                );
+                                for s in &mut curve.speeds {
+                                    ui.add(
+                                        egui::DragValue::new(s)
+                                            .range(board.min_speed..=board.max_speed),
+                                    );
+                                }
+                                ui.end_row();
+
+                                ui.label("Up (°C)").on_hover_text(
+                                    "Temperature where the fan steps up to the next band.",
+                                );
+                                for t in &mut curve.up_thresholds {
+                                    ui.add(egui::DragValue::new(t).range(25..=100));
+                                }
+                                ui.label("-");
+                                ui.end_row();
+
+                                ui.label("Hyst (°C)").on_hover_text(
+                                    "Degrees below Up (°C) before stepping back down.",
+                                );
+                                for (idx, d) in curve.down_deltas.iter_mut().enumerate() {
+                                    let off_at = curve.up_thresholds[idx].saturating_sub(*d);
+                                    ui.add(egui::DragValue::new(d).range(1..=25))
+                                        .on_hover_text(format!("Turns off at {off_at} °C"));
+                                }
+                                ui.label("-");
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(deadline) = self.preview_test_until {
+                        let secs_left = deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .max(1);
+                        ui.label(
+                            egui::RichText::new(format!("Testing curve… {secs_left}s"))
+                                .color(COL_BALANCED),
+                        );
+                        if ui.button("Stop Test").clicked() {
+                            self.preview_test_until = None;
+                            self.send_command(Request::SetAutoMode, "Stop Curve Test");
+                        }
+                    } else if ui
+                        .button("Test 15s")
+                        .on_hover_text(
+                            "Temporarily apply the selected curve to the live EC for 15 seconds to hear it before saving.",
+                        )
+                        .clicked()
+                    {
+                        let curve = match self.curve_target {
+                            CurveTarget::QuietAnchor => self.daemon_cfg.quiet_anchor,
+                            CurveTarget::MaxAnchor => self.daemon_cfg.max_anchor,
+                        };
+                        if let Err(e) = curve.validate_for_board(&board) {
+                            self.curve_feedback = Some(format!("Cannot test invalid curve: {e}"));
+                        } else {
+                            let spec = FanCurveSpec {
+                                up_thresholds: curve.up_thresholds,
+                                down_deltas: curve.down_deltas,
+                                speeds: curve.speeds,
+                            };
+                            if self.send_command(
+                                Request::PreviewCurve {
+                                    curve: spec,
+                                    ttl_secs: 15,
+                                },
+                                "Preview Curve (15s)",
+                            ) {
+                                self.preview_test_until =
+                                    Some(Instant::now() + Duration::from_secs(15));
+                                self.curve_feedback = Some(
+                                    "Testing curve on live EC for 15 seconds (auto-reverts)."
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                    }
+
+                    if ui
+                        .button("Validate")
+                        .on_hover_text("Check thresholds, hysteresis, and speeds against board limits.")
+                        .clicked()
+                    {
+                        self.curve_feedback = Some(match self.daemon_cfg.validate(&board) {
+                            Ok(()) => "Config & curves are valid for MS-14C4.".to_owned(),
+                            Err(e) => format!("Validation error: {e}"),
+                        });
+                    }
+                    if ui
+                        .button("Reload")
+                        .on_hover_text("Discard unsaved edits and reload from config.toml.")
+                        .clicked()
+                    {
+                        self.daemon_cfg = load_daemon_config_or_default();
+                        self.curve_feedback =
+                            Some("Reloaded config from disk (or defaults).".to_owned());
+                    }
+                    let save_btn = egui::Button::new(
+                        egui::RichText::new("Save & Reload").color(TEXT_PRIMARY),
+                    )
+                    .fill(egui::Color32::from_rgb(30, 96, 160));
+                    if ui
+                        .add(save_btn)
+                        .on_hover_text(
+                            "Validate, write C:\\ProgramData\\msi-oxide-ec\\config.toml (or draft), and reload daemon.",
+                        )
+                        .clicked()
+                    {
+                        self.curve_feedback = Some(self.save_and_reload_config(&board));
+                    }
+                });
+
+                if let Some(fb) = &self.curve_feedback {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
+                }
+            });
         });
     }
 
@@ -887,80 +1254,310 @@ impl TrayApp {
         }
     }
 
-    fn draw_automation(&mut self, ui: &mut egui::Ui) {
-        card_frame().show(ui, |ui| {
-            ui.label(egui::RichText::new("Windows Startup").size(14.0).strong());
-            ui.add_space(4.0);
-            self.handle_startup_toggle(ui, "Start Oxide EC with Windows (minimized to tray)");
-        });
-
-        ui.add_space(10.0);
-
+    fn draw_settings(&mut self, ui: &mut egui::Ui) {
+        let board = BoardProfile::ms_14c4();
         let (session, hint) = {
             let g = self.shared.lock().unwrap();
             (g.last_session.clone(), g.last_hint.clone())
         };
 
-        card_frame().show(ui, |ui| {
-            ui.label(egui::RichText::new("Live Session Sensors").size(14.0).strong());
-            ui.add_space(4.0);
-            ui.label(format!(
-                "Foreground exe: {}",
-                session.foreground_exe.as_deref().unwrap_or("<none>")
-            ));
-            ui.label(format!("Mic active: {}", session.mic_active));
-            ui.label(format!("Local hour: {:02}:00", session.local_hour));
-            ui.label(match hint {
-                Some(h) => format!(
-                    "Active ContextHint: {} -> {:?} (ttl {}s)",
-                    h.source, h.budget_override, h.ttl_secs
-                ),
-                None => "Active ContextHint: <none>".to_owned(),
-            });
-        });
-
-        ui.add_space(10.0);
-
-        card_frame().show(ui, |ui| {
-            ui.label(egui::RichText::new("Automation Rules").size(14.0).strong());
-            ui.add_space(4.0);
-            let mut rules = self.shared.lock().unwrap().rules.clone();
-
-            ui.checkbox(&mut rules.enabled, "Enable user-session ContextHint automation");
-            ui.checkbox(&mut rules.mic_active_quiet, "Force Quiet budget while microphone is active");
-            ui.checkbox(&mut rules.quiet_hours_enabled, "Enable Quiet Hours window");
-
-            ui.horizontal(|ui| {
-                ui.label("Quiet hours start (0-23):");
-                ui.add(egui::DragValue::new(&mut rules.quiet_hours_start_hour).range(0..=23));
-                ui.label("end (0-23):");
-                ui.add(egui::DragValue::new(&mut rules.quiet_hours_end_hour).range(0..=23));
-                ui.label("Hint TTL (s):");
-                ui.add(egui::DragValue::new(&mut rules.ttl_secs).range(5..=300));
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // 1. Windows Startup Card.
+            card_frame().show(ui, |ui| {
+                ui.label(egui::RichText::new("Windows Startup").size(14.0).strong());
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.start_at_login,
+                        "Start Oxide EC with Windows (minimized to tray)",
+                    )
+                    .on_hover_text(
+                        "Registers HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\OxideEC to launch minimized at login (no admin required).",
+                    )
+                    .changed()
+                {
+                    match crate::startup::set_startup_enabled(self.start_at_login) {
+                        Ok(msg) => {
+                            self.shared.lock().unwrap().last_action_msg = Some(msg);
+                        }
+                        Err(e) => {
+                            self.start_at_login = !self.start_at_login;
+                            self.shared.lock().unwrap().last_action_msg =
+                                Some(format!("Startup setting failed: {e}"));
+                        }
+                    }
+                }
             });
 
-            ui.add_space(6.0);
-            ui.label("Quiet apps (comma-separated exe names, e.g. zoom.exe, teams.exe):");
-            ui.text_edit_singleline(&mut self.quiet_apps_text);
+            ui.add_space(10.0);
 
-            ui.label("Uncapped apps (comma-separated exe names, e.g. blender.exe, rustc.exe):");
-            ui.text_edit_singleline(&mut self.uncapped_apps_text);
+            // 2. Smart Automation Card.
+            card_frame().show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Smart Automation (User Session)")
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                let live = format!(
+                    "Currently: App={} • Mic={} • Time={:02}:00 • Rule={}",
+                    session.foreground_exe.as_deref().unwrap_or("<none>"),
+                    if session.mic_active { "active" } else { "idle" },
+                    session.local_hour,
+                    hint.as_ref()
+                        .map(|h| format!("{} -> {:?}", h.source, h.budget_override))
+                        .unwrap_or_else(|| "none".to_owned())
+                );
+                ui.label(egui::RichText::new(live).size(11.5).color(TEXT_MUTED));
+                ui.add_space(6.0);
 
-            rules.quiet_apps = parse_csv_list(&self.quiet_apps_text);
-            rules.uncapped_apps = parse_csv_list(&self.uncapped_apps_text);
-            self.shared.lock().unwrap().rules = rules.clone();
+                let mut rules = self.shared.lock().unwrap().rules.clone();
 
-            ui.add_space(8.0);
-            if ui.button("Save Rules").clicked() {
-                self.rules_feedback = Some(match rules.save() {
-                    Ok(p) => format!("Saved rules to {}", p.display()),
-                    Err(e) => format!("Failed to save rules: {e}"),
+                ui.checkbox(
+                    &mut rules.enabled,
+                    "Adjust automatically based on desktop activity",
+                )
+                .on_hover_text("Sends advisory ContextHint signals to Auto-Mode every 5 seconds.");
+                ui.checkbox(
+                    &mut rules.mic_active_quiet,
+                    "Prefer Quiet while microphone is active",
+                )
+                .on_hover_text(
+                    "Detects active audio capture sessions (calls/recordings) and requests Quiet budget.",
+                );
+                ui.checkbox(&mut rules.quiet_hours_enabled, "Enable Quiet Hours schedule")
+                    .on_hover_text("Prefers Quiet budget during the configured local hour window.");
+
+                ui.horizontal(|ui| {
+                    ui.label("Quiet hours start (0–23):");
+                    ui.add(egui::DragValue::new(&mut rules.quiet_hours_start_hour).range(0..=23));
+                    ui.label("end (0–23):");
+                    ui.add(egui::DragValue::new(&mut rules.quiet_hours_end_hour).range(0..=23));
+                    ui.label("Hint TTL (s):")
+                        .on_hover_text("Seconds each hint stays active before expiring.");
+                    ui.add(egui::DragValue::new(&mut rules.ttl_secs).range(5..=300));
                 });
-            }
 
-            if let Some(fb) = &self.rules_feedback {
-                ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
-            }
+                ui.add_space(6.0);
+                ui.label("Quiet apps (comma-separated .exe, e.g. zoom.exe, teams.exe):");
+                ui.text_edit_singleline(&mut self.quiet_apps_text);
+
+                ui.label("Uncapped apps (comma-separated .exe, e.g. blender.exe, rustc.exe):");
+                ui.text_edit_singleline(&mut self.uncapped_apps_text);
+
+                rules.quiet_apps = parse_csv_list(&self.quiet_apps_text);
+                rules.uncapped_apps = parse_csv_list(&self.uncapped_apps_text);
+                self.shared.lock().unwrap().rules = rules.clone();
+
+                ui.add_space(8.0);
+                if ui.button("Save Rules").clicked() {
+                    self.rules_feedback = Some(match rules.save() {
+                        Ok(p) => format!("Saved rules to {}", p.display()),
+                        Err(e) => format!("Failed to save rules: {e}"),
+                    });
+                }
+
+                if let Some(fb) = &self.rules_feedback {
+                    ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // 3. Collapsible Advanced Policy Limits Card.
+            card_frame().show(ui, |ui| {
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Advanced — Automation & Policy Limits")
+                        .size(14.0)
+                        .strong(),
+                )
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Behaviour")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.checkbox(
+                        &mut self.daemon_cfg.os_power_hints_enabled,
+                        "Sync Windows power mode (PERFEPP / PERFBOOSTMODE)",
+                    )
+                    .on_hover_text(
+                        "config.toml: os_power_hints_enabled — steers Windows processor EPP and boost mode to match your noise budget.",
+                    );
+                    ui.checkbox(
+                        &mut self.daemon_cfg.away_boost_enabled,
+                        "Allow sustained HighPerformance while away on AC",
+                    )
+                    .on_hover_text(
+                        "config.toml: away_boost_enabled — permits full performance cooling when you are away, plugged in, with the lid open.",
+                    );
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Fan & Blend Limits")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    egui::Grid::new("adv_fan_limits")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Quiet max fan (RPM)")
+                                .on_hover_text("config.toml: quiet_max_rpm — soft RPM ceiling for Quiet budget.");
+                            ui.add(
+                                egui::DragValue::new(&mut self.daemon_cfg.quiet_max_rpm)
+                                    .range(1200..=6000)
+                                    .speed(50.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Balanced max fan (RPM)")
+                                .on_hover_text("config.toml: balanced_max_rpm — soft RPM ceiling for Balanced budget.");
+                            ui.add(
+                                egui::DragValue::new(&mut self.daemon_cfg.balanced_max_rpm)
+                                    .range(1500..=6500)
+                                    .speed(50.0),
+                            );
+                            ui.end_row();
+
+                            ui.label("Quiet max blend (%)")
+                                .on_hover_text("config.toml: quiet_max_blend_t — highest Quiet↔Max blend allowed under Quiet budget.");
+                            let mut q_pct = (self.daemon_cfg.quiet_max_blend_t * 100.0).round();
+                            if ui
+                                .add(egui::DragValue::new(&mut q_pct).range(0.0..=100.0).suffix("%"))
+                                .changed()
+                            {
+                                self.daemon_cfg.quiet_max_blend_t = (q_pct / 100.0).clamp(0.0, 1.0);
+                            }
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Battery Thresholds")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    egui::Grid::new("adv_batt_limits")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Low battery -> Battery Saver (%)")
+                                .on_hover_text("config.toml: low_battery_pct — caps Shift to MaxBattery on battery at/below this %.");
+                            ui.add(
+                                egui::DragValue::new(&mut self.daemon_cfg.low_battery_pct)
+                                    .range(5..=60)
+                                    .suffix("%"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Mid battery -> Silent (%)")
+                                .on_hover_text("config.toml: mid_battery_pct — caps Shift to Silent on battery at/below this %.");
+                            ui.add(
+                                egui::DragValue::new(&mut self.daemon_cfg.mid_battery_pct)
+                                    .range(10..=90)
+                                    .suffix("%"),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("Smoothing (Slew & Dwell)")
+                            .size(12.5)
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    egui::Grid::new("adv_smoothing")
+                        .num_columns(2)
+                        .spacing([12.0, 4.0])
+                        .show(ui, |ui| {
+                            ui.label("Ramp up speed (%/min)")
+                                .on_hover_text("config.toml: slew_up_per_min — max blend_t increase per minute.");
+                            let mut up_pct = (self.daemon_cfg.slew_up_per_min * 100.0).round();
+                            if ui
+                                .add(egui::DragValue::new(&mut up_pct).range(5.0..=200.0).suffix("%/m"))
+                                .changed()
+                            {
+                                self.daemon_cfg.slew_up_per_min = up_pct / 100.0;
+                            }
+                            ui.end_row();
+
+                            ui.label("Ramp down speed (%/min)")
+                                .on_hover_text("config.toml: slew_down_per_min — max blend_t decrease per minute.");
+                            let mut dn_pct = (self.daemon_cfg.slew_down_per_min * 100.0).round();
+                            if ui
+                                .add(egui::DragValue::new(&mut dn_pct).range(5.0..=200.0).suffix("%/m"))
+                                .changed()
+                            {
+                                self.daemon_cfg.slew_down_per_min = dn_pct / 100.0;
+                            }
+                            ui.end_row();
+
+                            ui.label("Min curve dwell (s)")
+                                .on_hover_text("config.toml: min_curve_dwell_secs — minimum seconds between curve writes.");
+                            ui.add(
+                                egui::DragValue::new(&mut self.daemon_cfg.min_curve_dwell_secs)
+                                    .range(5.0..=180.0)
+                                    .suffix("s"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Min mode dwell (s)")
+                                .on_hover_text("config.toml: min_shift_dwell_secs — minimum seconds between Shift changes.");
+                            ui.add(
+                                egui::DragValue::new(&mut self.daemon_cfg.min_shift_dwell_secs)
+                                    .range(10.0..=300.0)
+                                    .suffix("s"),
+                            );
+                            ui.end_row();
+                        });
+
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .button("Reload Daemon")
+                            .on_hover_text("Tell daemon to reload config.toml from disk now.")
+                            .clicked()
+                        {
+                            self.daemon_cfg = load_daemon_config_or_default();
+                            let ok = self.send_command(Request::ReloadConfig, "Reload Config");
+                            self.advanced_feedback = Some(if ok {
+                                "Daemon reloaded config.toml.".to_owned()
+                            } else {
+                                "Daemon reload failed.".to_owned()
+                            });
+                        }
+                        if ui
+                            .button("Save & Reload Daemon")
+                            .on_hover_text("Validate, write config.toml (or draft), and reload daemon.")
+                            .clicked()
+                        {
+                            self.advanced_feedback = Some(self.save_and_reload_config(&board));
+                        }
+                        if ui
+                            .button("Restore Defaults")
+                            .on_hover_text("Reset in-memory policy settings to built-in defaults (does not save until you click Save).")
+                            .clicked()
+                        {
+                            self.daemon_cfg = DaemonConfig::default();
+                            self.advanced_feedback = Some(
+                                "Restored built-in defaults in editor (click Save & Reload Daemon to apply)."
+                                    .to_owned(),
+                            );
+                        }
+                    });
+
+                    if let Some(fb) = &self.advanced_feedback {
+                        ui.add_space(4.0);
+                        ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
+                    }
+                });
+            });
         });
     }
 }
@@ -1028,7 +1625,7 @@ impl eframe::App for TrayApp {
             .show(ctx, |ui| match self.tab {
                 ActiveTab::Dashboard => self.draw_dashboard(ui),
                 ActiveTab::CurveEditor => self.draw_curve_editor(ui),
-                ActiveTab::Automation => self.draw_automation(ui),
+                ActiveTab::Automation => self.draw_settings(ui),
             });
 
         if self.shared.lock().unwrap().window_visible {
@@ -1056,7 +1653,7 @@ fn draw_profile_slider(ui: &mut egui::Ui, active_stop: u8) -> Option<u8> {
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
 
-    let pad_x = 28.0_f32;
+    let pad_x = 32.0_f32;
     let track_y = rect.top() + 14.0;
     let left_x = rect.left() + pad_x;
     let right_x = rect.right() - pad_x;
@@ -1087,12 +1684,10 @@ fn draw_profile_slider(ui: &mut egui::Ui, active_stop: u8) -> Option<u8> {
         }
     };
 
-    // Base track.
     painter.line_segment(
         [egui::pos2(left_x, track_y), egui::pos2(right_x, track_y)],
         egui::Stroke::new(4.0_f32, BG_WELL),
     );
-    // Active filled track segment.
     let active_x = stop_x(preview_stop);
     let col = stop_color(preview_stop);
     painter.line_segment(
@@ -1125,6 +1720,13 @@ fn draw_profile_slider(ui: &mut egui::Ui, active_stop: u8) -> Option<u8> {
         );
     }
 
+    response.on_hover_text(
+        "Quiet: low RPM, caps CPU power first.\n\
+         Balanced: quiet at idle, ramps under sustained load.\n\
+         Uncapped: full cooling & full CPU power.\n\
+         Auto: blends Quiet ↔ Max from load, battery, and rules.",
+    );
+
     commit_stop
 }
 
@@ -1143,6 +1745,16 @@ fn parse_csv_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn curve_speed_at_temp(c: &FanCurve, temp: u8) -> u8 {
+    let mut band = 0usize;
+    for (i, &t) in c.up_thresholds.iter().enumerate() {
+        if temp >= t {
+            band = i + 1;
+        }
+    }
+    c.speeds[band]
+}
+
 fn draw_curve_plot(
     ui: &mut egui::Ui,
     quiet: &FanCurve,
@@ -1151,7 +1763,7 @@ fn draw_curve_plot(
     max_speed: u8,
     cpu_temp: Option<u8>,
 ) {
-    let desired = egui::vec2(ui.available_width().max(320.0), 195.0);
+    let desired = egui::vec2(ui.available_width().max(320.0), 210.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
@@ -1163,29 +1775,55 @@ fn draw_curve_plot(
         egui::StrokeKind::Outside,
     );
 
+    let plot_left = rect.left() + 38.0;
+    let plot_right = rect.right() - 14.0;
+    let plot_top = rect.top() + 20.0;
+    let plot_bottom = rect.bottom() - 24.0;
+    let plot_w = (plot_right - plot_left).max(1.0);
+    let plot_h = (plot_bottom - plot_top).max(1.0);
+
     let to_screen = |temp: f32, speed: f32| -> egui::Pos2 {
         let x_norm = ((temp - 30.0) / 70.0).clamp(0.0, 1.0);
         let y_norm = (speed / max_speed.max(1) as f32).clamp(0.0, 1.0);
         egui::pos2(
-            rect.left() + 14.0 + x_norm * (rect.width() - 28.0),
-            rect.bottom() - 14.0 - y_norm * (rect.height() - 28.0),
+            plot_left + x_norm * plot_w,
+            plot_bottom - y_norm * plot_h,
         )
     };
 
-    // Subtle background grid at 40/60/80°C and 25/50/75/100%.
     let grid_col = egui::Color32::from_rgb(37, 44, 58); // #252C3A
-    for temp in [40.0_f32, 60.0, 80.0] {
-        let x = to_screen(temp, 0.0).x;
+    for temp in [30u8, 40, 50, 60, 70, 80, 90, 100] {
+        let x = to_screen(temp as f32, 0.0).x;
         painter.line_segment(
-            [egui::pos2(x, rect.top() + 8.0), egui::pos2(x, rect.bottom() - 8.0)],
+            [egui::pos2(x, plot_top), egui::pos2(x, plot_bottom)],
             egui::Stroke::new(1.0_f32, grid_col),
         );
+        let lbl = if temp == 100 {
+            "100°C".to_owned()
+        } else {
+            format!("{temp}°")
+        };
+        painter.text(
+            egui::pos2(x, plot_bottom + 11.0),
+            egui::Align2::CENTER_CENTER,
+            lbl,
+            egui::FontId::proportional(10.5),
+            TEXT_MUTED,
+        );
     }
-    for pct in [25.0_f32, 50.0, 75.0, 100.0] {
-        let y = to_screen(30.0, pct).y;
+    for pct in [0u8, 25, 50, 75, 100] {
+        let speed_val = (pct as f32 / 100.0) * max_speed as f32;
+        let y = to_screen(30.0, speed_val).y;
         painter.line_segment(
-            [egui::pos2(rect.left() + 8.0, y), egui::pos2(rect.right() - 8.0, y)],
+            [egui::pos2(plot_left, y), egui::pos2(plot_right, y)],
             egui::Stroke::new(1.0_f32, grid_col),
+        );
+        painter.text(
+            egui::pos2(plot_left - 6.0, y),
+            egui::Align2::RIGHT_CENTER,
+            format!("{pct}%"),
+            egui::FontId::proportional(10.5),
+            TEXT_MUTED,
         );
     }
 
@@ -1217,8 +1855,32 @@ fn draw_curve_plot(
     if let Some(t) = cpu_temp {
         let x = to_screen(t as f32, 0.0).x;
         painter.line_segment(
-            [egui::pos2(x, rect.top() + 8.0), egui::pos2(x, rect.bottom() - 8.0)],
+            [egui::pos2(x, plot_top), egui::pos2(x, plot_bottom)],
             egui::Stroke::new(1.2_f32, COL_BOOST),
+        );
+        let spd = curve_speed_at_temp(blended, t);
+        let dot = to_screen(t as f32, spd as f32);
+        painter.circle_filled(dot, 4.5, COL_BOOST);
+        painter.circle_stroke(dot, 6.5, egui::Stroke::new(1.2_f32, TEXT_PRIMARY));
+    }
+
+    // Compact legend at top-right of plot.
+    let legend = [
+        ("Quiet", COL_QUIET),
+        ("Max", COL_UNCAPPED),
+        ("Preview", COL_BALANCED),
+        ("CPU", COL_BOOST),
+    ];
+    let mut lx = plot_right;
+    for (name, col) in legend.iter().rev() {
+        lx -= 54.0;
+        painter.circle_filled(egui::pos2(lx, rect.top() + 10.0), 3.5, *col);
+        painter.text(
+            egui::pos2(lx + 7.0, rect.top() + 10.0),
+            egui::Align2::LEFT_CENTER,
+            name,
+            egui::FontId::proportional(10.5),
+            TEXT_MUTED,
         );
     }
 }
@@ -1295,5 +1957,14 @@ mod tests {
             OverrideChoice::UntilIdle.to_duration(),
             OverrideDuration::UntilIdle
         );
+    }
+
+    #[test]
+    fn format_watts_and_perf_mode_label_work() {
+        assert_eq!(format_watts(0), "0.0 W");
+        assert_eq!(format_watts(18_400), "+18.4 W");
+        assert_eq!(format_watts(-9_200), "-9.2 W");
+        assert_eq!(perf_mode_label(ShiftMode::MaxBattery), "Battery Saver");
+        assert_eq!(perf_mode_label(ShiftMode::HighPerformance), "Performance");
     }
 }

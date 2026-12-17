@@ -28,12 +28,13 @@ Right-clicking the tray icon opens quick actions (`Open Dashboard`, `Auto Mode`,
 
 ## 3-tab `egui` window ("Oxide EC")
 
-1. **Dashboard:** 3-card telemetry row (CPU temperature & load, Fan RPM & blend %, Power/battery & charge cap/configurable top-up target defaulting to 100%), a **4-stop stepped Profile slider** (`Quiet` — `Balanced` — `Uncapped` — **`Auto`**, with `Auto` as the rightmost/last stop) paired with timed-override chips (`Indefinite`, `30m`, `1h`, `Until Idle`), a crimson Cooler Boost toggle pill, Shift override buttons, charge cap controls, a zero-admin **Start with Windows** toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OxideEC`, launching with `--minimized`), and a footer `Verify EC` button.
-2. **Curves:** Visualizes `quiet_anchor` (`t = 0.0`), `max_anchor` (`t = 1.0`), and the live `blend_curves` preview alongside the current CPU temperature marker. Edits are validated with `DaemonConfig::validate` against `BoardProfile::ms_14c4()`. If the non-admin user lacks write access to `C:\ProgramData\msi-oxide-ec\config.toml`, `Save & Reload` writes `%LOCALAPPDATA%\msi-oxide-ec\config.draft.toml` so it can be copied into `ProgramData` and activated with `msi-ec reload`.
-3. **Automation (`ContextHint`):** Samples unprivileged user-session signals every 5 seconds and sends `Request::PushContextHint` when a rule matches:
-   - **Microphone active** (`IMMDeviceEnumerator` / `IAudioSessionManager2` capture session active) → `Quiet` (`tray-mic`)
-   - **Quiet foreground app** (case-insensitive exe basename match, e.g. `zoom.exe`, `ms-teams.exe`) → `Quiet` (`tray-app-quiet`)
-   - **Uncapped foreground app** (e.g. `blender.exe`, `rustc.exe`) → `Uncapped` (`tray-app-uncapped`)
-   - **Quiet hours** (local hour window, supports midnight wrap such as `22` to `7`) → `Quiet` (`tray-quiet-hours`)
-
-Rules are stored in `%LOCALAPPDATA%\msi-oxide-ec\tray-rules.toml`.
+1. **Dashboard:**
+   - 2-card telemetry row (**CPU** temp, load, active Performance Mode; **Fan** RPM, duty %, live Auto blend %).
+   - **Thermal & Fan Profile** card with the **4-stop stepped slider** (`Quiet` — `Balanced` — `Uncapped` — **`Auto`**), explainable Auto caption, `Hold for:` duration chips (`30 min`, `1 hour`, `Until idle`, `Until I change it` — shown when a manual override is active), crimson **Cooler Boost** toggle pill, and **Performance Mode** buttons (`Battery Saver`, `Silent`, `Balanced`, `Performance`) highlighting the live EC state.
+   - **Battery** card showing charge %, AC/battery state, signed wattage, synced **Charge cap** presets (`60%`, `80%`, `100%`) + custom input, and **One-shot top-up** target (`50–100%`, default `100%`) / **Cancel Top-Up**.
+   - **Device Controls** card for **Keyboard Backlight** (`Off`, `Low`, `Med`, `High`) and **Swap Win & Fn keys**, plus a footer **Verify EC** button.
+2. **Curves:** Color-coded `Anchor: Quiet | Max` selector (teal / amber) with a matching tinted band table, `Preview (Quiet ↔ Max)` `%` slider, axis-labeled step chart (`30°–100°C`, `0%–100%`) with legend and live CPU marker, live temp/RPM/blend readout below the plot, **Test 15s** (`PreviewCurve`), **Validate**, **Reload**, and **Save & Reload**.
+3. **Settings:**
+   - **Windows Startup:** Zero-admin **Start with Windows** toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OxideEC`, `--minimized`).
+   - **Smart Automation (`ContextHint`):** Live desktop sensor strip plus rules for mic-in-use (`tray-mic`), quiet/uncapped foreground `.exe` lists (`tray-app-quiet`, `tray-app-uncapped`), and Quiet Hours (`tray-quiet-hours`), saved to `%LOCALAPPDATA%\msi-oxide-ec\tray-rules.toml`.
+   - **Advanced — Automation & Policy Limits:** Collapsible editor for `os_power_hints_enabled`, `away_boost_enabled`, `quiet_max_rpm`, `balanced_max_rpm`, `quiet_max_blend_t`, battery thresholds (`low_battery_pct`, `mid_battery_pct`), and slew/dwell limits, with **Reload Daemon**, **Save & Reload Daemon**, and **Restore Defaults**.

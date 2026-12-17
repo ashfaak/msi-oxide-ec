@@ -352,8 +352,8 @@ fn main() -> ExitCode {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Oxide EC")
             .with_icon(Arc::new(icon::build_window_icon()))
-            .with_inner_size([780.0, 580.0])
-            .with_min_inner_size([680.0, 500.0]),
+            .with_inner_size([800.0, 620.0])
+            .with_min_inner_size([700.0, 520.0]),
         ..Default::default()
     };
 
