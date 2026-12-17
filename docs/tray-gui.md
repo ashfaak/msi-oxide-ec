@@ -4,9 +4,12 @@
 
 ## CLI flags
 
+Launching `msi-ec-tray.exe` with no arguments opens the GUI directly with no console window; closing the window hides it to the system tray.
+
 | Flag | Purpose |
 |---|---|
-| `--show` | Open the 3-tab `egui` window on startup instead of starting minimized to the system tray. |
+| `--minimized` | Start hidden in the system tray (e.g. for login / Startup shortcuts). |
+| `--show` | Open the 3-tab `egui` window on startup (overrides `--minimized`). |
 | `--check` | Run a headless `Ping` + `GetStatus` check against the daemon pipe, print a summary line, and exit `0` (or `1` on error). |
 | `--pipe <PATH>` | Override the Named Pipe path (default: `\\.\pipe\msi-oxide-ec`). |
 

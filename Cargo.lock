@@ -1685,6 +1685,7 @@ dependencies = [
  "eframe",
  "msi-ec-core",
  "msi-ec-protocol",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "toml",

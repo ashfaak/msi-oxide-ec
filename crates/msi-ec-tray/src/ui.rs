@@ -29,8 +29,8 @@ pub enum CurveTarget {
     MaxAnchor,
 }
 
-pub struct TrayHandles {
-    pub tray_icon: tray_icon::TrayIcon,
+#[derive(Clone)]
+pub struct TrayMenuIds {
     pub id_open: tray_icon::menu::MenuId,
     pub id_auto: tray_icon::menu::MenuId,
     pub id_quiet: tray_icon::menu::MenuId,
@@ -38,6 +38,11 @@ pub struct TrayHandles {
     pub id_uncapped: tray_icon::menu::MenuId,
     pub id_cooler_boost: tray_icon::menu::MenuId,
     pub id_quit: tray_icon::menu::MenuId,
+}
+
+pub struct TrayHandles {
+    pub tray_icon: tray_icon::TrayIcon,
+    pub ids: TrayMenuIds,
     pub last_visual_state: TrayVisualState,
 }
 
@@ -51,6 +56,8 @@ pub struct SharedState {
     pub last_hint: Option<ContextHint>,
     pub window_visible: bool,
     pub quitting: bool,
+    pub hwnd: Option<isize>,
+    pub egui_ctx: Option<egui::Context>,
 }
 
 impl SharedState {
@@ -65,6 +72,8 @@ impl SharedState {
             last_hint: None,
             window_visible,
             quitting: false,
+            hwnd: None,
+            egui_ctx: None,
         }
     }
 
@@ -83,6 +92,55 @@ impl SharedState {
     }
 }
 
+#[cfg(windows)]
+pub fn win32_show_window(hwnd: Option<isize>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetForegroundWindow, ShowWindowAsync, SW_SHOWNORMAL,
+    };
+    if let Some(h) = hwnd {
+        // SAFETY: `h` is the application's own top-level HWND from CreationContext.
+        unsafe {
+            let hwnd = HWND(h as *mut _);
+            let _ = ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn win32_show_window(_hwnd: Option<isize>) {}
+
+#[cfg(windows)]
+pub fn win32_hide_window(hwnd: Option<isize>) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
+    if let Some(h) = hwnd {
+        // SAFETY: `h` is the application's own top-level HWND from CreationContext.
+        unsafe {
+            let _ = ShowWindowAsync(HWND(h as *mut _), SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn win32_hide_window(_hwnd: Option<isize>) {}
+
+#[cfg(windows)]
+pub fn win32_close_window(hwnd: Option<isize>) {
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+    if let Some(h) = hwnd {
+        // SAFETY: `h` is the application's own top-level HWND from CreationContext.
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn win32_close_window(_hwnd: Option<isize>) {}
+
 pub struct TrayApp {
     pub shared: Arc<Mutex<SharedState>>,
     pub tray: Option<TrayHandles>,
@@ -95,13 +153,29 @@ pub struct TrayApp {
     uncapped_apps_text: String,
     rules_feedback: Option<String>,
     charge_limit_input: u8,
+    hide_after_first_frame: bool,
+    frames_rendered: u32,
 }
 
 impl TrayApp {
-    pub fn new(shared: Arc<Mutex<SharedState>>, tray: Option<TrayHandles>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        shared: Arc<Mutex<SharedState>>,
+        tray: Option<TrayHandles>,
+        start_minimized: bool,
+    ) -> Self {
+        let hwnd = raw_window_handle::HasWindowHandle::window_handle(cc)
+            .ok()
+            .and_then(|h| match h.as_raw() {
+                raw_window_handle::RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+                _ => None,
+            });
+
         let daemon_cfg = load_daemon_config_or_default();
         let (quiet_apps_text, uncapped_apps_text) = {
-            let guard = shared.lock().unwrap();
+            let mut guard = shared.lock().unwrap();
+            guard.hwnd = hwnd;
+            guard.egui_ctx = Some(cc.egui_ctx.clone());
             (
                 guard.rules.quiet_apps.join(", "),
                 guard.rules.uncapped_apps.join(", "),
@@ -119,6 +193,8 @@ impl TrayApp {
             uncapped_apps_text,
             rules_feedback: None,
             charge_limit_input: 80,
+            hide_after_first_frame: start_minimized,
+            frames_rendered: 0,
         }
     }
 
@@ -148,98 +224,6 @@ impl TrayApp {
         };
         let mut g = self.shared.lock().unwrap();
         g.last_action_msg = Some(msg);
-    }
-
-    fn poll_tray_events(&mut self, ctx: &egui::Context) {
-        while let Ok(ev) = tray_icon::TrayIconEvent::receiver().try_recv() {
-            if matches!(
-                ev,
-                tray_icon::TrayIconEvent::DoubleClick { .. }
-                    | tray_icon::TrayIconEvent::Click {
-                        button: tray_icon::MouseButton::Left,
-                        button_state: tray_icon::MouseButtonState::Up,
-                        ..
-                    }
-            ) {
-                self.show_window(ctx);
-            }
-        }
-
-        while let Ok(ev) = tray_icon::menu::MenuEvent::receiver().try_recv() {
-            let action = self.tray.as_ref().and_then(|t| {
-                if ev.id == t.id_open {
-                    Some("open")
-                } else if ev.id == t.id_auto {
-                    Some("auto")
-                } else if ev.id == t.id_quiet {
-                    Some("quiet")
-                } else if ev.id == t.id_balanced {
-                    Some("balanced")
-                } else if ev.id == t.id_uncapped {
-                    Some("uncapped")
-                } else if ev.id == t.id_cooler_boost {
-                    Some("cb")
-                } else if ev.id == t.id_quit {
-                    Some("quit")
-                } else {
-                    None
-                }
-            });
-
-            match action {
-                Some("open") => self.show_window(ctx),
-                Some("auto") => self.send_command(Request::SetAutoMode, "Auto Mode"),
-                Some("quiet") => self.send_command(
-                    Request::SetNoiseBudget {
-                        budget: NoiseBudget::Quiet,
-                        duration: None,
-                    },
-                    "Budget Quiet",
-                ),
-                Some("balanced") => self.send_command(
-                    Request::SetNoiseBudget {
-                        budget: NoiseBudget::Balanced,
-                        duration: None,
-                    },
-                    "Budget Balanced",
-                ),
-                Some("uncapped") => self.send_command(
-                    Request::SetNoiseBudget {
-                        budget: NoiseBudget::Uncapped,
-                        duration: None,
-                    },
-                    "Budget Uncapped",
-                ),
-                Some("cb") => {
-                    let current_cb = self
-                        .shared
-                        .lock()
-                        .unwrap()
-                        .latest_status
-                        .as_ref()
-                        .map(|s| s.telemetry.cooler_boost)
-                        .unwrap_or(false);
-                    self.send_command(
-                        Request::SetCoolerBoost {
-                            enabled: !current_cb,
-                            duration: None,
-                        },
-                        "Toggle Cooler Boost",
-                    );
-                }
-                Some("quit") => {
-                    self.shared.lock().unwrap().quitting = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn show_window(&self, ctx: &egui::Context) {
-        self.shared.lock().unwrap().window_visible = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
     fn sync_tray_visuals(&mut self) {
@@ -640,24 +624,33 @@ impl TrayApp {
 
 impl eframe::App for TrayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_tray_events(ctx);
         self.sync_tray_visuals();
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            let quitting = self.shared.lock().unwrap().quitting;
+            let (quitting, hwnd) = {
+                let g = self.shared.lock().unwrap();
+                (g.quitting, g.hwnd)
+            };
             if !quitting {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.shared.lock().unwrap().window_visible = false;
+                win32_hide_window(hwnd);
             }
         }
 
-        ctx.request_repaint_after(Duration::from_millis(250));
-
-        if !self.shared.lock().unwrap().window_visible {
-            return;
+        if self.hide_after_first_frame && self.frames_rendered >= 1 {
+            self.hide_after_first_frame = false;
+            let hwnd = {
+                let mut g = self.shared.lock().unwrap();
+                g.window_visible = false;
+                g.hwnd
+            };
+            win32_hide_window(hwnd);
         }
+        self.frames_rendered = self.frames_rendered.saturating_add(1);
 
+        // Always render panels so eframe never presents an uninitialized black framebuffer.
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, ActiveTab::Dashboard, "Dashboard");
@@ -671,6 +664,10 @@ impl eframe::App for TrayApp {
             ActiveTab::CurveEditor => self.draw_curve_editor(ui),
             ActiveTab::Automation => self.draw_automation(ui),
         });
+
+        if self.shared.lock().unwrap().window_visible {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
     }
 }
 
