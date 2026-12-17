@@ -10,7 +10,7 @@ use msi_ec_protocol::{
 use tracing::{debug, warn};
 
 use crate::backend::EcBackend;
-use crate::board::BoardProfile;
+use crate::board::{BoardProfile, RpmFormula, SecondaryFanConfig};
 use crate::curve::FanCurve;
 use crate::error::{EcError, Result};
 
@@ -58,14 +58,27 @@ pub struct ExpectedState {
     pub charge_limit_pct: Option<u8>,
     pub keyboard_backlight: Option<u8>,
     pub fn_swapped: Option<bool>,
+    /// Second (GPU) fan curve; skipped on boards without separate GPU curve
+    /// registers.
+    pub gpu_fan_curve: Option<FanCurve>,
 }
 
 /// Live sensors of the second (GPU) fan bank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GpuFanTelemetry {
-    pub temp_c: u8,
+    /// `None` while the dGPU sleeps (see [`decode_gpu_temp`]).
+    pub temp_c: Option<u8>,
     pub fan_pct: u8,
     pub fan_rpm: u16,
+}
+
+/// Decodes the GPU temperature register. A sleeping (powered-down) dGPU
+/// reads `0x00` or `0xFF`; both mean "no reading" rather than a temperature.
+pub fn decode_gpu_temp(raw: u8) -> Option<u8> {
+    match raw {
+        0x00 | 0xFF => None,
+        t => Some(t),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -255,12 +268,10 @@ impl<B: EcBackend> EcController<B> {
     // -- telemetry -----------------------------------------------------------
 
     /// Converts raw tachometer period to RPM: `multiplier / raw`, 0 if `raw == 0`.
+    /// Convenience for [`RpmFormula::PeriodDivisor`]; telemetry uses the
+    /// board's configured [`RpmFormula`].
     pub fn rpm_from_raw(multiplier: u32, raw: u16) -> u16 {
-        if raw == 0 {
-            0
-        } else {
-            (multiplier / u32::from(raw)).min(u32::from(u16::MAX)) as u16
-        }
+        RpmFormula::PeriodDivisor.compute(multiplier, raw)
     }
 
     pub fn read_shift_mode(&self) -> Result<ShiftMode> {
@@ -322,7 +333,9 @@ impl<B: EcBackend> EcController<B> {
         let fan_pct = self.backend.read_byte(b.cpu_fan_pct_reg)?;
         let hi = self.backend.read_byte(b.fan_rpm_high_reg)?;
         let lo = self.backend.read_byte(b.fan_rpm_low_reg)?;
-        let fan_rpm = Self::rpm_from_raw(b.rpm_multiplier, u16::from_be_bytes([hi, lo]));
+        let fan_rpm = b
+            .rpm_formula
+            .compute(b.rpm_multiplier, u16::from_be_bytes([hi, lo]));
         let shift_mode = self.read_shift_mode_unlocked()?;
         let fan_mode = self.read_fan_mode_unlocked()?;
         let cooler_boost = self.backend.read_byte(b.cooler_boost_reg)? & b.cooler_boost_mask != 0;
@@ -340,6 +353,13 @@ impl<B: EcBackend> EcController<B> {
             Some(f) => f.decode(self.backend.read_byte(f.reg)?),
             None => None,
         };
+        let (gpu_temp_c, gpu_fan_pct, gpu_fan_rpm) = match &b.gpu_fan {
+            Some(g) => {
+                let t = self.read_gpu_fan_unlocked(g)?;
+                (t.temp_c, Some(t.fan_pct), Some(t.fan_rpm))
+            }
+            None => (None, None, None),
+        };
         Ok(TelemetrySnapshot {
             firmware,
             cpu_temp_c,
@@ -355,6 +375,9 @@ impl<B: EcBackend> EcController<B> {
             charge_limit_pct,
             keyboard_backlight,
             fn_swapped,
+            gpu_temp_c,
+            gpu_fan_pct,
+            gpu_fan_rpm,
         })
     }
 
@@ -498,26 +521,37 @@ impl<B: EcBackend> EcController<B> {
             .gpu_fan
             .ok_or(EcError::Unsupported("second (GPU) fan"))?;
         let _g = self.lock();
-        let temp_c = self.backend.read_byte(g.temp_reg)?;
+        self.read_gpu_fan_unlocked(&g)
+    }
+
+    /// Reads the GPU bank's sensors; caller holds the lock.
+    fn read_gpu_fan_unlocked(&self, g: &SecondaryFanConfig) -> Result<GpuFanTelemetry> {
+        let temp_c = decode_gpu_temp(self.backend.read_byte(g.temp_reg)?);
         let fan_pct = self.backend.read_byte(g.fan_pct_reg)?;
         let hi = self.backend.read_byte(g.rpm_high_reg)?;
         let lo = self.backend.read_byte(g.rpm_low_reg)?;
         Ok(GpuFanTelemetry {
             temp_c,
             fan_pct,
-            fan_rpm: Self::rpm_from_raw(g.rpm_multiplier, u16::from_be_bytes([hi, lo])),
+            fan_rpm: g
+                .rpm_formula
+                .compute(g.rpm_multiplier, u16::from_be_bytes([hi, lo])),
         })
     }
 
     /// Validates `curve` against the GPU fan's speed limits, switches the fan
     /// to [`FanMode::Advanced`] if needed (the mode register is shared), then
     /// writes and verifies all 19 GPU curve registers.
-    /// [`EcError::Unsupported`] on single-fan boards; nothing is written.
+    /// [`EcError::Unsupported`] on single-fan boards and on shared-curve
+    /// boards without GPU curve registers; nothing is written.
     pub fn apply_gpu_fan_curve(&self, curve: &FanCurve) -> Result<VerificationReceipt> {
         let g = self
             .board
             .gpu_fan
             .ok_or(EcError::Unsupported("second (GPU) fan"))?;
+        if !g.has_curve_regs() {
+            return Err(EcError::Unsupported("GPU fan curve (shared curve board)"));
+        }
         curve.validate(g.min_speed, g.max_speed)?;
         let pairs = curve
             .encode_for_gpu_fan(&self.board)
@@ -567,6 +601,16 @@ impl<B: EcBackend> EcController<B> {
         }
         if let Some(curve) = &expected.fan_curve {
             for (reg, val) in curve.encode_for_board(b) {
+                check(reg, val)?;
+            }
+        }
+        // `None` on single-fan and shared-curve boards: nothing to audit.
+        if let Some(pairs) = expected
+            .gpu_fan_curve
+            .as_ref()
+            .and_then(|curve| curve.encode_for_gpu_fan(b))
+        {
+            for (reg, val) in pairs {
                 check(reg, val)?;
             }
         }
@@ -794,6 +838,9 @@ mod tests {
                 charge_limit_pct: Some(60),
                 keyboard_backlight: Some(0),
                 fn_swapped: Some(false),
+                gpu_temp_c: None,
+                gpu_fan_pct: None,
+                gpu_fan_rpm: None,
             }
         );
         // Undecodable preference bytes read as None without failing telemetry.
@@ -1165,7 +1212,7 @@ mod tests {
         assert_eq!(
             c.read_gpu_fan_telemetry().unwrap(),
             GpuFanTelemetry {
-                temp_c: 71,
+                temp_c: Some(71),
                 fan_pct: 55,
                 fan_rpm: 3186
             }
@@ -1175,8 +1222,8 @@ mod tests {
         assert_eq!(r.operations.len(), 20, "mode switch + 19 GPU regs");
         assert_eq!(c.read_fan_mode().unwrap(), FanMode::Advanced);
         // Absolute mode: down register holds up - delta.
-        assert_eq!(c.backend().peek(g.down_threshold_regs[0]), 50 - 4);
-        assert_eq!(c.backend().peek(g.curve_speed_regs[6]), 150);
+        assert_eq!(c.backend().peek(g.down_threshold_regs.unwrap()[0]), 50 - 4);
+        assert_eq!(c.backend().peek(g.curve_speed_regs.unwrap()[6]), 150);
         // The CPU curve block was not touched.
         assert!(c
             .backend()
@@ -1189,6 +1236,168 @@ mod tests {
             c.apply_gpu_fan_curve(&bad),
             Err(EcError::InvalidCurve(_))
         ));
+    }
+
+    /// Dual-fan controller from `toml`, CPU modes primed, GPU sensors poked.
+    fn gpu_ctl(toml: &str, temp: u8, pct: u8, rpm: [u8; 2]) -> EcController<MockEcBackend> {
+        let board = BoardProfile::from_toml_str(toml).unwrap();
+        let g = board.gpu_fan.unwrap();
+        let mock = MockEcBackend::default();
+        mock.poke(board.shift_mode_reg, board.shift_modes.balanced);
+        mock.poke(board.fan_mode_reg, board.fan_modes.auto);
+        mock.poke(g.temp_reg, temp);
+        mock.poke(g.fan_pct_reg, pct);
+        mock.poke(g.rpm_high_reg, rpm[0]);
+        mock.poke(g.rpm_low_reg, rpm[1]);
+        EcController::with_config(mock, board, ControllerConfig::IMMEDIATE)
+    }
+
+    #[test]
+    fn decode_gpu_temp_handles_sleeping_dgpu() {
+        assert_eq!(decode_gpu_temp(0x00), None);
+        assert_eq!(decode_gpu_temp(0xFF), None);
+        assert_eq!(decode_gpu_temp(62), Some(62));
+        assert_eq!(decode_gpu_temp(1), Some(1));
+        assert_eq!(decode_gpu_temp(0xFE), Some(0xFE));
+    }
+
+    #[test]
+    fn sleeping_dgpu_reads_as_none() {
+        let dual = crate::board::tests::dual_fan_toml();
+        for raw in [0x00, 0xFF] {
+            let c = gpu_ctl(&dual, raw, 0, [0, 0]);
+            assert_eq!(
+                c.read_gpu_fan_telemetry().unwrap().temp_c,
+                None,
+                "{raw:#04X}"
+            );
+            let t = c.read_telemetry_ec(true, 50, 0, 0.0).unwrap();
+            assert_eq!(t.gpu_temp_c, None, "{raw:#04X}");
+            // The fan bank itself still reports (idle) values.
+            assert_eq!((t.gpu_fan_pct, t.gpu_fan_rpm), (Some(0), Some(0)));
+            assert!(c.backend().write_log().is_empty());
+        }
+    }
+
+    #[test]
+    fn active_dgpu_reports_telemetry() {
+        // raw period 0x0096 = 150 -> 478000 / 150 = 3186 rpm.
+        let c = gpu_ctl(&crate::board::tests::dual_fan_toml(), 62, 48, [0x00, 0x96]);
+        assert_eq!(
+            c.read_gpu_fan_telemetry().unwrap(),
+            GpuFanTelemetry {
+                temp_c: Some(62),
+                fan_pct: 48,
+                fan_rpm: 3186
+            }
+        );
+        let t = c.read_telemetry_ec(true, 50, 0, 0.0).unwrap();
+        assert_eq!(
+            (t.gpu_temp_c, t.gpu_fan_pct, t.gpu_fan_rpm),
+            (Some(62), Some(48), Some(3186))
+        );
+    }
+
+    #[test]
+    fn single_fan_board_has_no_gpu_telemetry() {
+        let t = ctl().read_telemetry_ec(true, 50, 0, 0.0).unwrap();
+        assert_eq!(
+            (t.gpu_temp_c, t.gpu_fan_pct, t.gpu_fan_rpm),
+            (None, None, None)
+        );
+    }
+
+    #[test]
+    fn linear_factor_rpm_in_telemetry() {
+        // Shared-curve board: GPU RPM = raw * 100 (0x0022 = 34 -> 3400).
+        let c = gpu_ctl(
+            &crate::board::tests::shared_curve_toml(),
+            55,
+            40,
+            [0x00, 0x22],
+        );
+        assert_eq!(c.read_gpu_fan_telemetry().unwrap().fan_rpm, 3400);
+        assert_eq!(
+            c.read_telemetry_ec(true, 50, 0, 0.0).unwrap().gpu_fan_rpm,
+            Some(3400)
+        );
+
+        // CPU fan honours the board-level formula too.
+        let mut board = BoardProfile::ms_14c4();
+        board.rpm_formula = RpmFormula::LinearFactor;
+        board.rpm_multiplier = 50;
+        let mock = MockEcBackend::default();
+        mock.poke(board.shift_mode_reg, board.shift_modes.balanced);
+        mock.poke(board.fan_mode_reg, board.fan_modes.auto);
+        mock.poke(board.fan_rpm_high_reg, 0x00);
+        mock.poke(board.fan_rpm_low_reg, 60);
+        let c = EcController::with_config(mock, board, ControllerConfig::IMMEDIATE);
+        assert_eq!(c.read_telemetry_ec(true, 50, 0, 0.0).unwrap().fan_rpm, 3000);
+    }
+
+    #[test]
+    fn shared_curve_board_refuses_gpu_fan_curve() {
+        let c = gpu_ctl(&crate::board::tests::shared_curve_toml(), 55, 40, [0, 0]);
+        assert!(matches!(
+            c.apply_gpu_fan_curve(&curve()),
+            Err(EcError::Unsupported("GPU fan curve (shared curve board)"))
+        ));
+        assert!(c.backend().write_log().is_empty(), "nothing written");
+        // The CPU curve still applies normally.
+        assert!(c.apply_fan_curve(&curve()).unwrap().verified);
+        // A tracked GPU curve is skipped (no registers to audit).
+        let r = c
+            .verify_expected_state(&ExpectedState {
+                gpu_fan_curve: Some(curve()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(r.verified && r.operations.is_empty());
+    }
+
+    #[test]
+    fn verify_expected_state_checks_gpu_fan_curve() {
+        let c = gpu_ctl(&crate::board::tests::dual_fan_toml(), 60, 40, [0, 0]);
+        let g = c.board().gpu_fan.unwrap();
+        c.apply_gpu_fan_curve(&curve()).unwrap();
+        let writes = c.backend().write_log().len();
+
+        let exp = ExpectedState {
+            gpu_fan_curve: Some(curve()),
+            ..Default::default()
+        };
+        let r = c.verify_expected_state(&exp).unwrap();
+        assert!(r.verified, "{r:?}");
+        assert_eq!(r.operations.len(), 19);
+        assert!(r
+            .operations
+            .iter()
+            .all(|o| g.curve_regs().any(|reg| reg == o.reg)));
+
+        // Firmware reverting one GPU speed register is reported.
+        let speed6 = g.curve_speed_regs.unwrap()[6];
+        c.backend().poke(speed6, 80);
+        let r = c.verify_expected_state(&exp).unwrap();
+        assert!(!r.verified);
+        let bad: Vec<_> = r.operations.iter().filter(|o| !o.is_ok()).collect();
+        assert_eq!(bad.len(), 1);
+        assert_eq!(
+            (bad[0].reg, bad[0].expected, bad[0].actual),
+            (speed6, 150, 80)
+        );
+
+        // Untracked: the GPU block is not audited.
+        let r = c.verify_expected_state(&ExpectedState::default()).unwrap();
+        assert!(r.operations.is_empty());
+        assert_eq!(
+            c.backend().write_log().len(),
+            writes,
+            "verify must not write"
+        );
+
+        // Single-fan board: tracked GPU curve is skipped.
+        let r = ctl().verify_expected_state(&exp).unwrap();
+        assert!(r.verified && r.operations.is_empty());
     }
 
     #[test]

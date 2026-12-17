@@ -93,13 +93,13 @@
 - [ ] **Follow-ups:** First `winget-pkgs` submission after the `v0.1.0` tag, SignPath application, and shipping the PowerToys CmdPal MSIX as a separate release asset.
 
 ### Phase 12 — Dual-Fan / GPU Laptop Support & Auto-Adapting UI
-- **12a — Read-only GPU telemetry, schema refinements & adaptive UI:**
+- [x] **12a — Read-only GPU telemetry, schema refinements & adaptive UI:**
   - Keep `BoardProfile`'s existing `gpu_fan: Option<SecondaryFanConfig>`, make its curve registers optional (`Option<GpuCurveRegs>`) for shared-curve boards, and add `RpmFormula` (`PeriodDivisor` vs `LinearFactor`).
   - Read GPU temp exclusively from the EC (never NVML) and treat `0` / `0xFF` as `None` (dGPU asleep — contributes zero thermal pressure and never triggers thermal failsafe).
   - Expose optional GPU temp / fan % / RPM in `TelemetrySnapshot` and `msi-ec record`.
   - Wire capability-driven auto-adapting UI in `msi-ec-tray`: 1-fan laptops stay unchanged, while 2-fan laptops automatically show a GPU telemetry bar on Dashboard and a `Fan: [CPU] [GPU]` toggle on Curves. Keep single-binary `eframe`/`glow` (no `wgpu`, no `NvOptimusEnablement`) and verify zero Optimus dGPU wake on real hardware before considering a subprocess split.
-- **12b — Verified dual-fan curve writes:** Per-fan anchor curves (`gpu_quiet_anchor`, `gpu_max_anchor` in `config.toml`) driven by one shared `blend_t = max(cpu_pressure, gpu_pressure)` (shared MSI heatpipes), global Cooler Boost & Fan Mode, with graceful read-only fallback if firmware ignores GPU curve writes.
-- **12c — Community board catalog:** GitHub "Submit `msi-ec probe` report" issue template and verified `boards/*.toml` library.
+- [x] **12b — Verified dual-fan curve writes:** Per-fan anchor curves (`gpu_quiet_anchor`, `gpu_max_anchor` in `config.toml`) driven by one shared `blend_t = max(cpu_pressure, gpu_pressure)` (shared MSI heatpipes), global Cooler Boost & Fan Mode, with graceful read-only fallback if firmware ignores GPU curve writes.
+- [x] **12c — Community board catalog:** GitHub "Submit `msi-ec probe` report" issue template ([`.github/ISSUE_TEMPLATE/board-probe.yml`](../.github/ISSUE_TEMPLATE/board-probe.yml)) and verified `boards/*.toml` library.
 
 ### Phase 13 — Focused Hardware & UX Polish
 - **Battery Health / Wear %:** Read design vs. full-charge capacity via `MSI_ACPI` `Get_MasterBattery` (confirmed readable on `MS-14C4`) with `ROOT\WMI` `BatteryStaticData` / `BatteryFullChargedCapacity` fallback, displayed in the Battery card.

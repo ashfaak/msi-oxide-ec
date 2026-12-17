@@ -30,10 +30,13 @@ pub use auto_mode::{AutoModeEngine, PolicyDecision, SystemSignals};
 pub use backend::{EcBackend, MockEcBackend};
 pub use board::{
     BitfieldFeatureConfig, BoardProfile, BoardRegistry, ChargeLimitConfig, DownThresholdMode,
-    FanModeValues, FnSwapConfig, KeyboardBacklightConfig, SecondaryFanConfig, ShiftModeValues,
+    FanModeValues, FnSwapConfig, KeyboardBacklightConfig, RpmFormula, SecondaryFanConfig,
+    ShiftModeValues,
 };
 pub use config::{blend_curves, DaemonConfig};
-pub use controller::{ControllerConfig, EcController, ExpectedState, GpuFanTelemetry};
+pub use controller::{
+    decode_gpu_temp, ControllerConfig, EcController, ExpectedState, GpuFanTelemetry,
+};
 pub use curve::FanCurve;
 pub use error::{EcError, Result};
 pub use probe::{

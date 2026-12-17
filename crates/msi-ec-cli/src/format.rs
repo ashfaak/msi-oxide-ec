@@ -119,6 +119,21 @@ fn power_line(s: &StatusSnapshot) -> String {
     )
 }
 
+/// `54 °C  |  fan 42% (2950 RPM)`; `asleep` while the dGPU sleeps.
+fn gpu_line(s: &StatusSnapshot) -> String {
+    let t = &s.telemetry;
+    let temp = t
+        .gpu_temp_c
+        .map_or_else(|| "asleep".to_owned(), |c| format!("{c} °C"));
+    let pct = t
+        .gpu_fan_pct
+        .map_or_else(|| "n/a".to_owned(), |p| format!("{p}%"));
+    let rpm = t
+        .gpu_fan_rpm
+        .map_or_else(|| "n/a".to_owned(), |r| r.to_string());
+    format!("{temp}  |  fan {pct} ({rpm} RPM)")
+}
+
 fn override_line(s: &StatusSnapshot) -> String {
     match (s.auto_mode_enabled, s.active_override_remaining_secs) {
         (true, _) => "none (Auto-Mode in control)".into(),
@@ -155,6 +170,9 @@ pub fn render_status(s: &StatusSnapshot) -> String {
         "Fan",
         format!("{}%  ({} RPM)", t.fan_pct, t.fan_rpm),
     );
+    if t.gpu_temp_c.is_some() || t.gpu_fan_pct.is_some() || t.gpu_fan_rpm.is_some() {
+        row(&mut out, "GPU", gpu_line(s));
+    }
     row(&mut out, "Shift", shift_name(t.shift_mode));
     row(&mut out, "Fan Mode", fan_mode_name(t.fan_mode));
     row(&mut out, "Cooler Boost", on_off(t.cooler_boost));
@@ -209,6 +227,16 @@ fn yes_no(b: bool) -> &'static str {
     }
 }
 
+/// `yes (writable, speed 0..150)` / `yes (read-only)` / `no`.
+fn gpu_fan_capability(c: &BoardCapabilities) -> String {
+    match (c.has_gpu_fan, c.gpu_curve_writable, c.gpu_speed_range) {
+        (false, _, _) => "no".into(),
+        (true, false, _) => "yes (read-only)".into(),
+        (true, true, Some((lo, hi))) => format!("yes (writable, speed {lo}..{hi})"),
+        (true, true, None) => "yes (writable)".into(),
+    }
+}
+
 /// Aligned board-capabilities table for `capabilities`.
 pub fn render_capabilities(c: &BoardCapabilities) -> String {
     let mut out = String::new();
@@ -220,15 +248,7 @@ pub fn render_capabilities(c: &BoardCapabilities) -> String {
         "Fans",
         format!("{}  (speed {}..{})", c.fan_count, c.min_speed, c.max_speed),
     );
-    row(
-        &mut out,
-        "GPU Fan",
-        match (c.has_gpu_fan, c.gpu_curve_writable) {
-            (false, _) => "no",
-            (true, false) => "yes (curve read-only)",
-            (true, true) => "yes (curve writable)",
-        },
-    );
+    row(&mut out, "GPU Fan", gpu_fan_capability(c));
     row(
         &mut out,
         "Charge Limit",
@@ -331,6 +351,9 @@ mod tests {
                 charge_limit_pct: Some(100),
                 keyboard_backlight: Some(2),
                 fn_swapped: Some(true),
+                gpu_temp_c: None,
+                gpu_fan_pct: None,
+                gpu_fan_rpm: None,
             },
             auto_mode_enabled: false,
             noise_budget: NoiseBudget::Quiet,
@@ -434,6 +457,7 @@ mod tests {
             has_fn_swap: true,
             has_webcam: false,
             has_usb_share: false,
+            gpu_speed_range: None,
         };
         let out = render_capabilities(&c);
         for needle in [
@@ -453,7 +477,54 @@ mod tests {
         let out = render_capabilities(&c);
         assert!(out.contains("Charge Limit  unsupported"), "{out}");
         assert!(out.contains("Kbd Backlight unsupported"), "{out}");
-        assert!(out.contains("GPU Fan       yes (curve read-only)"), "{out}");
+        assert!(out.contains("GPU Fan       yes (read-only)"), "{out}");
+        c.gpu_curve_writable = true;
+        c.gpu_speed_range = Some((0, 150));
+        let out = render_capabilities(&c);
+        assert!(
+            out.contains("GPU Fan       yes (writable, speed 0..150)"),
+            "{out}"
+        );
+        c.gpu_speed_range = None;
+        assert!(render_capabilities(&c).contains("GPU Fan       yes (writable)\n"));
+    }
+
+    #[test]
+    fn status_gpu_row_only_on_dual_fan_boards() {
+        // Single-fan board: no GPU row at all.
+        let s = status();
+        let out = render_status(&s);
+        assert!(!out.contains("  GPU "), "{out}");
+
+        let mut s = status();
+        s.telemetry.gpu_temp_c = Some(54);
+        s.telemetry.gpu_fan_pct = Some(42);
+        s.telemetry.gpu_fan_rpm = Some(2950);
+        let out = render_status(&s);
+        assert!(
+            out.contains("GPU           54 °C  |  fan 42% (2950 RPM)"),
+            "{out}"
+        );
+        // The GPU row sits directly after the Fan row.
+        let lines: Vec<&str> = out.lines().collect();
+        let fan = lines.iter().position(|l| l.starts_with("  Fan  ")).unwrap();
+        assert!(lines[fan + 1].starts_with("  GPU  "), "{out}");
+
+        // Sleeping dGPU.
+        s.telemetry.gpu_temp_c = None;
+        s.telemetry.gpu_fan_pct = Some(0);
+        s.telemetry.gpu_fan_rpm = Some(0);
+        let out = render_status(&s);
+        assert!(
+            out.contains("GPU           asleep  |  fan 0% (0 RPM)"),
+            "{out}"
+        );
+        // Alignment still holds with the extra row.
+        for line in out.lines().skip(1) {
+            let b = line.as_bytes();
+            assert_eq!(b[1 + LABEL_WIDTH], b' ', "{line:?}");
+            assert_ne!(b[2 + LABEL_WIDTH], b' ', "{line:?}");
+        }
     }
 
     #[test]

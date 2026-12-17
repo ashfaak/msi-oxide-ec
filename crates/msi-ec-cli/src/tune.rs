@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use msi_ec_core::tune::{build_sweep_curve, compute_calibration, RpmSample};
 use msi_ec_core::DaemonConfig;
-use msi_ec_protocol::{FanCurveSpec, Request, Response, StatusSnapshot};
+use msi_ec_protocol::{FanCurveSpec, FanTarget, Request, Response, StatusSnapshot};
 
 use crate::client::PipeClient;
 use crate::{connect, emit_to, report, report_client_error, EXIT_FAILURE};
@@ -87,6 +87,7 @@ pub fn run_tune(out: &mut dyn Write, json: bool, pipe: &str, args: &TuneArgs) ->
             let req = Request::PreviewCurve {
                 curve: FanCurveSpec::from(build_sweep_curve(duty)),
                 ttl_secs: 10,
+                fan: FanTarget::Cpu,
             };
             match client.call(&req) {
                 Ok(Response::Applied(r)) if r.verified => {}

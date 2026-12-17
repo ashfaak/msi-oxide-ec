@@ -138,6 +138,52 @@ Once engaged: `blend_t = 1.0` immediately, writes are forced, and Shift is cappe
 `Balanced` under `Uncapped`). Cooler Boost turns on under `Uncapped` or Bag Guard. At
 `critical_temp_c`, Cooler Boost is forced on for every budget and cannot be overridden.
 
+### 5a. Dual-fan (CPU + dGPU) boards
+
+On boards whose profile has a `[gpu_fan]` bank, the engine also reads `gpu_temp_c` (from the EC
+only, never NVML, so polling cannot wake an Optimus dGPU). Single-fan boards behave exactly as
+described above.
+
+**Sleeping dGPU.** A GPU temperature register reading `0x00` or `0xFF` is reported as `None`
+(dGPU asleep). `None` contributes **zero** thermal pressure, never starts the GPU emergency timer,
+and never holds Cooler Boost on.
+
+**One shared `blend_t`.** MSI chassis share heatpipes between the CPU and dGPU, so both fans
+follow a single blend factor:
+
+```
+cpu_pressure = pressure(T_cpu)                                       (section 2)
+gpu_pressure = clamp((T_gpu − 50) / (80 − 50), 0, 1)                 (0 when T_gpu is None)
+blend_t      = budget_target(max(cpu_pressure, gpu_pressure))        (then slew, caps, emergency)
+```
+
+CPU pressure alone still drives Shift capping (Shift is a CPU power limit). When the GPU is the
+reason the blend rose, the reason string says `GPU 74°C drives fan blend (gpu pressure 0.80 >
+cpu 0.31)`. The soft RPM clamp uses the louder of the two fans and yields once either chip runs
+hot (`T_cpu ≥ high_perf_temp_ceil_c` or `T_gpu ≥ gpu_emergency_temp_c`).
+
+**Per-fan curves.** On boards with separate GPU curve registers, the GPU fan writes
+`blend(gpu_quiet_anchor, gpu_max_anchor, blend_t)` with its own dwell and deadband. Each GPU
+anchor is optional in `config.toml` and falls back to its CPU counterpart (`gpu_quiet_anchor` →
+`quiet_anchor`, `gpu_max_anchor` → `max_anchor`, `gpu_safe_fallback_curve` →
+`safe_fallback_curve`), and is validated against the `[gpu_fan]` `min_speed..max_speed` range.
+On **shared-curve** boards (a `[gpu_fan]` bank without curve registers) the EC drives the GPU fan
+from the CPU curve; the daemon only reads GPU telemetry. Cooler Boost and Fan Mode are global
+to both fans.
+
+**GPU emergency.** The dGPU has its own thresholds with the same sustain filter as the CPU:
+
+| Key | Default | Effect |
+|---|---|---|
+| `gpu_emergency_temp_c` | 84 °C | Held for `emergency_sustain_secs` → emergency response (`blend_t = 1.0`, forced writes, Shift cap). |
+| `gpu_critical_temp_c` | 87 °C | Immediate emergency **and** Cooler Boost, for every budget, regardless of override. |
+
+`DaemonConfig::validate` requires `gpu_emergency_temp_c < gpu_critical_temp_c`.
+
+**Joint Cooler Boost release.** Once latched, Cooler Boost releases only when **both** chips have
+cooled: `T_cpu ≤ emergency_temp_c − 6` **and** (`T_gpu` is `None` or `T_gpu ≤
+gpu_emergency_temp_c − 6`). A hot dGPU with a cool CPU therefore cannot flap the latch off.
+
 ## 6. Shift selection (Auto)
 
 ```

@@ -105,6 +105,16 @@ pub enum OverrideDuration {
     Indefinite,
 }
 
+/// Which fan bank a curve request targets. Defaults to [`FanTarget::Cpu`]
+/// so pre-Phase-12 clients that omit it keep their meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FanTarget {
+    #[default]
+    Cpu,
+    Gpu,
+}
+
 // ---------------------------------------------------------------------------
 // Structured payloads
 // ---------------------------------------------------------------------------
@@ -225,6 +235,16 @@ pub struct TelemetrySnapshot {
     /// `true` when the Win and Fn keys are swapped; `None` if unsupported.
     #[serde(default)]
     pub fn_swapped: Option<bool>,
+    /// Discrete GPU temperature (°C); `None` on single-fan boards or while
+    /// the dGPU sleeps (register reads `0x00` / `0xFF`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_temp_c: Option<u8>,
+    /// Second (GPU) fan duty (%); `None` on single-fan boards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_fan_pct: Option<u8>,
+    /// Second (GPU) fan speed (RPM); `None` on single-fan boards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_fan_rpm: Option<u16>,
 }
 
 /// Full daemon status: telemetry plus policy state.
@@ -276,6 +296,9 @@ pub struct BoardCapabilities {
     pub has_fn_swap: bool,
     pub has_webcam: bool,
     pub has_usb_share: bool,
+    /// Inclusive GPU fan speed range (board units); `None` on single-fan boards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_speed_range: Option<(u8, u8)>,
 }
 
 /// Machine-readable error returned in [`Response::Error`].
@@ -393,6 +416,9 @@ pub enum Request {
     PreviewCurve {
         curve: FanCurveSpec,
         ttl_secs: u64,
+        /// Fan bank to preview on; omitted means [`FanTarget::Cpu`].
+        #[serde(default)]
+        fan: FanTarget,
     },
     /// Return the active board's [`BoardCapabilities`].
     GetCapabilities,
@@ -524,6 +550,9 @@ mod tests {
             charge_limit_pct: Some(60),
             keyboard_backlight: Some(0),
             fn_swapped: Some(false),
+            gpu_temp_c: None,
+            gpu_fan_pct: None,
+            gpu_fan_rpm: None,
         }
     }
 
@@ -559,7 +588,110 @@ mod tests {
             has_fn_swap: true,
             has_webcam: true,
             has_usb_share: false,
+            gpu_speed_range: None,
         }
+    }
+
+    #[test]
+    fn gpu_telemetry_roundtrip() {
+        // Present: all three fields serialize and round-trip.
+        let with = TelemetrySnapshot {
+            gpu_temp_c: Some(62),
+            gpu_fan_pct: Some(48),
+            gpu_fan_rpm: Some(3400),
+            ..sample_telemetry()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["gpu_temp_c"], 62);
+        assert_eq!(v["gpu_fan_pct"], 48);
+        assert_eq!(v["gpu_fan_rpm"], 3400);
+        roundtrip(&with);
+
+        // Fan present but dGPU asleep: only the temperature is absent.
+        let asleep = TelemetrySnapshot {
+            gpu_temp_c: None,
+            ..with.clone()
+        };
+        let v = serde_json::to_value(&asleep).unwrap();
+        assert!(v.get("gpu_temp_c").is_none());
+        assert_eq!(v["gpu_fan_rpm"], 3400);
+        roundtrip(&asleep);
+
+        // Absent: omitted on the wire, and old payloads parse as `None`.
+        let without = sample_telemetry();
+        let v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("gpu_temp_c").is_none());
+        assert!(v.get("gpu_fan_pct").is_none());
+        assert!(v.get("gpu_fan_rpm").is_none());
+        let back: TelemetrySnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(
+            (back.gpu_temp_c, back.gpu_fan_pct, back.gpu_fan_rpm),
+            (None, None, None)
+        );
+        roundtrip(&without);
+    }
+
+    #[test]
+    fn fan_target_wire_names() {
+        assert_eq!(FanTarget::default(), FanTarget::Cpu);
+        assert_eq!(serde_json::to_value(FanTarget::Cpu).unwrap(), json!("cpu"));
+        assert_eq!(serde_json::to_value(FanTarget::Gpu).unwrap(), json!("gpu"));
+        roundtrip(&FanTarget::Cpu);
+        roundtrip(&FanTarget::Gpu);
+    }
+
+    #[test]
+    fn preview_curve_gpu_target_and_backward_compat() {
+        let gpu = Request::PreviewCurve {
+            curve: sample_curve(),
+            ttl_secs: 15,
+            fan: FanTarget::Gpu,
+        };
+        let v = serde_json::to_value(&gpu).unwrap();
+        assert_eq!(v["fan"], "gpu");
+        roundtrip(&gpu);
+
+        // A pre-Phase-12 client omits `fan`: it means the CPU fan.
+        let old: Request = decode_line(
+            r#"{"type":"preview_curve","curve":{"up_thresholds":[40,50,60,70,85,90],"down_deltas":[4,4,4,4,4,3],"speeds":[40,40,40,40,40,100,130]},"ttl_secs":10}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            old,
+            Request::PreviewCurve {
+                curve: sample_curve(),
+                ttl_secs: 10,
+                fan: FanTarget::Cpu,
+            }
+        );
+        assert!(decode_line::<Request>(
+            r#"{"type":"preview_curve","curve":{"up_thresholds":[40,50,60,70,85,90],"down_deltas":[4,4,4,4,4,3],"speeds":[40,40,40,40,40,100,130]},"ttl_secs":10,"fan":"chipset"}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn capabilities_gpu_speed_range_is_optional() {
+        let with = BoardCapabilities {
+            fan_count: 2,
+            has_gpu_fan: true,
+            gpu_curve_writable: true,
+            gpu_speed_range: Some((0, 150)),
+            ..sample_capabilities()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["gpu_speed_range"], json!([0, 150]));
+        roundtrip(&with);
+        roundtrip(&Response::Capabilities(with));
+
+        let without = sample_capabilities();
+        let v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("gpu_speed_range").is_none());
+        assert_eq!(
+            serde_json::from_value::<BoardCapabilities>(v).unwrap(),
+            without
+        );
+        roundtrip(&without);
     }
 
     #[test]
@@ -868,6 +1000,12 @@ mod tests {
             Request::PreviewCurve {
                 curve: sample_curve(),
                 ttl_secs: 10,
+                fan: FanTarget::Cpu,
+            },
+            Request::PreviewCurve {
+                curve: sample_curve(),
+                ttl_secs: 10,
+                fan: FanTarget::Gpu,
             },
             Request::GetCapabilities,
         ];
@@ -889,6 +1027,7 @@ mod tests {
         let r = Request::PreviewCurve {
             curve: sample_curve(),
             ttl_secs: 10,
+            fan: FanTarget::Cpu,
         };
         let wire = json!({
             "type": "preview_curve",
@@ -897,7 +1036,8 @@ mod tests {
                 "down_deltas": [4, 4, 4, 4, 4, 3],
                 "speeds": [40, 40, 40, 40, 40, 100, 130]
             },
-            "ttl_secs": 10
+            "ttl_secs": 10,
+            "fan": "cpu"
         });
         assert_eq!(serde_json::to_value(&r).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), r);

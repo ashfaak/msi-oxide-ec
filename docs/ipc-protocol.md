@@ -120,6 +120,27 @@ a value the profile cannot decode, or when the daemon predates Phase 6.
 | `keyboard_backlight` | `0xD3`             | `0x80 + level`, level `0` (off) … `3`             |
 | `fn_swapped`         | `0xE8`             | bit mask `0x10`: `0x10` = swapped, `0x00` = normal |
 
+**GPU fields (Phase 12).** Dual-fan boards (a `[gpu_fan]` bank in the board
+profile) add three more optional fields. They are **omitted** from the JSON
+(not `null`) when absent, so single-fan payloads are byte-for-byte unchanged,
+and older clients ignore them:
+
+```json
+{ "...": "...", "gpu_temp_c": 62, "gpu_fan_pct": 48, "gpu_fan_rpm": 3400 }
+```
+
+| Field         | Type  | Absent when                                                                 |
+|---------------|-------|-----------------------------------------------------------------------------|
+| `gpu_temp_c`  | `u8`  | single-fan board, **or the dGPU is asleep** (EC register reads `0x00` / `0xFF`) |
+| `gpu_fan_pct` | `u8`  | single-fan board                                                            |
+| `gpu_fan_rpm` | `u16` | single-fan board                                                            |
+
+The GPU temperature comes from the EC only (never NVML), so polling never
+wakes an Optimus dGPU. `gpu_fan_rpm` uses the bank's `rpm_formula`
+(`period_divisor`: `rpm_multiplier / raw`, or `linear_factor`:
+`raw × rpm_multiplier`). A fan present with `gpu_temp_c` missing means
+"dGPU asleep", not "no GPU".
+
 ### `StatusSnapshot`
 
 ```json
@@ -167,6 +188,16 @@ hardcode `MS-14C4` limits:
   "has_usb_share": false
 }
 ```
+
+A dual-fan board reports `"fan_count": 2`, `"has_gpu_fan": true`, and adds
+`"gpu_speed_range": [0, 150]`: the inclusive GPU fan speed range (board
+units) from the profile's `[gpu_fan]` `min_speed` / `max_speed`. It is
+omitted on single-fan boards and parses as `null` from older daemons.
+`gpu_curve_writable` is `true` only when the GPU bank has its own curve
+registers **and** the firmware has not rejected them: after 3 consecutive failed
+GPU curve verifications the daemon downgrades to read-only for the rest of the
+session, and the next `get_capabilities` reports `false`. Shared-curve
+boards (GPU fan driven by the CPU curve) always report `false`.
 
 ### `ProtocolError`
 
@@ -304,6 +335,14 @@ reversible write test (`--verify-writes`) is only available from the elevated
 ```
 
 Temporarily applies a validated fan curve for `ttl_secs` (clamped to `1..=30` seconds), used by `msi-ec tune --sweep`. Refused during standby, `BagGuard`, or when CPU temperature is `>= 90 °C`. Automatically reverts to Auto-Mode when the TTL expires, when `set_auto_mode` is called, or if CPU temperature reaches `90 °C`.
+
+**`fan` (Phase 12)** selects the fan bank: `"cpu"` (default) or `"gpu"`. It may be omitted; pre-Phase-12 clients that never send it keep previewing the CPU fan. Unknown values are rejected as `bad_request`.
+
+```json
+{"type":"preview_curve","curve":{"...":"FanCurveSpec"},"ttl_secs":15,"fan":"gpu"}
+```
+
+A GPU preview validates against `gpu_speed_range` and returns `unsupported` when the board has no separate GPU curve registers or GPU curve control has been downgraded to read-only (`gpu_curve_writable: false`). It additionally ends early once the dGPU reaches `gpu_emergency_temp_c`.
 
 Any request can return `error` instead.
 

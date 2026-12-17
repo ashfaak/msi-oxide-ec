@@ -23,6 +23,15 @@ Copy-Item my-board.toml "C:\ProgramData\msi-oxide-ec\boards\"
 
 Files in `C:\ProgramData\msi-oxide-ec\boards\*.toml` take precedence over embedded profiles, so you can test and tweak your board map without recompiling.
 
+### Dual-fan (CPU + dGPU) laptops
+
+When `probe` finds a second fan bank it emits a `[gpu_fan]` table. Check two things before testing:
+
+- **Shared vs. separate GPU curve.** Many MSI gaming boards drive both fans from the one CPU curve. For those, keep `[gpu_fan]` **without** the three curve register arrays (`up_threshold_regs`, `down_threshold_regs`, `curve_speed_regs`). They must be all present or all absent. A shared-curve bank gives GPU temp / fan % / RPM telemetry, and its GPU pressure still raises the shared `blend_t`, but the daemon never writes GPU curve registers and `get_capabilities` reports `gpu_curve_writable: false`. Only add the arrays if the board really has separate GPU curve registers. If the firmware then ignores the writes, the daemon downgrades to read-only after 3 consecutive failed verifications.
+- **`rpm_formula`.** RPM decoding is set per bank (top level for the CPU fan, inside `[gpu_fan]` for the GPU fan): `period_divisor` (default, `rpm = rpm_multiplier / raw`) for tach-period registers, or `linear_factor` (`rpm = raw × rpm_multiplier`) for scaled-speed registers. If `msi-ec status` shows an RPM that falls as the fan audibly speeds up, switch the formula.
+
+`[gpu_fan]` `min_speed` / `max_speed` (default `0` / `150`) bound GPU curve speeds and appear as `gpu_speed_range` in `msi-ec capabilities`.
+
 ## 3. Calibrate fan noise & anchors (`msi-ec tune`)
 
 Once the daemon is running, measure your laptop's idle thermal floor and PWM → RPM curve:
@@ -41,4 +50,6 @@ msi-ec reload
 
 ## 4. Contribute your board profile
 
-Open a pull request adding `boards/<board_id>.toml` and paste the generated `report.md` summary into the PR description.
+The easiest path is the **Submit `msi-ec probe` report** issue form ([`.github/ISSUE_TEMPLATE/board-probe.yml`](../.github/ISSUE_TEMPLATE/board-probe.yml)). It asks for your laptop model, the EC firmware string, fan count, the full `report.md`, the draft `boards/<board_id>.toml`, and whether you ran `--verify-writes`. A maintainer reviews it and adds the verified profile to `boards/`.
+
+You can also open a pull request adding `boards/<board_id>.toml` directly and paste the generated `report.md` summary into the PR description.

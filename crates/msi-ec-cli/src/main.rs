@@ -1475,6 +1475,7 @@ mod tests {
             has_fn_swap: true,
             has_webcam: false,
             has_usb_share: false,
+            gpu_speed_range: None,
         };
         let (code, text) = run(
             false,

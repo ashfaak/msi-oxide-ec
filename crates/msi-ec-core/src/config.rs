@@ -64,6 +64,14 @@ pub struct DaemonConfig {
     /// At/above this CPU temperature Cooler Boost is forced on regardless of
     /// budget or override.
     pub critical_temp_c: u8,
+    /// At/above this dGPU temperature, held for `emergency_sustain_secs`,
+    /// the emergency response engages (dual-fan boards).
+    #[serde(default = "default_gpu_emergency_temp_c")]
+    pub gpu_emergency_temp_c: u8,
+    /// At/above this dGPU temperature the emergency response and Cooler
+    /// Boost engage immediately.
+    #[serde(default = "default_gpu_critical_temp_c")]
+    pub gpu_critical_temp_c: u8,
 
     // --- Battery & charging ----------------------------------------------
     /// On battery at/below this charge: Shift capped at `MaxBattery`.
@@ -118,6 +126,16 @@ pub struct DaemonConfig {
     pub max_anchor: FanCurve,
     /// Mid-range curve for startup recovery, clean shutdown and Bag Guard.
     pub safe_fallback_curve: FanCurve,
+    /// GPU-fan quiet anchor (dual-fan boards with GPU curve registers).
+    /// `None` → `quiet_anchor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_quiet_anchor: Option<FanCurve>,
+    /// GPU-fan max anchor. `None` → `max_anchor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_max_anchor: Option<FanCurve>,
+    /// GPU-fan safe fallback curve. `None` → `safe_fallback_curve`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_safe_fallback_curve: Option<FanCurve>,
 }
 
 /// Newest `config.toml` schema version this build understands.
@@ -139,6 +157,14 @@ fn default_quiet_max_blend_t() -> f32 {
     0.25
 }
 
+fn default_gpu_emergency_temp_c() -> u8 {
+    84
+}
+
+fn default_gpu_critical_temp_c() -> u8 {
+    87
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -158,6 +184,8 @@ impl Default for DaemonConfig {
             emergency_temp_c: 92,
             emergency_sustain_secs: default_emergency_sustain_secs(),
             critical_temp_c: 95,
+            gpu_emergency_temp_c: default_gpu_emergency_temp_c(),
+            gpu_critical_temp_c: default_gpu_critical_temp_c(),
 
             low_battery_pct: 20,
             mid_battery_pct: 50,
@@ -197,6 +225,9 @@ impl Default for DaemonConfig {
                 down_deltas: [7, 4, 4, 3, 4, 4],
                 speeds: [0, 30, 38, 44, 52, 66, 100],
             },
+            gpu_quiet_anchor: None,
+            gpu_max_anchor: None,
+            gpu_safe_fallback_curve: None,
         }
     }
 }
@@ -271,6 +302,34 @@ impl DaemonConfig {
         )
     }
 
+    /// GPU-fan quiet anchor: `gpu_quiet_anchor`, else `quiet_anchor`.
+    pub fn effective_gpu_quiet_anchor(&self) -> FanCurve {
+        self.gpu_quiet_anchor.unwrap_or(self.quiet_anchor)
+    }
+
+    /// GPU-fan max anchor: `gpu_max_anchor`, else `max_anchor`.
+    pub fn effective_gpu_max_anchor(&self) -> FanCurve {
+        self.gpu_max_anchor.unwrap_or(self.max_anchor)
+    }
+
+    /// GPU-fan safe fallback: `gpu_safe_fallback_curve`, else
+    /// `safe_fallback_curve`.
+    pub fn effective_gpu_safe_fallback_curve(&self) -> FanCurve {
+        self.gpu_safe_fallback_curve
+            .unwrap_or(self.safe_fallback_curve)
+    }
+
+    /// The GPU-fan curve at blend factor `t` between the effective GPU
+    /// anchors. See [`blend_curves`].
+    pub fn blended_gpu_curve(&self, t: f32) -> FanCurve {
+        blend_curves(
+            &self.effective_gpu_quiet_anchor(),
+            &self.effective_gpu_max_anchor(),
+            t,
+            self.min_low_hysteresis_c,
+        )
+    }
+
     /// Checks every invariant the policy engine relies on.
     pub fn validate(&self, board: &BoardProfile) -> Result<()> {
         fn bad<T>(m: impl Into<String>) -> Result<T> {
@@ -331,6 +390,38 @@ impl DaemonConfig {
                 .map_err(|e| EcError::InvalidConfig(format!("blended curve at t={t}: {e}")))?;
         }
 
+        // GPU curves (only meaningful with separate GPU curve registers).
+        if let Some(g) = board.gpu_fan.as_ref().filter(|g| g.has_curve_regs()) {
+            for (name, c) in [
+                ("gpu_quiet_anchor", self.effective_gpu_quiet_anchor()),
+                ("gpu_max_anchor", self.effective_gpu_max_anchor()),
+                (
+                    "gpu_safe_fallback_curve",
+                    self.effective_gpu_safe_fallback_curve(),
+                ),
+            ] {
+                c.validate(g.min_speed, g.max_speed)
+                    .map_err(|e| EcError::InvalidConfig(format!("{name}: {e}")))?;
+                if c.speeds.windows(2).any(|w| w[1] < w[0]) {
+                    return bad(format!("{name}: speeds must be non-decreasing"));
+                }
+                if c.down_deltas[0] < self.min_low_hysteresis_c {
+                    return bad(format!(
+                        "{name}: down_deltas[0]={} below min_low_hysteresis_c={}",
+                        c.down_deltas[0], self.min_low_hysteresis_c
+                    ));
+                }
+            }
+            for k in 0..=20 {
+                let t = k as f32 / 20.0;
+                self.blended_gpu_curve(t)
+                    .validate(g.min_speed, g.max_speed)
+                    .map_err(|e| {
+                        EcError::InvalidConfig(format!("blended GPU curve at t={t}: {e}"))
+                    })?;
+            }
+        }
+
         // Rates and durations.
         for (name, v) in [
             ("slew_up_per_min", self.slew_up_per_min),
@@ -371,6 +462,12 @@ impl DaemonConfig {
             && self.idle_baseline_max_c < f32::from(self.high_perf_temp_ceil_c))
         {
             return bad("idle_baseline_max_c must be in 20.0..high_perf_temp_ceil_c");
+        }
+        if self.gpu_emergency_temp_c >= self.gpu_critical_temp_c {
+            return bad(format!(
+                "require gpu_emergency_temp_c ({}) < gpu_critical_temp_c ({})",
+                self.gpu_emergency_temp_c, self.gpu_critical_temp_c
+            ));
         }
 
         // Load.
@@ -653,6 +750,123 @@ mod tests {
             DaemonConfig::from_toml_str(&p.to_toml_string().unwrap()).unwrap(),
             p
         );
+    }
+
+    fn dual_board(gpu_max_speed: u8) -> BoardProfile {
+        let mut b = BoardProfile::from_toml_str(&crate::board::tests::dual_fan_toml()).unwrap();
+        b.gpu_fan.as_mut().unwrap().max_speed = gpu_max_speed;
+        b
+    }
+
+    #[test]
+    fn gpu_thresholds_default_and_parse() {
+        let c = DaemonConfig::default();
+        assert_eq!(c.gpu_emergency_temp_c, 84);
+        assert_eq!(c.gpu_critical_temp_c, 87);
+        assert_eq!(c.gpu_quiet_anchor, None);
+        assert_eq!(c.effective_gpu_quiet_anchor(), c.quiet_anchor);
+        assert_eq!(c.effective_gpu_max_anchor(), c.max_anchor);
+        assert_eq!(c.effective_gpu_safe_fallback_curve(), c.safe_fallback_curve);
+        c.validate(&dual_board(150)).unwrap();
+        // Absent GPU curves are omitted from the file and round-trip.
+        let text = c.to_toml_string().unwrap();
+        assert!(!text.contains("gpu_quiet_anchor"), "{text}");
+        assert!(text.contains("gpu_emergency_temp_c = 84"), "{text}");
+        assert_eq!(DaemonConfig::from_toml_str(&text).unwrap(), c);
+        // Older files without the keys get the defaults.
+        let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
+        assert_eq!(
+            (old.gpu_emergency_temp_c, old.gpu_critical_temp_c),
+            (84, 87)
+        );
+
+        // An explicit GPU curve round-trips and overrides the CPU anchor.
+        let mut g = c.clone();
+        g.gpu_max_anchor = Some(FanCurve {
+            speeds: [0, 40, 45, 50, 60, 80, 120],
+            ..c.max_anchor
+        });
+        let text = g.to_toml_string().unwrap();
+        let back = DaemonConfig::from_toml_str(&text).unwrap();
+        assert_eq!(back, g);
+        assert_eq!(back.effective_gpu_max_anchor().speeds[6], 120);
+        back.validate(&dual_board(120)).unwrap();
+    }
+
+    #[test]
+    fn gpu_emergency_must_be_below_critical() {
+        let b = board();
+        for (e, c) in [(87, 87), (90, 87)] {
+            let cfg = DaemonConfig {
+                gpu_emergency_temp_c: e,
+                gpu_critical_temp_c: c,
+                ..Default::default()
+            };
+            assert!(
+                matches!(cfg.validate(&b), Err(EcError::InvalidConfig(_))),
+                "{e} >= {c}"
+            );
+        }
+        let ok = DaemonConfig {
+            gpu_emergency_temp_c: 80,
+            gpu_critical_temp_c: 81,
+            ..Default::default()
+        };
+        ok.validate(&b).unwrap();
+    }
+
+    #[test]
+    fn gpu_curves_validated_against_gpu_fan_speed_bounds() {
+        // The CPU max anchor tops out at 144: fine for a 150 GPU fan ...
+        let c = DaemonConfig::default();
+        c.validate(&dual_board(150)).unwrap();
+        // ... but too fast for a GPU fan limited to 120 when inherited.
+        assert!(matches!(
+            c.validate(&dual_board(120)),
+            Err(EcError::InvalidConfig(m)) if m.contains("gpu_max_anchor")
+        ));
+        // A single-fan board ignores GPU curves entirely.
+        DaemonConfig {
+            gpu_max_anchor: Some(FanCurve {
+                speeds: [0, 40, 45, 50, 60, 80, 200],
+                ..c.max_anchor
+            }),
+            ..c.clone()
+        }
+        .validate(&board())
+        .unwrap();
+        // An explicit GPU curve within the GPU bounds passes.
+        let ok = DaemonConfig {
+            gpu_max_anchor: Some(FanCurve {
+                speeds: [0, 40, 45, 50, 60, 80, 120],
+                ..c.max_anchor
+            }),
+            gpu_safe_fallback_curve: Some(c.safe_fallback_curve),
+            ..c.clone()
+        };
+        ok.validate(&dual_board(120)).unwrap();
+        // Out-of-bounds, decreasing speeds and narrow hysteresis are rejected.
+        let check = |f: &dyn Fn(&mut DaemonConfig)| {
+            let mut x = ok.clone();
+            f(&mut x);
+            assert!(
+                matches!(x.validate(&dual_board(120)), Err(EcError::InvalidConfig(_))),
+                "{x:?}"
+            );
+        };
+        check(&|x| x.gpu_safe_fallback_curve.as_mut().unwrap().speeds[6] = 121);
+        check(&|x| {
+            x.gpu_quiet_anchor = Some(FanCurve {
+                speeds: [0, 22, 32, 30, 44, 52, 60],
+                ..x.quiet_anchor
+            })
+        });
+        check(&|x| {
+            x.gpu_quiet_anchor = Some(FanCurve {
+                down_deltas: [2, 5, 4, 4, 4, 3],
+                ..x.quiet_anchor
+            })
+        });
     }
 
     #[test]

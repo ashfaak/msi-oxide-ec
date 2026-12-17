@@ -1,0 +1,103 @@
+name: Submit msi-ec probe report
+description: Share a hardware probe of an MSI laptop so it can be added to the board catalog (boards/*.toml).
+title: "[board] <Laptop model> (<board id, e.g. MS-14C4>)"
+labels: ["board-profile", "community"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping expand msi-oxide-ec board support!
+
+        Generate the report from an **Administrator** PowerShell prompt (read-only by default):
+
+        ```powershell
+        msi-ec-daemon.exe probe --out-toml my-board.toml --out-md report.md
+        # optional, reversible write + read-back check:
+        msi-ec-daemon.exe probe --verify-writes --out-toml my-board.toml --out-md report.md
+        ```
+
+        If the daemon is already running on your laptop, `msi-ec probe` works without admin rights.
+        See [docs/onboarding.md](https://github.com/ashfaak/msi-oxide-ec/blob/main/docs/onboarding.md) for details.
+
+        The probe report contains no personal data (only SMBIOS board/model strings and EC register values), but please look it over before posting.
+
+  - type: input
+    id: model
+    attributes:
+      label: Laptop model
+      description: Marketing name and SKU as shown on the sticker or in MSI Center.
+      placeholder: "Prestige 14Evo A11M-012"
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: EC firmware string
+      description: The `firmware` value from the report (or `msi-ec status` → Firmware).
+      placeholder: "14C4EMS1.116"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: fan_count
+    attributes:
+      label: Fan count
+      description: How many fans does the laptop physically have?
+      options:
+        - "1 (CPU only)"
+        - "2 (CPU + GPU, shared curve)"
+        - "2 (CPU + GPU, separate GPU curve registers)"
+        - "2 (not sure whether the GPU curve is shared)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: report
+    attributes:
+      label: report.md
+      description: Paste the full contents of the generated `report.md`.
+      render: markdown
+    validations:
+      required: true
+
+  - type: textarea
+    id: draft_toml
+    attributes:
+      label: Draft boards/<board_id>.toml
+      description: Paste the generated draft board profile (`--out-toml`). Note any edits you made (e.g. `rpm_formula`, removing GPU curve registers on a shared-curve board).
+      render: toml
+    validations:
+      required: true
+
+  - type: dropdown
+    id: write_verification
+    attributes:
+      label: Write verification
+      description: Did you run `probe --verify-writes`, and what was the result?
+      options:
+        - "Yes — all write + read-back checks passed (original values restored)"
+        - "Yes — some checks failed (details in report.md)"
+        - "No — read-only probe only"
+    validations:
+      required: true
+
+  - type: textarea
+    id: field_testing
+    attributes:
+      label: Field testing (optional)
+      description: |
+        If you installed the draft profile in `C:\ProgramData\msi-oxide-ec\boards\`, how did it behave?
+        e.g. `msi-ec status` temps/RPM look right, `msi-ec verify` is VERIFIED, fan RPM rises with load, GPU temp shows "asleep" on battery.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I generated this report on my own laptop and reviewed it for anything I don't want to share.
+          required: true
+        - label: I understand this profile will be reviewed before it is added to `boards/`, and may be marked read-only until writes are verified.
+          required: true

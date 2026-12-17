@@ -46,4 +46,6 @@ msi-ec record --out .\session.csv --interval 2s --duration 5m
 msi-ec record --out .\session.jsonl --count 30 --interval 1s
 ```
 
-Writes 15 fields per sample (`timestamp_unix`, `cpu_temp_c`, `cpu_util_pct`, `fan_pct`, `fan_rpm`, `blend_t`, `shift_mode`, `fan_mode`, `noise_budget`, `auto_mode`, `cooler_boost`, `ac_online`, `battery_pct`, `charge_rate_mw`, `presence`) and flushes each row immediately.
+Writes 18 fields per sample (`timestamp_unix`, `cpu_temp_c`, `cpu_util_pct`, `fan_pct`, `fan_rpm`, `blend_t`, `shift_mode`, `fan_mode`, `noise_budget`, `auto_mode`, `cooler_boost`, `ac_online`, `battery_pct`, `charge_rate_mw`, `presence`, `gpu_temp_c`, `gpu_fan_pct`, `gpu_fan_rpm`) and flushes each row immediately.
+
+The last three GPU columns (Phase 12) are always present, at the end, so existing column positions never shift. On single-fan laptops they are blank in CSV (`...,Active,,,`) and `null` in JSONL. On dual-fan laptops `gpu_fan_pct` / `gpu_fan_rpm` are filled every sample, while `gpu_temp_c` is blank / `null` whenever the dGPU is asleep.

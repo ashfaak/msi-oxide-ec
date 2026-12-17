@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::backend::EcBackend;
-use crate::board::{BoardProfile, DownThresholdMode};
+use crate::board::{BoardProfile, DownThresholdMode, RpmFormula};
 use crate::error::Result;
 
 /// Register layout of one fan bank (sensors + 7-point curve).
@@ -120,11 +120,7 @@ impl FanBankProbe {
 
     /// RPM using [`DEFAULT_RPM_MULTIPLIER`].
     pub fn rpm(&self) -> u16 {
-        if self.rpm_raw == 0 {
-            0
-        } else {
-            (DEFAULT_RPM_MULTIPLIER / u32::from(self.rpm_raw)).min(u32::from(u16::MAX)) as u16
-        }
+        RpmFormula::PeriodDivisor.compute(DEFAULT_RPM_MULTIPLIER, self.rpm_raw)
     }
 
     /// False when the bank's live sensors are all zero (or all `0xFF`):
@@ -1077,7 +1073,9 @@ mod tests {
         assert_eq!(b.down_threshold_mode, DownThresholdMode::Absolute);
         let g = b.gpu_fan.unwrap();
         assert_eq!(g.temp_reg, 0x80);
-        assert_eq!(g.curve_speed_regs, GPU_BANK.speeds);
+        assert_eq!(g.curve_speed_regs, Some(GPU_BANK.speeds));
+        assert!(g.has_curve_regs());
+        assert_eq!(g.rpm_formula, RpmFormula::PeriodDivisor);
         assert!(b.charge_limit.is_some());
         assert!(
             b.keyboard_backlight.is_none(),

@@ -44,6 +44,10 @@ const BALANCED_HEAT_P: f32 = 0.75;
 const BALANCED_SEVERE_P: f32 = 0.9;
 /// `Uncapped`: `blend_t = pressure * gain` (saturates early).
 const UNCAPPED_BLEND_GAIN: f32 = 1.5;
+/// dGPU temperature at which GPU thermal pressure starts (0.0) ...
+const GPU_PRESSURE_FLOOR_C: f32 = 50.0;
+/// ... and saturates (1.0).
+const GPU_PRESSURE_CEIL_C: f32 = 80.0;
 
 /// One sample of everything the policy looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -59,6 +63,12 @@ pub struct SystemSignals {
     pub presence: PresenceState,
     pub lid_open: bool,
     pub display_on: bool,
+    /// dGPU temperature; `None` on single-fan boards or while the dGPU sleeps.
+    #[serde(default)]
+    pub gpu_temp_c: Option<u8>,
+    /// GPU fan speed; `None` on single-fan boards.
+    #[serde(default)]
+    pub gpu_fan_rpm: Option<u16>,
 }
 
 /// Output of one [`AutoModeEngine::tick`].
@@ -75,6 +85,10 @@ pub struct PolicyDecision {
     pub cooler_boost: bool,
     pub should_write_curve: bool,
     pub should_write_shift: bool,
+    /// GPU-fan curve at the shared `blend_t` (between the effective GPU
+    /// anchors). Only meaningful on boards with GPU curve registers.
+    pub gpu_curve: FanCurve,
+    pub should_write_gpu_curve: bool,
     pub effective_budget: NoiseBudget,
     /// Remaining seconds of a `ForSecs` override; `None` otherwise.
     pub override_remaining_secs: Option<u64>,
@@ -103,9 +117,12 @@ pub struct AutoModeEngine {
     last_ac: Option<bool>,
     /// Last curve / shift the engine asked to be written, with timestamp.
     applied_curve: Option<(FanCurve, f64)>,
+    applied_gpu_curve: Option<(FanCurve, f64)>,
     applied_shift: Option<(ShiftMode, f64)>,
     force_shift: bool,
     force_curve: bool,
+    /// Like `force_curve`, for the GPU curve (cleared independently).
+    force_gpu_curve: bool,
     /// Set by an explicit budget/mode/Auto change: on the next tick a lower
     /// `blend_t` target is applied at once instead of slewing down.
     snap_blend_down: bool,
@@ -113,6 +130,9 @@ pub struct AutoModeEngine {
     high_load_since: Option<f64>,
     /// When the CPU first reached `emergency_temp_c` (cleared below it).
     emergency_since: Option<f64>,
+    /// When the dGPU first reached `gpu_emergency_temp_c` (cleared below it
+    /// or while the dGPU sleeps).
+    gpu_emergency_since: Option<f64>,
     heat_since: Option<f64>,
     thermal_latched: bool,
     boost_latched: bool,
@@ -172,6 +192,48 @@ fn curve_change_exceeds_deadband(a: &FanCurve, b: &FanCurve, speed_db: u8, temp_
     speed >= speed_db || temp >= temp_db
 }
 
+/// Dwell / deadband / anchor-snap gate for one fan curve. Records `candidate`
+/// in `applied` (and clears `force`) when a write is warranted.
+fn gate_curve_write(
+    applied: &mut Option<(FanCurve, f64)>,
+    force: &mut bool,
+    candidate: FanCurve,
+    (quiet, max): (&FanCurve, &FanCurve),
+    now: f64,
+    emergency: bool,
+    cfg: &DaemonConfig,
+) -> bool {
+    let write = match *applied {
+        None => true,
+        Some((prev, _)) if prev == candidate => {
+            *force = false;
+            false
+        }
+        Some((prev, at)) => {
+            if *force || emergency {
+                true
+            } else if now - at < cfg.min_curve_dwell_secs {
+                false
+            } else {
+                // Landing exactly on an anchor always flushes residual drift.
+                candidate == *quiet
+                    || candidate == *max
+                    || curve_change_exceeds_deadband(
+                        &prev,
+                        &candidate,
+                        cfg.curve_speed_deadband,
+                        cfg.curve_temp_deadband,
+                    )
+            }
+        }
+    };
+    if write {
+        *applied = Some((candidate, now));
+        *force = false;
+    }
+    write
+}
+
 impl AutoModeEngine {
     /// Creates an engine. The config should already have passed
     /// [`DaemonConfig::validate`].
@@ -182,13 +244,16 @@ impl AutoModeEngine {
             last_tick: None,
             last_ac: None,
             applied_curve: None,
+            applied_gpu_curve: None,
             applied_shift: None,
             force_shift: false,
             force_curve: false,
+            force_gpu_curve: false,
             snap_blend_down: false,
             bag_guard: false,
             high_load_since: None,
             emergency_since: None,
+            gpu_emergency_since: None,
             heat_since: None,
             thermal_latched: false,
             boost_latched: false,
@@ -214,6 +279,7 @@ impl AutoModeEngine {
         self.config = config;
         self.force_shift = true;
         self.force_curve = true;
+        self.force_gpu_curve = true;
     }
 
     /// Current (slew-limited) blend factor.
@@ -243,6 +309,7 @@ impl AutoModeEngine {
         if spec.budget.is_some() || spec.mode.is_some() {
             self.snap_blend_down = true;
             self.force_curve = true;
+            self.force_gpu_curve = true;
         }
         self.active_override = Some(ActiveOverride {
             spec,
@@ -260,6 +327,7 @@ impl AutoModeEngine {
         }
         self.snap_blend_down = true;
         self.force_curve = true;
+        self.force_gpu_curve = true;
     }
 
     /// Accepts an advisory hint valid for `hint.ttl_secs` from `now_secs`.
@@ -341,12 +409,33 @@ impl AutoModeEngine {
         } else {
             self.emergency_since = None;
         }
-        let emergency = temp >= cfg.critical_temp_c
+        let cpu_emergency = temp >= cfg.critical_temp_c
             || (temp >= cfg.emergency_temp_c
                 && self
                     .emergency_since
                     .is_some_and(|t| now - t >= cfg.emergency_sustain_secs));
+        // The dGPU gets the same sustain filter; a sleeping dGPU (`None`)
+        // never counts.
+        let gpu_temp = s.gpu_temp_c;
+        if gpu_temp.is_some_and(|gt| gt >= cfg.gpu_emergency_temp_c) {
+            self.gpu_emergency_since.get_or_insert(now);
+        } else {
+            self.gpu_emergency_since = None;
+        }
+        let gpu_critical = gpu_temp.is_some_and(|gt| gt >= cfg.gpu_critical_temp_c);
+        let gpu_emergency = gpu_critical
+            || self
+                .gpu_emergency_since
+                .is_some_and(|t| now - t >= cfg.emergency_sustain_secs);
+        let emergency = cpu_emergency || gpu_emergency;
+        // CPU pressure drives Shift capping; the fan blend follows whichever
+        // of CPU / GPU is under more pressure.
         let pressure = self.pressure(temp_f);
+        let gpu_pressure = gpu_temp.map_or(0.0, |t| {
+            ((f32::from(t) - GPU_PRESSURE_FLOOR_C) / (GPU_PRESSURE_CEIL_C - GPU_PRESSURE_FLOOR_C))
+                .clamp(0.0, 1.0)
+        });
+        let effective_pressure = pressure.max(gpu_pressure);
         if pressure >= BALANCED_HEAT_P {
             self.heat_since.get_or_insert(now);
         } else {
@@ -359,8 +448,9 @@ impl AutoModeEngine {
             self.bag_guard = bag;
             self.force_shift = true;
             self.force_curve = true;
+            self.force_gpu_curve = true;
         }
-        if emergency {
+        if cpu_emergency {
             reasons.push(format!("EMERGENCY {temp}°C >= {}°C", cfg.emergency_temp_c));
         } else if let Some(since) = self.emergency_since {
             reasons.push(format!(
@@ -369,24 +459,48 @@ impl AutoModeEngine {
                 cfg.emergency_sustain_secs
             ));
         }
+        if let Some(gt) = gpu_temp {
+            if gpu_emergency {
+                reasons.push(format!(
+                    "GPU EMERGENCY {gt}°C >= {}°C",
+                    cfg.gpu_emergency_temp_c
+                ));
+            } else if let Some(since) = self.gpu_emergency_since {
+                reasons.push(format!(
+                    "GPU hot {gt}°C for {:.0}s (emergency after {:.0}s)",
+                    now - since,
+                    cfg.emergency_sustain_secs
+                ));
+            }
+        }
 
         // --- blend_t target + slew -----------------------------------------
-        let mut target = match budget {
-            NoiseBudget::Quiet => (pressure - QUIET_BLEND_START_P) / (1.0 - QUIET_BLEND_START_P),
-            NoiseBudget::Balanced => {
-                (pressure - BALANCED_BLEND_START_P) / (1.0 - BALANCED_BLEND_START_P)
-                    * BALANCED_MAX_BLEND
+        let blend_target = |p: f32| -> f32 {
+            match budget {
+                NoiseBudget::Quiet => (p - QUIET_BLEND_START_P) / (1.0 - QUIET_BLEND_START_P),
+                NoiseBudget::Balanced => {
+                    (p - BALANCED_BLEND_START_P) / (1.0 - BALANCED_BLEND_START_P)
+                        * BALANCED_MAX_BLEND
+                }
+                NoiseBudget::Uncapped => p * UNCAPPED_BLEND_GAIN,
             }
-            NoiseBudget::Uncapped => pressure * UNCAPPED_BLEND_GAIN,
+            .clamp(
+                0.0,
+                if budget == NoiseBudget::Balanced {
+                    BALANCED_MAX_BLEND
+                } else {
+                    1.0
+                },
+            )
+        };
+        let cpu_target = blend_target(pressure);
+        let mut target = blend_target(effective_pressure);
+        if target > cpu_target {
+            reasons.push(format!(
+                "GPU {}°C drives fan blend (gpu pressure {gpu_pressure:.2} > cpu {pressure:.2})",
+                gpu_temp.unwrap_or(0)
+            ));
         }
-        .clamp(
-            0.0,
-            if budget == NoiseBudget::Balanced {
-                BALANCED_MAX_BLEND
-            } else {
-                1.0
-            },
-        );
         if s.ac_online && s.charge_rate_mw >= cfg.fast_charge_mw_threshold {
             target = (target + cfg.fast_charge_cool_bias).min(1.0);
             reasons.push("fast charging: cooling bias".into());
@@ -402,9 +516,16 @@ impl AutoModeEngine {
             NoiseBudget::Uncapped => None,
         };
         if let Some(cap) = rpm_cap {
-            if s.fan_rpm > cap && temp < cfg.high_perf_temp_ceil_c && !emergency {
+            // The loudest fan counts; the clamp yields to cooling once
+            // either chip runs hot.
+            let rpm = s.fan_rpm.max(s.gpu_fan_rpm.unwrap_or(0));
+            if rpm > cap
+                && temp < cfg.high_perf_temp_ceil_c
+                && gpu_temp.is_none_or(|gt| gt < cfg.gpu_emergency_temp_c)
+                && !emergency
+            {
                 target = 0.0;
-                reasons.push(format!("soft rpm clamp ({} > {cap} rpm)", s.fan_rpm));
+                reasons.push(format!("soft rpm clamp ({rpm} > {cap} rpm)"));
             }
         }
         if emergency {
@@ -424,8 +545,11 @@ impl AutoModeEngine {
 
         // --- Candidate curve ----------------------------------------------
         let mut candidate = cfg.blended_curve(self.blend_t);
+        let mut gpu_candidate = cfg.blended_gpu_curve(self.blend_t);
         if bag {
             candidate = more_protective(&candidate, &cfg.safe_fallback_curve);
+            gpu_candidate =
+                more_protective(&gpu_candidate, &cfg.effective_gpu_safe_fallback_curve());
         }
 
         // --- Shift target ---------------------------------------------------
@@ -533,9 +657,22 @@ impl AutoModeEngine {
         };
 
         // --- Cooler Boost -----------------------------------------------------
-        if emergency && (budget == NoiseBudget::Uncapped || bag || temp >= cfg.critical_temp_c) {
+        if emergency
+            && (budget == NoiseBudget::Uncapped
+                || bag
+                || temp >= cfg.critical_temp_c
+                || gpu_critical)
+        {
             self.boost_latched = true;
-        } else if temp <= cfg.emergency_temp_c.saturating_sub(COOLER_BOOST_RELEASE_C) {
+        } else if temp <= cfg.emergency_temp_c.saturating_sub(COOLER_BOOST_RELEASE_C)
+            && gpu_temp.is_none_or(|gt| {
+                gt <= cfg
+                    .gpu_emergency_temp_c
+                    .saturating_sub(COOLER_BOOST_RELEASE_C)
+            })
+        {
+            // Both chips must have cooled: a hot dGPU with a cool CPU must
+            // not flap the latch off.
             self.boost_latched = false;
         }
         let mut cooler_boost = self.boost_latched;
@@ -546,7 +683,7 @@ impl AutoModeEngine {
         {
             cooler_boost = v;
         }
-        if temp >= cfg.critical_temp_c {
+        if temp >= cfg.critical_temp_c || gpu_critical {
             cooler_boost = true;
         }
 
@@ -584,34 +721,27 @@ impl AutoModeEngine {
         }
 
         // --- Curve write gating -------------------------------------------
-        let should_write_curve = match self.applied_curve {
-            None => true,
-            Some((prev, _)) if prev == candidate => {
-                self.force_curve = false;
-                false
-            }
-            Some((prev, at)) => {
-                if self.force_curve || emergency {
-                    true
-                } else if now - at < cfg.min_curve_dwell_secs {
-                    false
-                } else {
-                    // Landing exactly on an anchor always flushes residual drift.
-                    candidate == cfg.quiet_anchor
-                        || candidate == cfg.max_anchor
-                        || curve_change_exceeds_deadband(
-                            &prev,
-                            &candidate,
-                            cfg.curve_speed_deadband,
-                            cfg.curve_temp_deadband,
-                        )
-                }
-            }
-        };
-        if should_write_curve {
-            self.applied_curve = Some((candidate, now));
-            self.force_curve = false;
-        }
+        let should_write_curve = gate_curve_write(
+            &mut self.applied_curve,
+            &mut self.force_curve,
+            candidate,
+            (&cfg.quiet_anchor, &cfg.max_anchor),
+            now,
+            emergency,
+            &cfg,
+        );
+        let should_write_gpu_curve = gate_curve_write(
+            &mut self.applied_gpu_curve,
+            &mut self.force_gpu_curve,
+            gpu_candidate,
+            (
+                &cfg.effective_gpu_quiet_anchor(),
+                &cfg.effective_gpu_max_anchor(),
+            ),
+            now,
+            emergency,
+            &cfg,
+        );
 
         let os_power_hint = if bag {
             Some(OsPowerHint {
@@ -650,6 +780,8 @@ impl AutoModeEngine {
             cooler_boost,
             should_write_curve,
             should_write_shift,
+            gpu_curve: self.applied_gpu_curve.map_or(gpu_candidate, |(c, _)| c),
+            should_write_gpu_curve,
             effective_budget: budget,
             override_remaining_secs,
             os_power_hint,
@@ -744,6 +876,8 @@ mod tests {
             presence: PresenceState::Active,
             lid_open: true,
             display_on: true,
+            gpu_temp_c: None,
+            gpu_fan_rpm: None,
         }
     }
 
@@ -2078,6 +2212,162 @@ mod tests {
             },
         );
         assert!(before - d.blend_t < 0.01);
+    }
+
+    // --- dGPU -----------------------------------------------------------------
+
+    #[test]
+    fn sleeping_dgpu_adds_no_pressure_and_never_triggers_emergency() {
+        let mut base = engine();
+        let mut asleep = engine();
+        let warm = SystemSignals {
+            cpu_temp_c: 70,
+            ..sig()
+        };
+        let sleeping = SystemSignals {
+            gpu_temp_c: None,
+            gpu_fan_rpm: Some(0),
+            ..warm
+        };
+        let a = run(&mut base, 0.0, 600.0, 5.0, &warm);
+        let b = run(&mut asleep, 0.0, 600.0, 5.0, &sleeping);
+        for ((_, x), (_, y)) in a.iter().zip(&b) {
+            assert_eq!(x.blend_t, y.blend_t);
+            assert_eq!(x.curve, y.curve);
+            assert!(!y.emergency && !y.cooler_boost);
+            assert!(!y.reason.contains("GPU"), "{}", y.reason);
+        }
+        // A sleeping dGPU never starts the GPU emergency timer.
+        assert!(asleep.gpu_emergency_since.is_none());
+    }
+
+    #[test]
+    fn hot_dgpu_with_cool_cpu_ramps_shared_blend_and_gpu_curve() {
+        let mut e = engine();
+        let cfg = e.config().clone();
+        let s = SystemSignals {
+            cpu_temp_c: 50,
+            gpu_temp_c: Some(78),
+            gpu_fan_rpm: Some(3000),
+            ..sig()
+        };
+        let ds = run(&mut e, 0.0, 600.0, 5.0, &s);
+        // CPU alone would sit on the quiet anchor; the dGPU lifts the blend.
+        // Balanced at gpu pressure 28/30: (0.933 - 0.35) / 0.65 * 0.75 ≈ 0.67.
+        let blend = e.blend_t();
+        assert!(blend > 0.6 && blend <= BALANCED_MAX_BLEND, "{blend}");
+        let (_, d) = ds.last().unwrap();
+        assert!(!d.emergency && !d.cooler_boost);
+        assert!(
+            d.reason.contains("GPU 78°C drives fan blend"),
+            "{}",
+            d.reason
+        );
+        assert_ne!(d.gpu_curve, cfg.effective_gpu_quiet_anchor());
+        assert_ne!(d.curve, cfg.quiet_anchor, "one shared blend_t");
+        let gpu_writes: Vec<_> = ds
+            .iter()
+            .filter(|(_, d)| d.should_write_gpu_curve)
+            .collect();
+        assert!(gpu_writes.len() >= 2, "{}", gpu_writes.len());
+        for (_, d) in &gpu_writes {
+            assert_eq!(d.gpu_curve, cfg.blended_gpu_curve(d.blend_t));
+        }
+        // Same dwell rules as the CPU curve.
+        for w in gpu_writes.windows(2) {
+            assert!(w[1].0 - w[0].0 >= cfg.min_curve_dwell_secs);
+        }
+    }
+
+    #[test]
+    fn gpu_critical_latches_cooler_boost_without_flapping() {
+        let mut e = engine();
+        let cool = SystemSignals {
+            cpu_temp_c: 55,
+            gpu_temp_c: Some(60),
+            gpu_fan_rpm: Some(2000),
+            ..sig()
+        };
+        let d = e.tick(0.0, &cool);
+        assert!(!d.cooler_boost && !d.emergency);
+
+        // GPU critical: immediate emergency + Cooler Boost, even on Balanced.
+        let d = e.tick(
+            2.0,
+            &SystemSignals {
+                gpu_temp_c: Some(87),
+                ..cool
+            },
+        );
+        assert!(d.emergency && d.cooler_boost);
+        assert_eq!(d.blend_t, 1.0);
+        assert!(d.should_write_gpu_curve);
+        assert_eq!(d.gpu_curve, e.config().effective_gpu_max_anchor());
+        assert!(d.reason.contains("GPU EMERGENCY"), "{}", d.reason);
+
+        // The CPU is cool (55 °C, well below its release point), but the
+        // dGPU is still warm: the latch holds.
+        let mut t = 4.0;
+        for gt in [84u8, 82, 80, 79] {
+            let d = e.tick(
+                t,
+                &SystemSignals {
+                    gpu_temp_c: Some(gt),
+                    ..cool
+                },
+            );
+            assert!(d.cooler_boost, "flapped off at GPU {gt}°C");
+            t += 2.0;
+        }
+        // Only once the dGPU cools below the release point does it let go.
+        let d = e.tick(
+            t,
+            &SystemSignals {
+                gpu_temp_c: Some(77),
+                ..cool
+            },
+        );
+        assert!(!d.cooler_boost && !d.emergency);
+
+        // A sleeping dGPU doesn't hold the latch either.
+        let mut e = engine();
+        e.tick(
+            0.0,
+            &SystemSignals {
+                gpu_temp_c: Some(88),
+                ..cool
+            },
+        );
+        assert!(
+            !e.tick(
+                2.0,
+                &SystemSignals {
+                    gpu_temp_c: None,
+                    ..cool
+                }
+            )
+            .cooler_boost
+        );
+    }
+
+    #[test]
+    fn sustained_gpu_emergency_needs_sustain_window() {
+        let mut e = engine();
+        let hot = SystemSignals {
+            cpu_temp_c: 55,
+            gpu_temp_c: Some(85),
+            ..sig()
+        };
+        let d = e.tick(0.0, &hot);
+        assert!(!d.emergency);
+        assert!(d.reason.contains("GPU hot 85°C"), "{}", d.reason);
+        let d = e.tick(4.0, &hot);
+        assert!(!d.emergency);
+        let d = e.tick(6.0, &hot);
+        assert!(d.emergency);
+        // A sustained (non-critical) GPU emergency on Balanced does not latch
+        // Cooler Boost: that is reserved for critical / Uncapped / bag.
+        assert!(!d.cooler_boost);
     }
 
     #[test]

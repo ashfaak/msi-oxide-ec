@@ -60,6 +60,17 @@ pub struct TelemetryRow {
     pub battery_pct: u8,
     pub charge_rate_mw: i32,
     pub presence: String,
+    /// dGPU temperature; `None` on single-fan boards or while the dGPU sleeps.
+    pub gpu_temp_c: Option<u8>,
+    /// GPU fan duty; `None` on single-fan boards.
+    pub gpu_fan_pct: Option<u8>,
+    /// GPU fan speed; `None` on single-fan boards.
+    pub gpu_fan_rpm: Option<u16>,
+}
+
+/// Blank CSV cell for `None`.
+fn csv_opt<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map_or_else(String::new, |x| x.to_string())
 }
 
 impl TelemetryRow {
@@ -80,14 +91,17 @@ impl TelemetryRow {
             battery_pct: st.telemetry.battery_pct,
             charge_rate_mw: st.telemetry.charge_rate_mw,
             presence: format!("{:?}", st.presence),
+            gpu_temp_c: st.telemetry.gpu_temp_c,
+            gpu_fan_pct: st.telemetry.gpu_fan_pct,
+            gpu_fan_rpm: st.telemetry.gpu_fan_rpm,
         }
     }
 
-    pub const CSV_HEADER: &'static str = "timestamp_unix,cpu_temp_c,cpu_util_pct,fan_pct,fan_rpm,blend_t,shift_mode,fan_mode,noise_budget,auto_mode,cooler_boost,ac_online,battery_pct,charge_rate_mw,presence";
+    pub const CSV_HEADER: &'static str = "timestamp_unix,cpu_temp_c,cpu_util_pct,fan_pct,fan_rpm,blend_t,shift_mode,fan_mode,noise_budget,auto_mode,cooler_boost,ac_online,battery_pct,charge_rate_mw,presence,gpu_temp_c,gpu_fan_pct,gpu_fan_rpm";
 
     pub fn to_csv_line(&self) -> String {
         format!(
-            "{},{},{:.1},{},{},{:.3},{},{},{},{},{},{},{},{},{}",
+            "{},{},{:.1},{},{},{:.3},{},{},{},{},{},{},{},{},{},{},{},{}",
             self.timestamp_unix,
             self.cpu_temp_c,
             self.cpu_util_pct,
@@ -102,7 +116,10 @@ impl TelemetryRow {
             self.ac_online,
             self.battery_pct,
             self.charge_rate_mw,
-            self.presence
+            self.presence,
+            csv_opt(self.gpu_temp_c),
+            csv_opt(self.gpu_fan_pct),
+            csv_opt(self.gpu_fan_rpm)
         )
     }
 }
@@ -274,7 +291,11 @@ mod tests {
     use msi_ec_protocol::{FanMode, NoiseBudget, PresenceState, ShiftMode, TelemetrySnapshot};
 
     fn sample_row(temp: u8, rpm: u16) -> TelemetryRow {
-        let st = StatusSnapshot {
+        TelemetryRow::from_status(1_700_000_000, &sample_status(temp, rpm))
+    }
+
+    fn sample_status(temp: u8, rpm: u16) -> StatusSnapshot {
+        StatusSnapshot {
             telemetry: TelemetrySnapshot {
                 firmware: "14C4EMS1.116".into(),
                 cpu_temp_c: temp,
@@ -290,6 +311,9 @@ mod tests {
                 charge_limit_pct: Some(80),
                 keyboard_backlight: Some(1),
                 fn_swapped: Some(false),
+                gpu_temp_c: None,
+                gpu_fan_pct: None,
+                gpu_fan_rpm: None,
             },
             auto_mode_enabled: true,
             noise_budget: NoiseBudget::Balanced,
@@ -302,8 +326,7 @@ mod tests {
             top_up_revert_pct: None,
             top_up_target_pct: None,
             state_warning: None,
-        };
-        TelemetryRow::from_status(1_700_000_000, &st)
+        }
     }
 
     #[test]
@@ -330,8 +353,8 @@ mod tests {
     fn csv_and_stats_are_consistent() {
         let r1 = sample_row(50, 2000);
         let r2 = sample_row(70, 3000);
-        assert_eq!(TelemetryRow::CSV_HEADER.split(',').count(), 15);
-        assert_eq!(r1.to_csv_line().split(',').count(), 15);
+        assert_eq!(TelemetryRow::CSV_HEADER.split(',').count(), 18);
+        assert_eq!(r1.to_csv_line().split(',').count(), 18);
 
         let mut stats = RecordStats::default();
         stats.push(&r1);
@@ -343,5 +366,49 @@ mod tests {
         assert_eq!(stats.min_rpm, 2000);
         assert_eq!(stats.max_rpm, 3000);
         assert!((stats.avg_rpm() - 2500.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn gpu_columns_blank_when_absent() {
+        let r = sample_row(50, 2000);
+        assert!(TelemetryRow::CSV_HEADER.ends_with(",presence,gpu_temp_c,gpu_fan_pct,gpu_fan_rpm"));
+        let line = r.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), 18);
+        assert_eq!(cols[14], "Active");
+        assert_eq!(&cols[15..], ["", "", ""]);
+        assert!(line.ends_with("Active,,,"), "{line}");
+
+        let v: serde_json::Value = serde_json::to_value(&r).unwrap();
+        assert!(v["gpu_temp_c"].is_null());
+        assert!(v["gpu_fan_pct"].is_null());
+        assert!(v["gpu_fan_rpm"].is_null());
+        assert!(v.as_object().unwrap().contains_key("gpu_temp_c"));
+    }
+
+    #[test]
+    fn gpu_columns_filled_when_present() {
+        let mut st = sample_status(50, 2000);
+        st.telemetry.gpu_temp_c = Some(62);
+        st.telemetry.gpu_fan_pct = Some(48);
+        st.telemetry.gpu_fan_rpm = Some(3400);
+        let r = TelemetryRow::from_status(1_700_000_000, &st);
+        let line = r.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(cols.len(), 18);
+        assert_eq!(&cols[15..], ["62", "48", "3400"]);
+
+        let v: serde_json::Value = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["gpu_temp_c"], 62);
+        assert_eq!(v["gpu_fan_pct"], 48);
+        assert_eq!(v["gpu_fan_rpm"], 3400);
+
+        // Sleeping dGPU: temperature blank, fan columns still present.
+        st.telemetry.gpu_temp_c = None;
+        let r = TelemetryRow::from_status(1_700_000_000, &st);
+        let line = r.to_csv_line();
+        let cols: Vec<&str> = line.split(',').collect();
+        assert_eq!(&cols[15..], ["", "48", "3400"]);
+        assert!(serde_json::to_value(&r).unwrap()["gpu_temp_c"].is_null());
     }
 }

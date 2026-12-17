@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve};
 use msi_ec_protocol::{
-    BoardCapabilities, ContextHint, FanCurveSpec, NoiseBudget, OverrideDuration, Request, Response,
-    ShiftMode, StatusSnapshot, WIRE_PROTOCOL_VERSION,
+    BoardCapabilities, ContextHint, FanCurveSpec, FanTarget, NoiseBudget, OverrideDuration,
+    Request, Response, ShiftMode, StatusSnapshot, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::icon::{build_tray_icon, TrayVisualState};
@@ -180,6 +180,29 @@ pub fn keyboard_backlight_max(caps: Option<&BoardCapabilities>) -> Option<u8> {
 /// Whether the Win/Fn swap toggle applies; assumed supported when unknown.
 pub fn fn_swap_supported(caps: Option<&BoardCapabilities>) -> bool {
     caps.is_none_or(|c| c.has_fn_swap)
+}
+
+/// Whether to show GPU telemetry: the board reports a GPU fan, or live
+/// telemetry carries any GPU field. Single-fan boards stay unchanged.
+fn has_gpu_ui(caps: Option<&BoardCapabilities>, st: Option<&StatusSnapshot>) -> bool {
+    caps.is_some_and(|c| c.has_gpu_fan)
+        || st.is_some_and(|s| {
+            let t = &s.telemetry;
+            t.gpu_temp_c.is_some() || t.gpu_fan_pct.is_some() || t.gpu_fan_rpm.is_some()
+        })
+}
+
+/// Whether the Curves tab may edit a separate GPU curve.
+fn has_gpu_curve_editor(caps: Option<&BoardCapabilities>) -> bool {
+    caps.is_some_and(|c| c.has_gpu_fan && c.gpu_curve_writable)
+}
+
+/// `62°C`, or `Asleep` while the dGPU sleeps.
+fn format_gpu_temp(temp: Option<u8>) -> String {
+    match temp {
+        Some(t) => format!("{t}°C"),
+        None => "Asleep".to_owned(),
+    }
 }
 
 /// One-line note when the daemon's wire protocol differs from this tray's.
@@ -375,6 +398,9 @@ pub struct TrayApp {
     daemon_cfg: DaemonConfig,
     saved_daemon_cfg: DaemonConfig,
     curve_target: CurveTarget,
+    /// Fan bank edited on the Curves tab; forced to CPU unless the board has
+    /// a writable GPU curve.
+    curve_fan: FanTarget,
     preview_blend_t: f32,
     new_quiet_app_input: String,
     new_uncapped_app_input: String,
@@ -429,6 +455,7 @@ impl TrayApp {
             saved_daemon_cfg: daemon_cfg.clone(),
             daemon_cfg,
             curve_target: CurveTarget::QuietAnchor,
+            curve_fan: FanTarget::Cpu,
             preview_blend_t: 0.35,
             new_quiet_app_input: String::new(),
             new_uncapped_app_input: String::new(),
@@ -780,58 +807,23 @@ impl TrayApp {
                 ui.add_space(8.0);
             }
 
-            // 1. 2-column CPU & Fan telemetry row.
-            ui.columns(2, |cols| {
-                card_frame(p).show(&mut cols[0], |ui| {
-                    ui.label(egui::RichText::new("CPU").size(11.5).color(p.text_muted));
-                    ui.label(
-                        egui::RichText::new(format!("{} °C", st.telemetry.cpu_temp_c))
-                            .size(22.0)
-                            .strong(),
-                    );
-                    let frac = (st.telemetry.cpu_temp_c as f32 / 100.0).clamp(0.0, 1.0);
-                    let col = if st.telemetry.cpu_temp_c >= 85 {
-                        COL_BOOST
-                    } else if st.telemetry.cpu_temp_c >= 70 {
-                        COL_UNCAPPED
-                    } else {
-                        COL_QUIET
-                    };
-                    draw_thin_bar(ui, p, frac, col);
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Load {:.0}% • Mode: {}",
-                            st.telemetry.cpu_util_pct,
-                            perf_mode_label(st.telemetry.shift_mode)
-                        ))
-                        .size(11.5)
-                        .color(p.text_muted),
-                    );
+            // 1. Telemetry row: CPU & Fan on single-fan boards; CPU, GPU &
+            //    Fans when the board has a second (GPU) fan.
+            if has_gpu_ui(caps.as_ref(), Some(&st)) {
+                let gpu_read_only = caps
+                    .as_ref()
+                    .is_some_and(|c| c.has_gpu_fan && !c.gpu_curve_writable);
+                ui.columns(3, |cols| {
+                    draw_cpu_card(&mut cols[0], p, &st);
+                    draw_gpu_card(&mut cols[1], p, &st, gpu_read_only);
+                    draw_fan_card(&mut cols[2], p, &st, true);
                 });
-
-                card_frame(p).show(&mut cols[1], |ui| {
-                    ui.label(egui::RichText::new("Fan").size(11.5).color(p.text_muted));
-                    ui.label(
-                        egui::RichText::new(format!("{} RPM", st.telemetry.fan_rpm))
-                            .size(22.0)
-                            .strong(),
-                    );
-                    let frac = (st.telemetry.fan_pct as f32 / 100.0).clamp(0.0, 1.0);
-                    draw_thin_bar(ui, p, frac, COL_BALANCED);
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Auto blend {:.0}% • {:?} ({}%)",
-                            st.blend_t * 100.0,
-                            st.telemetry.fan_mode,
-                            st.telemetry.fan_pct
-                        ))
-                        .size(11.5)
-                        .color(p.text_muted),
-                    );
+            } else {
+                ui.columns(2, |cols| {
+                    draw_cpu_card(&mut cols[0], p, &st);
+                    draw_fan_card(&mut cols[1], p, &st, false);
                 });
-            });
+            }
 
             ui.add_space(10.0);
 
@@ -1232,7 +1224,14 @@ impl TrayApp {
 
     fn draw_curve_editor(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let board = BoardProfile::ms_14c4();
-        let status_snap = self.shared.lock().unwrap().latest_status.clone();
+        let (status_snap, caps) = {
+            let g = self.shared.lock().unwrap();
+            (g.latest_status.clone(), g.capabilities.clone())
+        };
+        let gpu_editor = has_gpu_curve_editor(caps.as_ref());
+        if !gpu_editor {
+            self.curve_fan = FanTarget::Cpu;
+        }
 
         if let Some(deadline) = self.preview_test_until {
             if Instant::now() >= deadline {
@@ -1245,6 +1244,17 @@ impl TrayApp {
 
             card_frame(p).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    if gpu_editor {
+                        ui.label("Fan:");
+                        ui.selectable_value(&mut self.curve_fan, FanTarget::Cpu, "CPU")
+                            .on_hover_text("Edit the CPU fan's Quiet/Max curves.");
+                        ui.selectable_value(&mut self.curve_fan, FanTarget::Gpu, "GPU")
+                            .on_hover_text(
+                                "Edit the GPU fan's Quiet/Max curves (gpu_quiet_anchor / gpu_max_anchor). \
+                                 Until edited, the GPU fan follows the CPU curves.",
+                            );
+                        ui.add_space(16.0);
+                    }
                     ui.label("Anchor:");
                     let quiet_sel = self.curve_target == CurveTarget::QuietAnchor;
                     let quiet_btn = egui::Button::new(
@@ -1304,27 +1314,56 @@ impl TrayApp {
                     );
                 });
 
+                let editing_gpu = self.curve_fan == FanTarget::Gpu;
+                let quiet = anchor_for(&self.daemon_cfg, self.curve_fan, CurveTarget::QuietAnchor);
+                let max = anchor_for(&self.daemon_cfg, self.curve_fan, CurveTarget::MaxAnchor);
                 let blended = blend_curves(
-                    &self.daemon_cfg.quiet_anchor,
-                    &self.daemon_cfg.max_anchor,
+                    &quiet,
+                    &max,
                     self.preview_blend_t,
                     self.daemon_cfg.min_low_hysteresis_c,
                 );
-                let cpu_temp = status_snap.as_ref().map(|s| s.telemetry.cpu_temp_c);
+                let (marker_temp, marker_label) = if editing_gpu {
+                    (
+                        status_snap.as_ref().and_then(|s| s.telemetry.gpu_temp_c),
+                        "GPU",
+                    )
+                } else {
+                    (status_snap.as_ref().map(|s| s.telemetry.cpu_temp_c), "CPU")
+                };
+                let plot_max_speed = if editing_gpu {
+                    gpu_speed_bounds(caps.as_ref(), &board).1
+                } else {
+                    board.max_speed
+                };
 
                 ui.add_space(6.0);
                 draw_curve_plot(
                     ui,
                     p,
-                    &self.daemon_cfg.quiet_anchor,
-                    &self.daemon_cfg.max_anchor,
+                    &quiet,
+                    &max,
                     &blended,
-                    board.max_speed,
-                    cpu_temp,
+                    plot_max_speed,
+                    marker_temp,
+                    marker_label,
                 );
 
                 ui.add_space(4.0);
                 let readout = match &status_snap {
+                    Some(st) if editing_gpu => {
+                        let t = &st.telemetry;
+                        let temp = match t.gpu_temp_c {
+                            Some(c) => format!("GPU {c} °C"),
+                            None => "GPU asleep".to_owned(),
+                        };
+                        format!(
+                            "Now: {temp}  •  {} RPM ({}%)  •  Live Auto blend {:.0}%",
+                            t.gpu_fan_rpm.unwrap_or(0),
+                            t.gpu_fan_pct.unwrap_or(0),
+                            st.blend_t * 100.0
+                        )
+                    }
                     Some(st) => format!(
                         "Now: {} °C  •  {} RPM ({}%)  •  Live Auto blend {:.0}%",
                         st.telemetry.cpu_temp_c,
@@ -1357,9 +1396,15 @@ impl TrayApp {
                     .corner_radius(egui::CornerRadius::same(6))
                     .inner_margin(egui::Margin::same(10))
                     .show(ui, |ui| {
-                        let curve = match self.curve_target {
-                            CurveTarget::QuietAnchor => &mut self.daemon_cfg.quiet_anchor,
-                            CurveTarget::MaxAnchor => &mut self.daemon_cfg.max_anchor,
+                        // Edit a copy and write back only on change, so viewing
+                        // the GPU tab never materializes `gpu_*_anchor`.
+                        let original = anchor_for(&self.daemon_cfg, self.curve_fan, self.curve_target);
+                        let mut edited = original;
+                        let curve = &mut edited;
+                        let (spd_lo, spd_hi) = if self.curve_fan == FanTarget::Gpu {
+                            gpu_speed_bounds(caps.as_ref(), &board)
+                        } else {
+                            (board.min_speed, board.max_speed)
                         };
 
                         egui::Grid::new("curve_table")
@@ -1376,10 +1421,7 @@ impl TrayApp {
                                     "Target fan speed in EC units for each temperature band.",
                                 );
                                 for s in &mut curve.speeds {
-                                    ui.add(
-                                        egui::DragValue::new(s)
-                                            .range(board.min_speed..=board.max_speed),
-                                    );
+                                    ui.add(egui::DragValue::new(s).range(spd_lo..=spd_hi));
                                 }
                                 ui.end_row();
 
@@ -1403,6 +1445,15 @@ impl TrayApp {
                                 ui.label("-");
                                 ui.end_row();
                             });
+
+                        if edited != original {
+                            set_anchor(
+                                &mut self.daemon_cfg,
+                                self.curve_fan,
+                                self.curve_target,
+                                edited,
+                            );
+                        }
                     });
 
                 ui.add_space(8.0);
@@ -1427,11 +1478,16 @@ impl TrayApp {
                         )
                         .clicked()
                     {
-                        let curve = match self.curve_target {
-                            CurveTarget::QuietAnchor => self.daemon_cfg.quiet_anchor,
-                            CurveTarget::MaxAnchor => self.daemon_cfg.max_anchor,
+                        let fan = self.curve_fan;
+                        let curve = anchor_for(&self.daemon_cfg, fan, self.curve_target);
+                        let valid = match fan {
+                            FanTarget::Cpu => curve.validate_for_board(&board),
+                            FanTarget::Gpu => {
+                                let (lo, hi) = gpu_speed_bounds(caps.as_ref(), &board);
+                                curve.validate(lo, hi)
+                            }
                         };
-                        if let Err(e) = curve.validate_for_board(&board) {
+                        if let Err(e) = valid {
                             self.show_toast(format!("Cannot test invalid curve: {e}"), true);
                         } else {
                             let spec = FanCurveSpec {
@@ -1443,6 +1499,7 @@ impl TrayApp {
                                 Request::PreviewCurve {
                                     curve: spec,
                                     ttl_secs: 15,
+                                    fan,
                                 },
                                 "Preview Curve (15s)",
                             ) {
@@ -1450,6 +1507,25 @@ impl TrayApp {
                                     Some(Instant::now() + Duration::from_secs(15));
                             }
                         }
+                    }
+
+                    if ui
+                        .button("Restore Defaults")
+                        .on_hover_text(if self.curve_fan == FanTarget::Gpu {
+                            "Clear the GPU curves so the GPU fan follows the CPU curves again (unsaved until Save & Reload)."
+                        } else {
+                            "Reset the CPU Quiet/Max curves to the built-in defaults (unsaved until Save & Reload)."
+                        })
+                        .clicked()
+                    {
+                        restore_default_anchors(&mut self.daemon_cfg, self.curve_fan);
+                        self.show_toast(
+                            match self.curve_fan {
+                                FanTarget::Cpu => "CPU curves reset to defaults (not saved yet).",
+                                FanTarget::Gpu => "GPU curves cleared; GPU fan follows CPU curves (not saved yet).",
+                            },
+                            false,
+                        );
                     }
 
                     if ui
@@ -2130,6 +2206,115 @@ fn draw_app_chip_editor(
     });
 }
 
+fn temp_color(temp_c: u8) -> egui::Color32 {
+    if temp_c >= 85 {
+        COL_BOOST
+    } else if temp_c >= 70 {
+        COL_UNCAPPED
+    } else {
+        COL_QUIET
+    }
+}
+
+fn draw_cpu_card(ui: &mut egui::Ui, p: &ThemePalette, st: &StatusSnapshot) {
+    card_frame(p).show(ui, |ui| {
+        ui.label(egui::RichText::new("CPU").size(11.5).color(p.text_muted));
+        ui.label(
+            egui::RichText::new(format!("{} °C", st.telemetry.cpu_temp_c))
+                .size(22.0)
+                .strong(),
+        );
+        let frac = (st.telemetry.cpu_temp_c as f32 / 100.0).clamp(0.0, 1.0);
+        draw_thin_bar(ui, p, frac, temp_color(st.telemetry.cpu_temp_c));
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Load {:.0}% • Mode: {}",
+                st.telemetry.cpu_util_pct,
+                perf_mode_label(st.telemetry.shift_mode)
+            ))
+            .size(11.5)
+            .color(p.text_muted),
+        );
+    });
+}
+
+/// GPU card (dual-fan boards only): dGPU temperature and GPU fan.
+fn draw_gpu_card(ui: &mut egui::Ui, p: &ThemePalette, st: &StatusSnapshot, read_only: bool) {
+    let t = &st.telemetry;
+    card_frame(p).show(ui, |ui| {
+        ui.label(egui::RichText::new("GPU").size(11.5).color(p.text_muted));
+        let temp_text = egui::RichText::new(format_gpu_temp(t.gpu_temp_c))
+            .size(22.0)
+            .strong();
+        ui.label(if t.gpu_temp_c.is_some() {
+            temp_text
+        } else {
+            temp_text.color(p.text_muted)
+        });
+        match t.gpu_temp_c {
+            Some(c) => draw_thin_bar(ui, p, (c as f32 / 100.0).clamp(0.0, 1.0), temp_color(c)),
+            None => draw_thin_bar(ui, p, 0.0, COL_QUIET),
+        }
+        ui.add_space(4.0);
+        let rpm = t
+            .gpu_fan_rpm
+            .map_or_else(|| "—".to_owned(), |r| format!("{r} RPM"));
+        let pct = t
+            .gpu_fan_pct
+            .map_or_else(|| "—".to_owned(), |v| format!("{v}%"));
+        ui.label(
+            egui::RichText::new(format!("Fan {rpm} • {pct}"))
+                .size(11.5)
+                .color(p.text_muted),
+        );
+        if read_only {
+            ui.label(
+                egui::RichText::new("GPU curve: read-only on this firmware")
+                    .size(10.5)
+                    .italics()
+                    .color(p.text_muted),
+            );
+        }
+    });
+}
+
+/// CPU fan card. `dual` relabels it "Fans" and lists both duties.
+fn draw_fan_card(ui: &mut egui::Ui, p: &ThemePalette, st: &StatusSnapshot, dual: bool) {
+    let t = &st.telemetry;
+    card_frame(p).show(ui, |ui| {
+        ui.label(
+            egui::RichText::new(if dual { "Fans" } else { "Fan" })
+                .size(11.5)
+                .color(p.text_muted),
+        );
+        ui.label(
+            egui::RichText::new(format!("{} RPM", t.fan_rpm))
+                .size(22.0)
+                .strong(),
+        );
+        let frac = (t.fan_pct as f32 / 100.0).clamp(0.0, 1.0);
+        draw_thin_bar(ui, p, frac, COL_BALANCED);
+        ui.add_space(4.0);
+        let footer = if dual {
+            format!(
+                "Auto blend {:.0}% • {:?} • CPU {}%",
+                st.blend_t * 100.0,
+                t.fan_mode,
+                t.fan_pct
+            )
+        } else {
+            format!(
+                "Auto blend {:.0}% • {:?} ({}%)",
+                st.blend_t * 100.0,
+                t.fan_mode,
+                t.fan_pct
+            )
+        };
+        ui.label(egui::RichText::new(footer).size(11.5).color(p.text_muted));
+    });
+}
+
 fn draw_thin_bar(ui: &mut egui::Ui, p: &ThemePalette, frac: f32, color: egui::Color32) {
     let desired = egui::vec2(ui.available_width().max(60.0), 5.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
@@ -2237,6 +2422,51 @@ fn load_daemon_config_or_default() -> DaemonConfig {
     DaemonConfig::from_toml_str(&raw).unwrap_or_default()
 }
 
+/// The anchor curve the Curves tab shows for `fan` / `target`. GPU anchors
+/// fall back to the CPU ones until set (`effective_gpu_*`).
+fn anchor_for(cfg: &DaemonConfig, fan: FanTarget, target: CurveTarget) -> FanCurve {
+    match (fan, target) {
+        (FanTarget::Cpu, CurveTarget::QuietAnchor) => cfg.quiet_anchor,
+        (FanTarget::Cpu, CurveTarget::MaxAnchor) => cfg.max_anchor,
+        (FanTarget::Gpu, CurveTarget::QuietAnchor) => cfg.effective_gpu_quiet_anchor(),
+        (FanTarget::Gpu, CurveTarget::MaxAnchor) => cfg.effective_gpu_max_anchor(),
+    }
+}
+
+/// Stores an edited anchor; GPU edits materialize `gpu_*_anchor`.
+fn set_anchor(cfg: &mut DaemonConfig, fan: FanTarget, target: CurveTarget, curve: FanCurve) {
+    match (fan, target) {
+        (FanTarget::Cpu, CurveTarget::QuietAnchor) => cfg.quiet_anchor = curve,
+        (FanTarget::Cpu, CurveTarget::MaxAnchor) => cfg.max_anchor = curve,
+        (FanTarget::Gpu, CurveTarget::QuietAnchor) => cfg.gpu_quiet_anchor = Some(curve),
+        (FanTarget::Gpu, CurveTarget::MaxAnchor) => cfg.gpu_max_anchor = Some(curve),
+    }
+}
+
+/// CPU: built-in default anchors. GPU: clear the overrides so the GPU fan
+/// follows the CPU anchors again.
+fn restore_default_anchors(cfg: &mut DaemonConfig, fan: FanTarget) {
+    match fan {
+        FanTarget::Cpu => {
+            let d = DaemonConfig::default();
+            cfg.quiet_anchor = d.quiet_anchor;
+            cfg.max_anchor = d.max_anchor;
+        }
+        FanTarget::Gpu => {
+            cfg.gpu_quiet_anchor = None;
+            cfg.gpu_max_anchor = None;
+        }
+    }
+}
+
+/// GPU fan speed range: from capabilities, else the board profile, else the
+/// CPU fan's range.
+fn gpu_speed_bounds(caps: Option<&BoardCapabilities>, board: &BoardProfile) -> (u8, u8) {
+    caps.and_then(|c| c.gpu_speed_range)
+        .or_else(|| board.gpu_fan.as_ref().map(|g| (g.min_speed, g.max_speed)))
+        .unwrap_or((board.min_speed, board.max_speed))
+}
+
 fn curve_speed_at_temp(c: &FanCurve, temp: u8) -> u8 {
     let mut band = 0usize;
     for (i, &t) in c.up_thresholds.iter().enumerate() {
@@ -2247,6 +2477,7 @@ fn curve_speed_at_temp(c: &FanCurve, temp: u8) -> u8 {
     c.speeds[band]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_curve_plot(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -2254,7 +2485,8 @@ fn draw_curve_plot(
     max: &FanCurve,
     blended: &FanCurve,
     max_speed: u8,
-    cpu_temp: Option<u8>,
+    marker_temp: Option<u8>,
+    marker_label: &'static str,
 ) {
     let desired = egui::vec2(ui.available_width().max(320.0), 210.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
@@ -2341,7 +2573,7 @@ fn draw_curve_plot(
         egui::Stroke::new(2.2_f32, COL_BALANCED),
     ));
 
-    if let Some(t) = cpu_temp {
+    if let Some(t) = marker_temp {
         let x = to_screen(t as f32, 0.0).x;
         painter.line_segment(
             [egui::pos2(x, plot_top), egui::pos2(x, plot_bottom)],
@@ -2357,7 +2589,7 @@ fn draw_curve_plot(
         ("Quiet", COL_QUIET),
         ("Max", COL_UNCAPPED),
         ("Preview", COL_BALANCED),
-        ("CPU", COL_BOOST),
+        (marker_label, COL_BOOST),
     ];
     let mut lx = plot_right;
     for (name, col) in legend.iter().rev() {
@@ -2395,6 +2627,9 @@ mod tests {
                 charge_limit_pct: Some(80),
                 keyboard_backlight: Some(1),
                 fn_swapped: Some(false),
+                gpu_temp_c: None,
+                gpu_fan_pct: None,
+                gpu_fan_rpm: None,
             },
             auto_mode_enabled,
             noise_budget,
@@ -2478,6 +2713,7 @@ mod tests {
             has_fn_swap: fn_swap,
             has_webcam: false,
             has_usb_share: false,
+            gpu_speed_range: None,
         }
     }
 
@@ -2495,6 +2731,108 @@ mod tests {
         let bare = caps(None, None, false);
         assert_eq!(charge_limit_range(Some(&bare)), None);
         assert_eq!(keyboard_backlight_max(Some(&bare)), None);
+    }
+
+    fn dual_caps(writable: bool) -> BoardCapabilities {
+        BoardCapabilities {
+            fan_count: 2,
+            has_gpu_fan: true,
+            gpu_curve_writable: writable,
+            gpu_speed_range: Some((0, 120)),
+            ..caps(Some((50, 100)), Some(3), true)
+        }
+    }
+
+    #[test]
+    fn gpu_ui_only_on_dual_fan_boards() {
+        let single = caps(Some((50, 100)), Some(3), true);
+        let st = sample_status(true, NoiseBudget::Balanced);
+        assert!(!has_gpu_ui(None, None));
+        assert!(!has_gpu_ui(Some(&single), Some(&st)));
+        assert!(!has_gpu_ui(None, Some(&st)));
+
+        // Capabilities alone are enough (e.g. dGPU asleep, no telemetry yet).
+        assert!(has_gpu_ui(Some(&dual_caps(false)), None));
+
+        // Telemetry alone is enough (pre-v2 daemon without capabilities).
+        let mut gpu_st = sample_status(true, NoiseBudget::Balanced);
+        gpu_st.telemetry.gpu_fan_rpm = Some(2950);
+        assert!(has_gpu_ui(None, Some(&gpu_st)));
+        let mut temp_only = sample_status(true, NoiseBudget::Balanced);
+        temp_only.telemetry.gpu_temp_c = Some(54);
+        assert!(has_gpu_ui(Some(&single), Some(&temp_only)));
+    }
+
+    #[test]
+    fn gpu_curve_editor_requires_writable_gpu_curve() {
+        assert!(!has_gpu_curve_editor(None));
+        assert!(!has_gpu_curve_editor(Some(&caps(None, None, false))));
+        assert!(!has_gpu_curve_editor(Some(&dual_caps(false))));
+        assert!(has_gpu_curve_editor(Some(&dual_caps(true))));
+        // Inconsistent caps (writable without a GPU fan) stay disabled.
+        let mut odd = caps(None, None, false);
+        odd.gpu_curve_writable = true;
+        assert!(!has_gpu_curve_editor(Some(&odd)));
+    }
+
+    #[test]
+    fn gpu_temp_formatting() {
+        assert_eq!(format_gpu_temp(Some(62)), "62°C");
+        assert_eq!(format_gpu_temp(Some(0)), "0°C");
+        assert_eq!(format_gpu_temp(None), "Asleep");
+    }
+
+    #[test]
+    fn gpu_anchors_fall_back_to_cpu_and_restore_clears_them() {
+        let mut cfg = DaemonConfig::default();
+        assert_eq!(
+            anchor_for(&cfg, FanTarget::Gpu, CurveTarget::QuietAnchor),
+            cfg.quiet_anchor
+        );
+        assert_eq!(
+            anchor_for(&cfg, FanTarget::Gpu, CurveTarget::MaxAnchor),
+            cfg.max_anchor
+        );
+
+        // First GPU edit materializes the override from the effective curve.
+        let mut g = anchor_for(&cfg, FanTarget::Gpu, CurveTarget::MaxAnchor);
+        g.speeds[6] = g.speeds[6].saturating_sub(10);
+        set_anchor(&mut cfg, FanTarget::Gpu, CurveTarget::MaxAnchor, g);
+        assert_eq!(cfg.gpu_max_anchor, Some(g));
+        assert_eq!(cfg.gpu_quiet_anchor, None);
+        assert_eq!(cfg.max_anchor, DaemonConfig::default().max_anchor);
+        assert_eq!(anchor_for(&cfg, FanTarget::Gpu, CurveTarget::MaxAnchor), g);
+
+        // CPU edits never touch the GPU overrides.
+        let mut c = cfg.quiet_anchor;
+        c.speeds[0] = c.speeds[0].saturating_add(1);
+        set_anchor(&mut cfg, FanTarget::Cpu, CurveTarget::QuietAnchor, c);
+        assert_eq!(cfg.quiet_anchor, c);
+        assert_eq!(cfg.gpu_max_anchor, Some(g));
+
+        restore_default_anchors(&mut cfg, FanTarget::Gpu);
+        assert_eq!(cfg.gpu_quiet_anchor, None);
+        assert_eq!(cfg.gpu_max_anchor, None);
+        assert_eq!(cfg.quiet_anchor, c, "GPU restore leaves CPU curves alone");
+
+        restore_default_anchors(&mut cfg, FanTarget::Cpu);
+        assert_eq!(cfg, DaemonConfig::default());
+    }
+
+    #[test]
+    fn gpu_speed_bounds_prefer_capabilities() {
+        let board = BoardProfile::ms_14c4();
+        assert_eq!(gpu_speed_bounds(Some(&dual_caps(true)), &board), (0, 120));
+        assert_eq!(
+            gpu_speed_bounds(None, &board),
+            board
+                .gpu_fan
+                .as_ref()
+                .map_or((board.min_speed, board.max_speed), |g| (
+                    g.min_speed,
+                    g.max_speed
+                ))
+        );
     }
 
     #[test]

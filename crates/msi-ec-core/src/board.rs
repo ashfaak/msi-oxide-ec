@@ -21,6 +21,35 @@ pub enum DownThresholdMode {
     Absolute,
 }
 
+/// How a raw 16-bit tachometer reading converts to RPM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpmFormula {
+    /// Register holds a tach period: `rpm = multiplier / raw` (0 if `raw == 0`).
+    #[default]
+    PeriodDivisor,
+    /// Register holds a scaled speed: `rpm = raw * multiplier`.
+    LinearFactor,
+}
+
+impl RpmFormula {
+    /// RPM for `raw`, saturating at [`u16::MAX`].
+    pub fn compute(self, multiplier: u32, raw: u16) -> u16 {
+        match self {
+            RpmFormula::PeriodDivisor => {
+                if raw == 0 {
+                    0
+                } else {
+                    (multiplier / u32::from(raw)).min(u32::from(u16::MAX)) as u16
+                }
+            }
+            RpmFormula::LinearFactor => u32::from(raw)
+                .saturating_mul(multiplier)
+                .min(u32::from(u16::MAX)) as u16,
+        }
+    }
+}
+
 /// Raw register values for each [`ShiftMode`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,9 +179,21 @@ impl FnSwapConfig {
     }
 }
 
-/// Second (GPU) fan bank on dual-fan boards: live sensors plus its own
-/// 7-point curve. Shares `down_threshold_mode`, the fan mode register and
-/// Cooler Boost with the CPU fan.
+fn default_gpu_min_speed() -> u8 {
+    0
+}
+
+fn default_gpu_max_speed() -> u8 {
+    150
+}
+
+/// Second (GPU) fan bank on dual-fan boards: live sensors plus, optionally,
+/// its own 7-point curve. Shares `down_threshold_mode`, the fan mode register
+/// and Cooler Boost with the CPU fan.
+///
+/// Boards whose EC drives both fans from the CPU curve ("shared curve")
+/// omit all three curve register arrays; they must be all present or all
+/// absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SecondaryFanConfig {
@@ -161,20 +202,39 @@ pub struct SecondaryFanConfig {
     pub rpm_high_reg: u8,
     pub rpm_low_reg: u8,
     pub rpm_multiplier: u32,
-    pub up_threshold_regs: [u8; 6],
-    pub down_threshold_regs: [u8; 6],
-    pub curve_speed_regs: [u8; 7],
+    #[serde(default)]
+    pub rpm_formula: RpmFormula,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_threshold_regs: Option<[u8; 6]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub down_threshold_regs: Option<[u8; 6]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curve_speed_regs: Option<[u8; 7]>,
+    #[serde(default = "default_gpu_min_speed")]
     pub min_speed: u8,
+    #[serde(default = "default_gpu_max_speed")]
     pub max_speed: u8,
 }
 
 impl SecondaryFanConfig {
-    /// The 19 curve registers in canonical order (up, down, speeds).
+    /// True when the bank has its own (writable) curve registers.
+    pub fn has_curve_regs(&self) -> bool {
+        self.up_threshold_regs.is_some()
+            && self.down_threshold_regs.is_some()
+            && self.curve_speed_regs.is_some()
+    }
+
+    /// The 19 curve registers in canonical order (up, down, speeds); empty
+    /// unless [`Self::has_curve_regs`].
     pub fn curve_regs(&self) -> impl Iterator<Item = u8> + '_ {
-        self.up_threshold_regs
-            .iter()
-            .chain(self.down_threshold_regs.iter())
-            .chain(self.curve_speed_regs.iter())
+        let all = self.has_curve_regs();
+        let up = self.up_threshold_regs.as_ref().filter(|_| all);
+        let down = self.down_threshold_regs.as_ref().filter(|_| all);
+        let speeds = self.curve_speed_regs.as_ref().filter(|_| all);
+        up.into_iter()
+            .flatten()
+            .chain(down.into_iter().flatten())
+            .chain(speeds.into_iter().flatten())
             .copied()
     }
 }
@@ -249,6 +309,8 @@ pub struct BoardProfile {
     pub fan_rpm_high_reg: u8,
     pub fan_rpm_low_reg: u8,
     pub rpm_multiplier: u32,
+    #[serde(default)]
+    pub rpm_formula: RpmFormula,
 
     // Fan curve
     pub up_threshold_regs: [u8; 6],
@@ -438,13 +500,29 @@ impl BoardProfile {
             if g.rpm_multiplier == 0 {
                 return bad("gpu_fan: rpm_multiplier must be non-zero".into());
             }
+            // Curve registers are all-or-nothing: either a separate GPU curve
+            // or a shared-curve board with none of them.
+            let present = [
+                g.up_threshold_regs.is_some(),
+                g.down_threshold_regs.is_some(),
+                g.curve_speed_regs.is_some(),
+            ];
+            if present.iter().any(|p| *p) && !g.has_curve_regs() {
+                return bad(
+                    "gpu_fan: up_threshold_regs, down_threshold_regs and curve_speed_regs \
+                     must all be present (separate GPU curve) or all omitted (shared curve)"
+                        .into(),
+                );
+            }
             // The GPU curve block must be internally distinct and disjoint
             // from the CPU curve block.
-            for reg in g.curve_regs() {
-                if !seen.insert(reg) {
-                    return bad(format!(
-                        "gpu_fan curve register 0x{reg:02X} listed twice or overlaps the CPU fan curve"
-                    ));
+            if g.has_curve_regs() {
+                for reg in g.curve_regs() {
+                    if !seen.insert(reg) {
+                        return bad(format!(
+                            "gpu_fan curve register 0x{reg:02X} listed twice or overlaps the CPU fan curve"
+                        ));
+                    }
                 }
             }
             named.extend([
@@ -912,6 +990,117 @@ disabled_bits = 0x00
         assert!(matches!(
             BoardProfile::from_toml_str(&typo),
             Err(EcError::BoardParse(_))
+        ));
+    }
+
+    #[test]
+    fn rpm_formula_period_divisor() {
+        let f = RpmFormula::PeriodDivisor;
+        assert_eq!(RpmFormula::default(), f);
+        assert_eq!(f.compute(478_000, 0), 0);
+        assert_eq!(f.compute(478_000, 150), 3186);
+        assert_eq!(f.compute(478_000, 1), u16::MAX, "saturates");
+        assert_eq!(f.compute(478_000, 0xFFFF), 7);
+    }
+
+    #[test]
+    fn rpm_formula_linear_factor() {
+        let f = RpmFormula::LinearFactor;
+        assert_eq!(f.compute(1, 0), 0);
+        assert_eq!(f.compute(1, 2450), 2450);
+        assert_eq!(f.compute(100, 34), 3400);
+        assert_eq!(f.compute(100, 0xFFFF), u16::MAX, "saturates");
+        assert_eq!(f.compute(u32::MAX, 0xFFFF), u16::MAX, "no u32 overflow");
+    }
+
+    #[test]
+    fn rpm_formula_parses_from_toml_and_defaults() {
+        assert_eq!(
+            BoardProfile::ms_14c4().rpm_formula,
+            RpmFormula::PeriodDivisor
+        );
+        let text = MS_14C4_TOML.replace(
+            "rpm_multiplier = 478000",
+            "rpm_multiplier = 1\nrpm_formula = \"linear_factor\"",
+        );
+        assert_ne!(text, MS_14C4_TOML, "rpm_multiplier line not found");
+        let b = BoardProfile::from_toml_str(&text).unwrap();
+        assert_eq!(b.rpm_formula, RpmFormula::LinearFactor);
+        let bogus = text.replace("\"linear_factor\"", "\"quadratic\"");
+        assert!(BoardProfile::from_toml_str(&bogus).is_err());
+    }
+
+    const SHARED_CURVE_GPU_FAN: &str = r#"
+[gpu_fan]
+temp_reg = 0x80
+fan_pct_reg = 0x89
+rpm_high_reg = 0xCA
+rpm_low_reg = 0xCB
+rpm_multiplier = 100
+rpm_formula = "linear_factor"
+"#;
+
+    pub(crate) fn shared_curve_toml() -> String {
+        MS_14C4_TOML.replace("fan_count = 1", "fan_count = 2") + SHARED_CURVE_GPU_FAN
+    }
+
+    #[test]
+    fn shared_curve_gpu_fan_omits_curve_registers() {
+        let b = BoardProfile::from_toml_str(&shared_curve_toml()).unwrap();
+        let g = b.gpu_fan.unwrap();
+        assert!(!g.has_curve_regs());
+        assert_eq!(g.curve_regs().count(), 0);
+        assert_eq!(
+            (
+                g.up_threshold_regs,
+                g.down_threshold_regs,
+                g.curve_speed_regs
+            ),
+            (None, None, None)
+        );
+        assert_eq!((g.min_speed, g.max_speed), (0, 150), "defaults");
+        assert_eq!(g.rpm_formula, RpmFormula::LinearFactor);
+        // Serialising omits the absent arrays, so the round trip is exact.
+        let text = toml::to_string(&b).unwrap();
+        assert!(text.contains("[gpu_fan]"));
+        assert_eq!(
+            text.matches("curve_speed_regs").count(),
+            1,
+            "only the CPU curve: {text}"
+        );
+        assert_eq!(BoardProfile::from_toml_str(&text).unwrap(), b);
+        // The separate-curve board still reports all 19 registers.
+        let dual = BoardProfile::from_toml_str(&dual_fan_toml()).unwrap();
+        let g = dual.gpu_fan.unwrap();
+        assert!(g.has_curve_regs());
+        assert_eq!(g.curve_regs().count(), 19);
+        assert_eq!(g.rpm_formula, RpmFormula::PeriodDivisor);
+    }
+
+    #[test]
+    fn rejects_partial_gpu_curve_registers() {
+        let base = dual_fan_toml();
+        for line in [
+            "up_threshold_regs = [0x82, 0x83, 0x84, 0x85, 0x86, 0x87]\n",
+            "down_threshold_regs = [0x92, 0x93, 0x94, 0x95, 0x96, 0x97]\n",
+            "curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]\n",
+        ] {
+            let text = base.replacen(line, "", 1);
+            assert_ne!(text, base, "{line:?} not found");
+            assert!(
+                matches!(
+                    BoardProfile::from_toml_str(&text),
+                    Err(EcError::InvalidBoard(_))
+                ),
+                "dropping only {line:?} must be rejected"
+            );
+        }
+        // Only one array present is rejected too.
+        let one =
+            shared_curve_toml() + "curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]\n";
+        assert!(matches!(
+            BoardProfile::from_toml_str(&one),
+            Err(EcError::InvalidBoard(_))
         ));
     }
 

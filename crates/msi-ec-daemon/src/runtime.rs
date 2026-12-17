@@ -26,9 +26,9 @@ use msi_ec_core::{
     PolicyDecision, SmbiosInfo, SystemSignals,
 };
 use msi_ec_protocol::{
-    error_codes, BoardCapabilities, FanCurveSpec, FanMode, NoiseBudget, OverrideDuration,
-    OverrideSpec, PresenceState, RegisterVerification, Request, Response, ShiftMode,
-    StatusSnapshot, VerificationReceipt, PIPE_NAME,
+    error_codes, BoardCapabilities, FanCurveSpec, FanMode, FanTarget, NoiseBudget,
+    OverrideDuration, OverrideSpec, PresenceState, RegisterVerification, Request, Response,
+    ShiftMode, StatusSnapshot, VerificationReceipt, PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
@@ -55,6 +55,9 @@ pub const DEFAULT_TOP_UP_REVERT_PCT: u8 = 60;
 pub const PREVIEW_MAX_TTL_SECS: u64 = 30;
 /// CPU temperature (°C) at or above which `PreviewCurve` is refused / aborted.
 pub const PREVIEW_ABORT_TEMP_C: u8 = 90;
+/// Consecutive GPU curve verification failures after which GPU curve control
+/// is downgraded to read-only for the rest of the daemon's life.
+pub const GPU_MISMATCH_STRIKE_LIMIT: u8 = 3;
 
 /// Errors that stop the daemon from starting.
 #[derive(Debug, thiserror::Error)]
@@ -297,9 +300,17 @@ struct State {
     /// An `MSI_Event` fired: on the next tick, adopt hardware-key changes
     /// (Cooler Boost, keyboard backlight, Win/Fn swap) instead of undoing them.
     hotkey_pending: bool,
-    /// Temporary fan curve preview (for `msi-ec tune --sweep`), auto-reverted
-    /// on TTL expiry or thermal safety abort.
-    preview_curve: Option<(FanCurve, Instant)>,
+    /// Temporary fan curve preview (for `msi-ec tune --sweep`) on one fan,
+    /// auto-reverted on TTL expiry or thermal safety abort.
+    preview_curve: Option<(FanTarget, FanCurve, Instant)>,
+    /// The GPU curve registers accept writes. Starts true on boards with
+    /// GPU curve registers; permanently false once the firmware ignored
+    /// them `GPU_MISMATCH_STRIKE_LIMIT` times in a row.
+    gpu_curve_writable: bool,
+    /// Consecutive GPU curve writes that failed read-back verification.
+    gpu_write_mismatch_strikes: u8,
+    /// The last GPU curve write failed verification: retry next tick.
+    gpu_write_pending: bool,
     os_power: Box<dyn OsPowerActuator>,
     wake_pending: bool,
     shutdown: bool,
@@ -445,6 +456,7 @@ impl<B: EcBackend> Shared<B> {
         st.expected.fan_mode = Some(FanMode::Auto);
         st.expected.cooler_boost = Some(false);
         st.expected.fan_curve = None;
+        st.expected.gpu_fan_curve = None;
         st.in_standby = true;
         info!(
             ?shift,
@@ -746,6 +758,60 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
+    /// Writes `curve` to the GPU fan bank. A read-back mismatch is not an
+    /// error here: it counts a strike (see [`Self::record_gpu_mismatch`]) and
+    /// the write is retried on the next tick. Other errors propagate.
+    fn write_gpu_curve_locked(
+        &self,
+        st: &mut State,
+        curve: &FanCurve,
+        ops: &mut Vec<RegisterVerification>,
+    ) -> Result<(), EcError> {
+        match self.controller.apply_gpu_fan_curve(curve) {
+            Ok(r) => {
+                st.gpu_write_mismatch_strikes = 0;
+                st.gpu_write_pending = false;
+                ops.extend(r.operations);
+                st.expected.gpu_fan_curve = Some(*curve);
+                Ok(())
+            }
+            Err(e @ EcError::VerificationMismatch { .. }) => {
+                Self::record_gpu_mismatch(st, &e);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Counts a GPU curve verification failure; at
+    /// [`GPU_MISMATCH_STRIKE_LIMIT`] GPU curve control is downgraded to
+    /// read-only for good (resume / reapply never re-enable it).
+    fn record_gpu_mismatch(st: &mut State, e: &EcError) {
+        st.gpu_write_mismatch_strikes = st.gpu_write_mismatch_strikes.saturating_add(1);
+        if st.gpu_write_mismatch_strikes < GPU_MISMATCH_STRIKE_LIMIT {
+            st.gpu_write_pending = true;
+            warn!(
+                strikes = st.gpu_write_mismatch_strikes,
+                limit = GPU_MISMATCH_STRIKE_LIMIT,
+                "GPU curve write failed verification (will retry): {e}"
+            );
+            return;
+        }
+        warn!(
+            strikes = st.gpu_write_mismatch_strikes,
+            "GPU curve registers ignored by firmware; downgrading GPU curve control to read-only ({e})"
+        );
+        st.gpu_curve_writable = false;
+        st.gpu_write_pending = false;
+        st.expected.gpu_fan_curve = None;
+        if st
+            .preview_curve
+            .is_some_and(|(fan, _, _)| fan == FanTarget::Gpu)
+        {
+            st.preview_curve = None;
+        }
+    }
+
     /// One policy step: sample, decide, write what changed (or drifted),
     /// record the intended state. Returns the write receipt and decision.
     fn tick_locked(
@@ -776,6 +842,8 @@ impl<B: EcBackend> Shared<B> {
             presence: st.presence.state(),
             lid_open: st.presence.lid_open(),
             display_on: st.presence.display_on(),
+            gpu_temp_c: telem.gpu_temp_c,
+            gpu_fan_rpm: telem.gpu_fan_rpm,
         };
         let d = st.engine.tick(self.now(), &signals);
 
@@ -785,26 +853,36 @@ impl<B: EcBackend> Shared<B> {
         }
         let mut reapply = resumed || std::mem::take(&mut st.force_reapply);
 
+        let gpu_emergency_temp_c = st.engine.config().gpu_emergency_temp_c;
         let mut active_preview: Option<FanCurve> = None;
-        if let Some((preview, deadline)) = st.preview_curve {
+        let mut active_gpu_preview: Option<FanCurve> = None;
+        if let Some((fan, preview, deadline)) = st.preview_curve {
+            let gpu_hot = fan == FanTarget::Gpu
+                && telem.gpu_temp_c.is_some_and(|t| t >= gpu_emergency_temp_c);
             if Instant::now() >= deadline {
-                info!("preview curve TTL expired; restoring Auto-Mode curve");
+                info!(?fan, "preview curve TTL expired; restoring Auto-Mode curve");
                 st.preview_curve = None;
                 reapply = true;
-            } else if telem.cpu_temp_c >= PREVIEW_ABORT_TEMP_C || d.bag_guard {
+            } else if telem.cpu_temp_c >= PREVIEW_ABORT_TEMP_C || gpu_hot || d.bag_guard {
                 info!(
+                    ?fan,
                     temp = telem.cpu_temp_c,
+                    gpu_temp = ?telem.gpu_temp_c,
                     bag_guard = d.bag_guard,
                     "preview curve aborted for thermal/bag safety; restoring Auto-Mode curve"
                 );
                 st.preview_curve = None;
                 reapply = true;
             } else {
-                active_preview = Some(preview);
+                match fan {
+                    FanTarget::Cpu => active_preview = Some(preview),
+                    FanTarget::Gpu => active_gpu_preview = Some(preview),
+                }
             }
         }
 
         let target_curve = active_preview.unwrap_or(d.curve);
+        let target_gpu_curve = active_gpu_preview.unwrap_or(d.gpu_curve);
         let shift_drift = !d.should_write_shift && telem.shift_mode != d.shift_mode;
         let curve_drift = !d.should_write_curve && telem.fan_mode != FanMode::Advanced;
         let boost_drift = telem.cooler_boost != d.cooler_boost;
@@ -818,7 +896,7 @@ impl<B: EcBackend> Shared<B> {
         }
 
         let mut ops = Vec::new();
-        let result: Result<(), EcError> = (|| {
+        let mut result: Result<(), EcError> = (|| {
             if d.should_write_shift || reapply || shift_drift {
                 ops.push(self.controller.set_shift_mode(d.shift_mode)?);
             }
@@ -827,11 +905,20 @@ impl<B: EcBackend> Shared<B> {
             } else if active_preview.is_some() && (reapply || curve_drift) {
                 ops.extend(self.controller.apply_fan_curve(&target_curve)?.operations);
             }
-            if reapply || boost_drift {
-                ops.push(self.controller.set_cooler_boost(d.cooler_boost)?);
-            }
             Ok(())
         })();
+        if result.is_ok() && st.gpu_curve_writable {
+            let policy_write = active_gpu_preview.is_none() && d.should_write_gpu_curve;
+            if policy_write || reapply || curve_drift || st.gpu_write_pending {
+                result = self.write_gpu_curve_locked(st, &target_gpu_curve, &mut ops);
+            }
+        }
+        if result.is_ok() && (reapply || boost_drift) {
+            result = self
+                .controller
+                .set_cooler_boost(d.cooler_boost)
+                .map(|v| ops.push(v));
+        }
 
         st.expected.shift_mode = Some(d.shift_mode);
         st.expected.fan_mode = Some(FanMode::Advanced);
@@ -1315,8 +1402,13 @@ impl<B: EcBackend> Shared<B> {
                 }
             }
             Request::ProbeHardware => self.probe_hardware(),
-            Request::PreviewCurve { curve, ttl_secs } => self.preview_curve(curve, ttl_secs),
+            Request::PreviewCurve {
+                curve,
+                ttl_secs,
+                fan,
+            } => self.preview_curve(curve, ttl_secs, fan),
             Request::GetCapabilities => {
+                let gpu_curve_writable = self.lock_state().gpu_curve_writable;
                 let b = self.controller.board();
                 Response::Capabilities(BoardCapabilities {
                     board_id: b.board_id.clone(),
@@ -1326,24 +1418,44 @@ impl<B: EcBackend> Shared<B> {
                     min_speed: b.min_speed,
                     max_speed: b.max_speed,
                     has_gpu_fan: b.gpu_fan.is_some(),
-                    gpu_curve_writable: b.gpu_fan.is_some(),
+                    gpu_curve_writable,
                     charge_limit_range: b.charge_limit.map(|c| (c.min_pct, c.max_pct)),
                     keyboard_backlight_max: b.keyboard_backlight.map(|k| k.max_level),
                     has_fn_swap: b.fn_swap.is_some(),
                     has_webcam: b.webcam.is_some(),
                     has_usb_share: b.usb_share.is_some(),
+                    gpu_speed_range: b.gpu_fan.map(|g| (g.min_speed, g.max_speed)),
                 })
             }
         }
     }
 
-    fn preview_curve(&self, curve: FanCurveSpec, ttl_secs: u64) -> Response {
+    fn preview_curve(&self, curve: FanCurveSpec, ttl_secs: u64, fan: FanTarget) -> Response {
         let fan_curve = FanCurve::from(curve);
-        if let Err(e) = fan_curve.validate_for_board(self.controller.board()) {
+        let board = self.controller.board();
+        let valid = match fan {
+            FanTarget::Cpu => fan_curve.validate_for_board(board),
+            FanTarget::Gpu => match board.gpu_fan.filter(|g| g.has_curve_regs()) {
+                Some(g) => fan_curve.validate(g.min_speed, g.max_speed),
+                None => {
+                    return Response::error(
+                        error_codes::UNSUPPORTED,
+                        "this board has no separate GPU fan curve",
+                    )
+                }
+            },
+        };
+        if let Err(e) = valid {
             return Response::error(error_codes::INVALID_ARGUMENT, e.to_string());
         }
         let ttl = ttl_secs.clamp(1, PREVIEW_MAX_TTL_SECS);
         let mut st = self.lock_state();
+        if fan == FanTarget::Gpu && !st.gpu_curve_writable {
+            return Response::error(
+                error_codes::UNSUPPORTED,
+                "GPU fan curve control is read-only (firmware ignored the curve registers)",
+            );
+        }
         if st.in_standby || st.presence.state() == PresenceState::BagGuard {
             return Response::error(
                 error_codes::PRECONDITION_FAILED,
@@ -1369,18 +1481,47 @@ impl<B: EcBackend> Shared<B> {
                 ),
             );
         }
-        match self.controller.apply_fan_curve(&fan_curve) {
+        let gpu_limit = st.engine.config().gpu_emergency_temp_c;
+        if fan == FanTarget::Gpu && !telem.gpu_temp_c.is_none_or(|t| t < gpu_limit) {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                format!(
+                    "GPU temperature {} °C >= {gpu_limit} °C safety limit; preview refused",
+                    telem.gpu_temp_c.unwrap_or(0)
+                ),
+            );
+        }
+        let applied = match fan {
+            FanTarget::Cpu => self.controller.apply_fan_curve(&fan_curve),
+            FanTarget::Gpu => self.controller.apply_gpu_fan_curve(&fan_curve),
+        };
+        match applied {
             Ok(r) => {
-                st.preview_curve = Some((fan_curve, Instant::now() + Duration::from_secs(ttl)));
+                // Previewing the other fan ends its preview: restore it.
+                if st.preview_curve.is_some_and(|(prev, _, _)| prev != fan) {
+                    st.force_reapply = true;
+                }
+                st.preview_curve =
+                    Some((fan, fan_curve, Instant::now() + Duration::from_secs(ttl)));
                 st.expected.fan_mode = Some(FanMode::Advanced);
-                st.expected.fan_curve = Some(fan_curve);
-                let receipt = r.with_note(format!("preview curve active for {ttl}s"));
+                match fan {
+                    FanTarget::Cpu => st.expected.fan_curve = Some(fan_curve),
+                    FanTarget::Gpu => {
+                        st.gpu_write_mismatch_strikes = 0;
+                        st.gpu_write_pending = false;
+                        st.expected.gpu_fan_curve = Some(fan_curve);
+                    }
+                }
+                let receipt = r.with_note(format!("{fan:?} preview curve active for {ttl}s"));
                 st.last_receipt = Some(receipt.clone());
-                info!(ttl_secs = ttl, "IPC: preview_curve applied");
+                info!(?fan, ttl_secs = ttl, "IPC: preview_curve applied");
                 Response::Applied(receipt)
             }
             Err(e) => {
-                warn!("preview_curve failed: {e}");
+                if fan == FanTarget::Gpu && matches!(e, EcError::VerificationMismatch { .. }) {
+                    Self::record_gpu_mismatch(&mut st, &e);
+                }
+                warn!(?fan, "preview_curve failed: {e}");
                 ec_error_response(&e)
             }
         }
@@ -1502,7 +1643,9 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
     ///    (`opts.boards_dir` files first, then embedded profiles); no match
     ///    is a [`EcError::FirmwareMismatch`].
     /// 2. Cooler Boost off.
-    /// 3. `safe_fallback_curve` applied (verified).
+    /// 3. `safe_fallback_curve` applied (verified); on boards with separate
+    ///    GPU curve registers also `effective_gpu_safe_fallback_curve()`
+    ///    (a read-back mismatch there is a strike, not a startup failure).
     /// 4. A top-up persisted in `opts.state_path` is resumed, expired or
     ///    discarded (see `recover_top_up_locked`).
     pub fn start(
@@ -1523,6 +1666,34 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             writes = safe.operations.len(),
             "startup: cooler boost off, safe fallback curve applied"
         );
+        // GPU fan (separate curve registers only). Firmware that ignores
+        // the registers must not stop the daemon: count a strike instead.
+        let gpu_curve_writable = controller
+            .board()
+            .gpu_fan
+            .is_some_and(|g| g.has_curve_regs());
+        let mut gpu_write_mismatch_strikes = 0u8;
+        let mut gpu_expected = None;
+        let mut startup_ops = safe.operations;
+        if gpu_curve_writable {
+            let gpu_safe = config.effective_gpu_safe_fallback_curve();
+            match controller.apply_gpu_fan_curve(&gpu_safe) {
+                Ok(r) => {
+                    info!(
+                        writes = r.operations.len(),
+                        "startup: GPU safe fallback curve applied"
+                    );
+                    startup_ops.extend(r.operations);
+                    gpu_expected = Some(gpu_safe);
+                }
+                Err(e @ EcError::VerificationMismatch { .. }) => {
+                    gpu_write_mismatch_strikes = 1;
+                    warn!("startup: GPU safe fallback curve failed verification (will retry): {e}");
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let safe = VerificationReceipt::from_operations(startup_ops);
 
         let default_budget: NoiseBudget = config.default_noise_budget;
         let lock_state_acl = opts.state_path.as_deref() == Some(default_state_path().as_path());
@@ -1546,6 +1717,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                     fan_mode: Some(FanMode::Advanced),
                     cooler_boost: Some(false),
                     fan_curve: Some(config.safe_fallback_curve),
+                    gpu_fan_curve: gpu_expected,
                     // Hardware preferences are only tracked once set over IPC.
                     ..Default::default()
                 },
@@ -1559,6 +1731,9 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 state_warning: None,
                 hotkey_pending: false,
                 preview_curve: None,
+                gpu_curve_writable,
+                gpu_write_mismatch_strikes,
+                gpu_write_pending: gpu_write_mismatch_strikes > 0 && gpu_curve_writable,
                 os_power: if cfg!(test) {
                     Box::new(NoopOsPowerActuator::default())
                 } else {
@@ -2990,6 +3165,7 @@ mod tests {
         let Response::Error(e) = rt.handle_request(Request::PreviewCurve {
             curve: bad,
             ttl_secs: 5,
+            fan: FanTarget::Cpu,
         }) else {
             panic!("expected invalid curve error");
         };
@@ -3000,6 +3176,7 @@ mod tests {
         let Response::Applied(r) = rt.handle_request(Request::PreviewCurve {
             curve: preview.into(),
             ttl_secs: 1,
+            fan: FanTarget::Cpu,
         }) else {
             panic!("expected applied");
         };
@@ -3015,12 +3192,221 @@ mod tests {
         let Response::Applied(_) = rt.handle_request(Request::PreviewCurve {
             curve: preview.into(),
             ttl_secs: 10,
+            fan: FanTarget::Cpu,
         }) else {
             panic!("expected applied");
         };
         rt.controller().backend().poke(b.cpu_temp_reg, 91);
         std::thread::sleep(Duration::from_millis(80));
         assert_ne!(rt.controller().read_fan_curve().unwrap(), preview);
+    }
+
+    const DUAL_GPU_FAN: &str = r#"
+[gpu_fan]
+temp_reg = 0x80
+fan_pct_reg = 0x89
+rpm_high_reg = 0xCA
+rpm_low_reg = 0xCB
+rpm_multiplier = 478000
+up_threshold_regs = [0x82, 0x83, 0x84, 0x85, 0x86, 0x87]
+down_threshold_regs = [0x92, 0x93, 0x94, 0x95, 0x96, 0x97]
+curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
+"#;
+    const DUAL_GPU_TEMP_REG: u8 = 0x80;
+
+    /// Starts the daemon on an external dual-fan (separate GPU curve) board.
+    fn start_dual(
+        tag: &str,
+        mock: Arc<MockEcBackend>,
+    ) -> (DaemonRuntime<Arc<MockEcBackend>>, PathBuf) {
+        let dir =
+            std::env::temp_dir().join(format!("msi-oxide-ec-rt-dual-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = msi_ec_core::board::MS_14C4_TOML
+            .replace("fan_count = 1", "fan_count = 2")
+            .replace("MS-14C4", "MS-DUAL")
+            .replace("14C4EMS1.", "DUALEMS1.")
+            + DUAL_GPU_FAN;
+        std::fs::write(dir.join("ms-dual.toml"), toml).unwrap();
+        mock.set_firmware("DUALEMS1.100");
+        let mut opts = RuntimeOptions::hermetic(
+            format!(
+                r"\\.\pipe\msi-oxide-ec-unit-dual-{tag}-{}",
+                std::process::id()
+            ),
+            temp_config(&format!("dual-{tag}")),
+            Duration::from_secs(3600),
+        );
+        let _ = std::fs::remove_file(&opts.config_path);
+        opts.boards_dir = Some(dir.clone());
+        let rt = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts).unwrap();
+        assert_eq!(rt.controller().board().board_id, "MS-DUAL");
+        (rt, dir)
+    }
+
+    fn gpu_regs_hold(rt: &DaemonRuntime<Arc<MockEcBackend>>, curve: &FanCurve) -> bool {
+        curve
+            .encode_for_gpu_fan(rt.controller().board())
+            .unwrap()
+            .into_iter()
+            .all(|(reg, val)| rt.controller().backend().peek(reg) == val)
+    }
+
+    fn capabilities(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> BoardCapabilities {
+        match rt.handle_request(Request::GetCapabilities) {
+            Response::Capabilities(c) => c,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn verified(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> VerificationReceipt {
+        match rt.handle_request(Request::VerifyState) {
+            Response::Verified(r) => r,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn dual_fan_startup_and_ticks_apply_cpu_and_gpu_curves() {
+        let mock = Arc::new(seeded_mock_backend());
+        mock.poke(DUAL_GPU_TEMP_REG, 60); // dGPU awake
+        let (rt, dir) = start_dual("apply", Arc::clone(&mock));
+        let b = rt.controller().board().clone();
+        let g = b.gpu_fan.unwrap();
+        let cfg = DaemonConfig::default();
+
+        // Startup wrote the GPU safe fallback curve (then the first tick's
+        // policy curve), alongside the CPU one.
+        let log = mock.write_log();
+        let gpu_safe = cfg.effective_gpu_safe_fallback_curve();
+        for pair in gpu_safe.encode_for_gpu_fan(&b).unwrap() {
+            assert!(log.contains(&pair), "GPU safe curve write {pair:?} missing");
+        }
+        assert!(log.iter().any(|&(r, _)| r == b.up_threshold_regs[0]));
+        let caps = capabilities(&rt);
+        assert!(caps.has_gpu_fan && caps.gpu_curve_writable);
+        {
+            let st = rt.shared.lock_state();
+            let d = st.last_decision.clone().unwrap();
+            assert_eq!(st.expected.gpu_fan_curve, Some(d.gpu_curve));
+            assert_eq!(st.expected.fan_curve, Some(d.curve));
+            assert!(gpu_regs_hold(&rt, &d.gpu_curve));
+            assert_eq!(st.gpu_write_mismatch_strikes, 0);
+        }
+        let r = verified(&rt);
+        assert!(r.verified, "{r:?}");
+        let gpu_regs: Vec<u8> = g.curve_regs().collect();
+        assert!(r.operations.iter().any(|o| gpu_regs.contains(&o.reg)));
+
+        // A critical dGPU drives an immediate emergency re-tick; both curves are written.
+        mock.poke(DUAL_GPU_TEMP_REG, 87);
+        mock.clear_write_log();
+        let r = applied(rt.handle_request(Request::SetAutoMode));
+        assert!(r.verified, "{r:?}");
+        let log = mock.write_log();
+        assert!(log.iter().any(|&(r, _)| gpu_regs.contains(&r)), "{log:?}");
+        assert!(
+            log.iter().any(|&(r, _)| b.curve_speed_regs.contains(&r)),
+            "{log:?}"
+        );
+        assert!(status_of(&rt).reason.contains("GPU 87°C"));
+        {
+            let st = rt.shared.lock_state();
+            let d = st.last_decision.clone().unwrap();
+            assert_eq!(st.expected.gpu_fan_curve, Some(d.gpu_curve));
+            assert!(gpu_regs_hold(&rt, &d.gpu_curve));
+        }
+
+        // GPU preview: applied when cool, then aborted once the dGPU runs hot.
+        mock.poke(DUAL_GPU_TEMP_REG, 60);
+        tick(&rt);
+        let preview = msi_ec_core::tune::build_sweep_curve(42);
+        let r = applied(rt.handle_request(Request::PreviewCurve {
+            curve: preview.into(),
+            ttl_secs: 10,
+            fan: FanTarget::Gpu,
+        }));
+        assert!(r.verified);
+        assert!(gpu_regs_hold(&rt, &preview));
+        tick(&rt);
+        assert!(gpu_regs_hold(&rt, &preview), "preview survives a tick");
+        mock.poke(DUAL_GPU_TEMP_REG, 86);
+        tick(&rt);
+        assert!(!gpu_regs_hold(&rt, &preview), "hot dGPU aborts the preview");
+        assert!(rt.shared.lock_state().preview_curve.is_none());
+        assert_eq!(
+            error_code(rt.handle_request(Request::PreviewCurve {
+                curve: preview.into(),
+                ttl_secs: 10,
+                fan: FanTarget::Gpu,
+            })),
+            error_codes::PRECONDITION_FAILED
+        );
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_curve_mismatch_strikes_downgrade_to_read_only() {
+        let mock = Arc::new(seeded_mock_backend());
+        mock.poke(DUAL_GPU_TEMP_REG, 60);
+        // The firmware ignores one GPU speed register: it always reads 0.
+        let ignored_reg = 0x8B;
+        mock.set_sticky_bits(ignored_reg, 0xFF, 0x00);
+        // Strike 1: startup safe curve; strike 2: the initial policy tick.
+        // Neither fails startup.
+        let (rt, dir) = start_dual("strikes", Arc::clone(&mock));
+        {
+            let st = rt.shared.lock_state();
+            assert_eq!(st.gpu_write_mismatch_strikes, 2);
+            assert!(st.gpu_curve_writable);
+            assert_eq!(st.expected.gpu_fan_curve, None);
+        }
+        assert!(capabilities(&rt).gpu_curve_writable);
+
+        // Strike 3: the retry on the next tick downgrades to read-only.
+        tick(&rt);
+        {
+            let st = rt.shared.lock_state();
+            assert_eq!(st.gpu_write_mismatch_strikes, GPU_MISMATCH_STRIKE_LIMIT);
+            assert!(!st.gpu_curve_writable);
+            assert_eq!(st.expected.gpu_fan_curve, None);
+        }
+        let caps = capabilities(&rt);
+        assert!(caps.has_gpu_fan && !caps.gpu_curve_writable);
+        let r = verified(&rt);
+        assert!(r.verified, "{r:?}");
+
+        // Never re-enabled: forced re-ticks and resume leave the GPU bank alone.
+        let gpu_regs: Vec<u8> = rt
+            .controller()
+            .board()
+            .gpu_fan
+            .unwrap()
+            .curve_regs()
+            .collect();
+        mock.clear_write_log();
+        let r = applied(rt.handle_request(Request::SetAutoMode));
+        assert!(r.verified, "{r:?}");
+        rt.notify(PresenceEvent::ResumeAutomatic);
+        tick(&rt);
+        let log = mock.write_log();
+        assert!(!log.iter().any(|&(r, _)| gpu_regs.contains(&r)), "{log:?}");
+        assert!(!capabilities(&rt).gpu_curve_writable);
+        assert_eq!(
+            error_code(rt.handle_request(Request::PreviewCurve {
+                curve: msi_ec_core::tune::build_sweep_curve(42).into(),
+                ttl_secs: 5,
+                fan: FanTarget::Gpu,
+            })),
+            error_codes::UNSUPPORTED
+        );
+        assert!(verified(&rt).verified);
+
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

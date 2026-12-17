@@ -86,16 +86,20 @@ impl FanCurve {
     }
 
     /// Like [`Self::encode_for_board`] but for the board's second (GPU) fan
-    /// bank. `None` on single-fan boards.
+    /// bank. `None` on single-fan boards and on shared-curve boards whose
+    /// GPU bank has no curve registers of its own.
     pub fn encode_for_gpu_fan(&self, board: &BoardProfile) -> Option<Vec<(u8, u8)>> {
-        board.gpu_fan.as_ref().map(|g| {
-            self.encode_with(
-                &g.up_threshold_regs,
-                &g.down_threshold_regs,
-                &g.curve_speed_regs,
-                board.down_threshold_mode,
-            )
-        })
+        let g = board.gpu_fan.as_ref()?;
+        match (
+            &g.up_threshold_regs,
+            &g.down_threshold_regs,
+            &g.curve_speed_regs,
+        ) {
+            (Some(up), Some(down), Some(speeds)) => {
+                Some(self.encode_with(up, down, speeds, board.down_threshold_mode))
+            }
+            _ => None,
+        }
     }
 
     /// Encodes against an explicit register bank.
