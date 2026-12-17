@@ -24,7 +24,7 @@ The tray icon is rendered programmatically at 32×32 RGBA as a radial gauge arc 
 - **Cyan/Violet (full ring + center dot):** `Auto-Mode` active
 - **Slate gray (hollow ring):** Daemon disconnected
 
-Right-clicking the tray icon shows a live status header (including override end clock time) and quick actions (`Open Dashboard`, `Resume Auto`, `Budget: Quiet`, `Budget: Balanced`, `Budget: Uncapped`, `Toggle Cooler Boost`, `Quit`). Double-clicking or left-clicking the tray icon opens the dashboard window; closing the window hides it back to the tray.
+Right-clicking the tray icon shows a live status header (including override end clock time) and quick actions (`Open Dashboard`, `Resume Auto`, `Profile: Quiet`, `Profile: Balanced`, `Profile: Uncapped`, `Toggle Cooler Boost`, `Quit`). Double-clicking or left-clicking the tray icon opens the dashboard window; closing the window hides it back to the tray.
 
 ## 3-tab `egui` window ("Oxide EC")
 
@@ -32,7 +32,7 @@ Right-clicking the tray icon shows a live status header (including override end 
    - 2-card telemetry row (**CPU** temp, load, active Performance Mode; **Fan** RPM, duty %, live Auto blend %).
    - **Thermal & Fan Profile** card with the **4-stop stepped slider** (`Quiet` — `Balanced` — `Uncapped` — **`Auto`**), explainable Auto caption, clock-time override end readout (`back to Auto at HH:MM`), `Hold for:` duration chips (`30 min`, `1 hour`, `Until idle`, `Until I change it` — shown when a manual override is active), crimson **Cooler Boost** toggle pill, and **Performance Mode** buttons (`Battery Saver`, `Silent`, `Balanced`, `Performance`) highlighting the live EC state.
    - **Battery** card showing charge %, AC/battery state, signed wattage, synced **Charge cap** presets (`60%`, `80%`, `100%`) + custom input, and **One-shot top-up** target (`50–100%`, default `100%`) / **Cancel Top-Up**.
-   - **Device Controls** card for **Keyboard Backlight** (`Off`, `Low`, `Med`, `High`) and **Swap Win & Fn keys**, plus a connection-only footer and auto-fading bottom-right action toasts.
+   - **Device Controls** card for **Keyboard Backlight** (`Off`, `Low`, `Med`, `High`) and **Swap Win & Fn keys**, plus a clean connection footer (`Connected to Oxide EC service • <Performance Mode>` with the IPC pipe path in a hover tooltip) and auto-fading bottom-right action toasts.
 2. **Curves:** Unsaved-changes apply bar (`Discard` / `Save & Reload`), color-coded `Anchor: Quiet | Max` selector (teal / amber) with a matching tinted band table, `Preview (Quiet ↔ Max)` `%` slider, axis-labeled step chart (`30°–100°C`, `0%–100%`) with legend and live CPU marker, live temp/RPM/blend readout below the plot, **Test 15s** (`PreviewCurve`), **Validate**, **Reload**, and **Save & Reload** (persists `config.toml` via daemon `save_config` IPC without UAC, falling back to `%LOCALAPPDATA%\msi-oxide-ec\config.draft.toml` only when the daemon is unreachable).
 3. **Settings:**
    - **Appearance & Windows Startup:** **Theme** selector (`System` following Windows `AppsUseLightTheme`, `Dark`, `Light`) and zero-admin **Start with Windows** toggle (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OxideEC`, `--minimized`).

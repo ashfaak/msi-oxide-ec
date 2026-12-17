@@ -57,7 +57,6 @@
   - [x] **Quiet hours schedule:** Automatically prefer `quiet` budget during configured local hours.
 - **Optional OS-Level Actuators:**
   - [x] `OsPowerHint` (`PERFEPP` / `PERFBOOSTMODE` via `PowerWriteACValueIndex` / `PowerWriteDCValueIndex` — opt-in via `os_power_hints_enabled`, see [`docs/diagnostics.md`](diagnostics.md)).
-  - AC/battery display refresh-rate switching (`ChangeDisplaySettingsEx`).
 
 ---
 
@@ -68,4 +67,40 @@
 - **Opt-In Telemetry Recorder** *(Phase 10 — see [`docs/diagnostics.md`](diagnostics.md))*:
   - [x] Local CSV/JSONL logging of CPU temp, fan %, RPM, `blend_t`, Shift mode, and battery rate for empirical curve & anchor tuning (`msi-ec record`).
 - **Packaging & CI:**
-  - GitHub Actions release workflow building checksummed `msi-ec-daemon.exe` & `msi-ec.exe`, an MSI / Inno installer, and a `winget` manifest so end users never need Rust or Visual Studio Build Tools.
+  - Moved into **Phase 11a / 11b** below.
+
+---
+
+## Next Phases (Planned)
+
+### Phase 11a — Reliability Hardening, Capabilities Protocol & CI / Release Zip
+- **Single-instance tray & Explorer restart recovery:** Named mutex `Local\msi-oxide-ec-tray` so a second launch focuses the existing window instead of spawning a duplicate icon, plus `TaskbarCreated` message handling to re-register the tray icon if Explorer restarts.
+- **Bounded daemon logs:** Switch `crates/msi-ec-daemon/src/logging.rs` from unbounded daily rolling to `RollingFileAppender::builder().max_log_files(14)`.
+- **Crash-safe one-shot Top-Up persistence (`C:\ProgramData\msi-oxide-ec\state.json`):**
+  - Write-ahead before touching the EC register, using `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` inside a `SYSTEM` + `Administrators`-ACL folder.
+  - Stores `{ schema_version, board_id, target_pct, revert_pct, started_at_unix }`, clamped to board limits, and preserves the original `revert_pct` if re-triggered mid-top-up.
+  - Applies a **15-second AC-offline debounce** at runtime, startup, and resume; expires after >24 hours or backward/forward clock skew; deletes and leaves EC untouched if `board_id` differs; surfaces corrupt state warnings in logs and the GUI without blindly overwriting the user's EC cap.
+- **Clean EC reset subcommand (`msi-ec-daemon reset-ec`):** Reverts any active top-up, removes `state.json`, and restores firmware `Auto` fan mode for clean uninstalls.
+- **IPC Protocol v2 & `BoardCapabilities`:** Add `protocol_version: u32` (default `1`) to `Response::Pong` and `Request::GetCapabilities` -> `Response::Capabilities(BoardCapabilities)` (`board_id`, `model`, `fan_count`, `has_gpu_fan`, `gpu_curve_writable`, `charge_limit_range`, `keyboard_backlight_max`, `has_fn_swap`, `has_webcam`, `has_usb_share`) so `msi-ec-tray`, `msi-ec`, and CmdPal drop hardcoded `MS-14C4` assumptions.
+- **Config versioning:** Add `config_version = 1` to `config.toml` ahead of Phase 12 schema additions.
+- **GitHub Actions CI & tagged release zip:** Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, mock-only `cargo test`, and `cargo-deny`; publish tagged checksummed zip (`msi-ec-daemon.exe`, `msi-ec.exe`, `msi-ec-tray.exe`, `boards/`, `SHA256SUMS`, `actions/attest-build-provenance`).
+
+### Phase 11b — Installer & `winget` Distribution
+- **Inno Setup installer:** Integrates with `msi-ec-daemon install` (SCM + recovery), `AppMutex` clean tray shutdown across sessions, stop-wait-replace-start upgrade flow, shared `HKCU\...\Run\OxideEC` startup entry, and `msi-ec-daemon reset-ec` on uninstall.
+- **`winget` & signing:** Publish a `winget` community manifest, ship the PowerToys CmdPal MSIX as a separate release asset, and evaluate SignPath Foundation free OSS code signing.
+
+### Phase 12 — Dual-Fan / GPU Laptop Support & Auto-Adapting UI
+- **12a — Read-only GPU telemetry, schema refinements & adaptive UI:**
+  - Keep `BoardProfile`'s existing `gpu_fan: Option<SecondaryFanConfig>`, make its curve registers optional (`Option<GpuCurveRegs>`) for shared-curve boards, and add `RpmFormula` (`PeriodDivisor` vs `LinearFactor`).
+  - Read GPU temp exclusively from the EC (never NVML) and treat `0` / `0xFF` as `None` (dGPU asleep — contributes zero thermal pressure and never triggers thermal failsafe).
+  - Expose optional GPU temp / fan % / RPM in `TelemetrySnapshot` and `msi-ec record`.
+  - Wire capability-driven auto-adapting UI in `msi-ec-tray`: 1-fan laptops stay unchanged, while 2-fan laptops automatically show a GPU telemetry bar on Dashboard and a `Fan: [CPU] [GPU]` toggle on Curves. Keep single-binary `eframe`/`glow` (no `wgpu`, no `NvOptimusEnablement`) and verify zero Optimus dGPU wake on real hardware before considering a subprocess split.
+- **12b — Verified dual-fan curve writes:** Per-fan anchor curves (`gpu_quiet_anchor`, `gpu_max_anchor` in `config.toml`) driven by one shared `blend_t = max(cpu_pressure, gpu_pressure)` (shared MSI heatpipes), global Cooler Boost & Fan Mode, with graceful read-only fallback if firmware ignores GPU curve writes.
+- **12c — Community board catalog:** GitHub "Submit `msi-ec probe` report" issue template and verified `boards/*.toml` library.
+
+### Phase 13 — Focused Hardware & UX Polish
+- **Battery Health / Wear %:** Read design vs. full-charge capacity via `MSI_ACPI` `Get_MasterBattery` (confirmed readable on `MS-14C4`) with `ROOT\WMI` `BatteryStaticData` / `BatteryFullChargedCapacity` fallback, displayed in the Battery card.
+- **Scheduled One-Shot Top-Up:** Time/weekday schedule (e.g. morning commute 100% top-up) built on Phase 11a's crash-safe `state.json`.
+- **Event-Driven Keyboard Backlight Auto-Dim:** Auto-dim/off on battery, low battery, or lid close, restoring the previous level on AC.
+- **Hardware-Verified Optional Toggles:** Expose Webcam kill-switch and USB Power Share in Device Controls once verified on real hardware via `BoardCapabilities`.
+- **Explicitly Cut:** AC/battery display refresh-rate switching (`ChangeDisplaySettingsEx`) — Windows 11 DRR handles it natively, Session-0 cannot call it directly, and Optimus/MUX setups fight it.

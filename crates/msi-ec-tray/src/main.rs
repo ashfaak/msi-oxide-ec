@@ -222,7 +222,7 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                         budget: NoiseBudget::Quiet,
                         duration: None,
                     },
-                    "Budget Quiet",
+                    "Profile Quiet",
                 );
             } else if ev.id == ids.id_balanced {
                 execute_tray_action(
@@ -231,7 +231,7 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                         budget: NoiseBudget::Balanced,
                         duration: None,
                     },
-                    "Budget Balanced",
+                    "Profile Balanced",
                 );
             } else if ev.id == ids.id_uncapped {
                 execute_tray_action(
@@ -240,7 +240,7 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                         budget: NoiseBudget::Uncapped,
                         duration: None,
                     },
-                    "Budget Uncapped",
+                    "Profile Uncapped",
                 );
             } else if ev.id == ids.id_cooler_boost {
                 let current_cb = shared
@@ -280,9 +280,9 @@ fn build_tray_handles() -> Result<TrayHandles, String> {
     let status_item = MenuItem::new("Oxide EC: connecting...", false, None);
     let open = MenuItem::new("Open Dashboard", true, None);
     let auto = MenuItem::new("Resume Auto", true, None);
-    let quiet = MenuItem::new("Budget: Quiet", true, None);
-    let balanced = MenuItem::new("Budget: Balanced", true, None);
-    let uncapped = MenuItem::new("Budget: Uncapped", true, None);
+    let quiet = MenuItem::new("Profile: Quiet", true, None);
+    let balanced = MenuItem::new("Profile: Balanced", true, None);
+    let uncapped = MenuItem::new("Profile: Uncapped", true, None);
     let cb = MenuItem::new("Toggle Cooler Boost", true, None);
     let quit = MenuItem::new("Quit", true, None);
 

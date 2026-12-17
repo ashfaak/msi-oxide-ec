@@ -617,16 +617,16 @@ impl TrayApp {
     }
 
     fn draw_footer(&self, ui: &mut egui::Ui, p: &ThemePalette, status: Option<&StatusSnapshot>) {
-        let pipe = &self.shared.lock().unwrap().pipe_name;
+        let pipe = self.shared.lock().unwrap().pipe_name.clone();
         let conn = match status {
             Some(st) => format!(
-                "Connected • {} • {}",
+                "Connected to Oxide EC service • {}",
                 perf_mode_label(st.telemetry.shift_mode),
-                pipe
             ),
-            None => format!("Service not connected • {pipe}"),
+            None => "Service not connected".to_owned(),
         };
-        ui.label(egui::RichText::new(conn).size(11.5).color(p.text_muted));
+        ui.label(egui::RichText::new(conn).size(11.5).color(p.text_muted))
+            .on_hover_text(format!("IPC pipe: {pipe}"));
     }
 
     fn draw_toast(&mut self, ctx: &egui::Context, p: &ThemePalette) {
