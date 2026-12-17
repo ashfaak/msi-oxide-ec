@@ -87,6 +87,12 @@ msi-ec verify                          # Audit all 25 live EC registers against 
 msi-ec watch                           # Live refreshing terminal view
 ```
 
+### PowerToys
+
+A **Command Palette** extension (`Win + Alt + Space` → `MSI`) and zero-UAC **Keyboard Manager**
+hotkeys are documented in [`docs/powertoys.md`](docs/powertoys.md). Source:
+[`extensions/powertoys-cmdpal/`](extensions/powertoys-cmdpal/).
+
 ---
 
 ## Roadmap

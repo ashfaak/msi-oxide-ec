@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net9.0-windows10.0.22621.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <SupportedOSPlatformVersion>10.0.19041.0</SupportedOSPlatformVersion>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- LibraryImport (CreateFileW / WaitNamedPipeW) and C#/WinRT both need it. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <RootNamespace>MsiOxideEc.CmdPal</RootNamespace>
+    <AssemblyName>MsiOxideEc.CmdPal</AssemblyName>
+    <Version>0.1.0</Version>
+    <SelfContained>false</SelfContained>
+    <!-- register-dev.ps1 stages AppxManifest.xml + Assets/ next to the exe and
+         registers the loose layout; no MSIX tooling needed. -->
+    <EnableMsixTooling>false</EnableMsixTooling>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+  </PropertyGroup>
+
+  <!--
+    Command Palette SDK.
+
+    Microsoft.CommandPalette.Extensions 0.12.260812002 ships two things:
+      * winmd/Microsoft.CommandPalette.Extensions.winmd - the WinRT ABI contract
+        that the Command Palette host speaks, and
+      * lib/.../Microsoft.CommandPalette.Extensions.Toolkit.dll - helper classes
+        plus a pre-generated C#/WinRT projection, compiled against .NET 10
+        (System.Runtime 10.0.0.0) and Windows SDK projection 10.0.26100.38.
+
+    The Toolkit cannot load on .NET 9, so we exclude it (compile + runtime) and
+    let C#/WinRT generate the projection from the same 0.12 winmd for net9.
+    Toolkit-equivalent helpers live in Toolkit/ (same class names and shapes).
+  -->
+  <ItemGroup>
+    <PackageReference Include="Microsoft.CommandPalette.Extensions" Version="0.12.260812002" GeneratePathProperty="true" ExcludeAssets="compile;runtime" />
+    <PackageReference Include="Microsoft.Windows.CsWinRT" Version="2.2.0" />
+    <PackageReference Include="Shmuelie.WinRTServer" Version="2.2.1" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <CsWinRTIncludes>Microsoft.CommandPalette.Extensions</CsWinRTIncludes>
+    <!-- Without the Windows SDK installed there is no Platform.xml for cswinrt to
+         resolve Windows.* references from; fall back to the OS's
+         %WINDIR%\System32\WinMetadata ("local"). Only Microsoft.CommandPalette.*
+         types are projected either way. -->
+    <CsWinRTWindowsMetadata Condition="'$(CsWinRTWindowsMetadata)' == '' and !Exists('$(MSBuildProgramFiles32)\Windows Kits\10\Platforms\UAP\$(TargetPlatformVersion)\Platform.xml')">local</CsWinRTWindowsMetadata>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <CsWinRTInputs Include="$(PkgMicrosoft_CommandPalette_Extensions)\winmd\Microsoft.CommandPalette.Extensions.winmd" />
+  </ItemGroup>
+
+</Project>

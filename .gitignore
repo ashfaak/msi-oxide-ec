@@ -5,3 +5,8 @@
 .env
 .DS_Store
 Thumbs.db
+**/bin/
+**/obj/
+**/AppPackages/
+**/dist/
+*.user

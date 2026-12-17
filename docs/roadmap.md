@@ -50,9 +50,9 @@
 
 ## Phase D — PowerToys, Native Rust UI & Smart Automation
 
-- **PowerToys Integration:**
-  - **Keyboard Manager hotkeys:** Bind shortcuts directly to zero-admin `msi-ec` commands (`mode`, `budget`, `boost`, `charge-limit`).
-  - **Command Palette (`CmdPal`) extension:** Thin C# WinRT extension speaking `docs/ipc-protocol.md` over `\\.\pipe\msi-oxide-ec`.
+- **PowerToys Integration** *(Phase 7 — see [`docs/powertoys.md`](powertoys.md))*:
+  - [x] **Keyboard Manager hotkeys:** Bind shortcuts directly to zero-admin `msi-ec` commands (`mode`, `budget`, `boost`, `charge-limit`).
+  - [x] **Command Palette (`CmdPal`) extension:** Thin C# WinRT extension ([`extensions/powertoys-cmdpal/`](../extensions/powertoys-cmdpal/)) speaking `docs/ipc-protocol.md` over `\\.\pipe\msi-oxide-ec`.
 - **Native Rust Tray & GUI:**
   - Lightweight system tray + live telemetry/anchor curve editor (`egui` or `iced`) backed by `msi-ec-protocol`.
 - **User-Session `ContextHint` Agent & Rules:**

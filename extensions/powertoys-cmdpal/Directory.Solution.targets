@@ -1,0 +1,17 @@
+<Project>
+  <!--
+    Allows `dotnet build MsiOxideEc.CmdPal.sln -c Release -r win-x64`.
+
+    The .NET SDK refuses a solution-level RuntimeIdentifier (NETSDK1134) because
+    the RID is pushed onto every project, which breaks solutions that mix
+    RID-agnostic libraries or several RIDs. This solution has exactly two
+    projects, the win-x64 extension (which already pins
+    RuntimeIdentifier=win-x64) and its xUnit tests (Windows-only, fine as
+    win-x64), so the check is redundant here. Redefining the target (the last
+    definition wins) turns it off for this solution only.
+  -->
+  <Target Name="_CheckForSolutionLevelRuntimeIdentifier"
+          Condition="'$(RuntimeIdentifier)' != '' and '$(RuntimeIdentifier)' != 'win-x64'">
+    <Error Text="MsiOxideEc.CmdPal.sln only supports -r win-x64 (got '$(RuntimeIdentifier)')." />
+  </Target>
+</Project>

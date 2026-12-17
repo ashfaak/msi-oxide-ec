@@ -1,0 +1,38 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Tests compile the extension's pure, UI-free sources directly (linked below)
+    rather than referencing the COM-server exe: that keeps the test host free of
+    the C#/WinRT projection and the win-x64 app RID while testing the exact same
+    code that ships.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net9.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <Platforms>x64;AnyCPU</Platforms>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\src\MsiOxideEc.CmdPal\ProtocolModels.cs" Link="Linked\ProtocolModels.cs" />
+    <Compile Include="..\..\src\MsiOxideEc.CmdPal\MsiEcPipeClient.cs" Link="Linked\MsiEcPipeClient.cs" />
+    <Compile Include="..\..\src\MsiOxideEc.CmdPal\StatusFormatter.cs" Link="Linked\StatusFormatter.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.12.0" />
+    <PackageReference Include="xunit" Version="2.9.2" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="2.8.2">
+      <PrivateAssets>all</PrivateAssets>
+      <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
+    </PackageReference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+</Project>
