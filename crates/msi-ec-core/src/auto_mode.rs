@@ -30,10 +30,14 @@ const COOLER_BOOST_RELEASE_C: u8 = 6;
 const QUIET_CAP_BALANCED_P: f32 = 0.2;
 /// ... and at `Silent`.
 const QUIET_CAP_SILENT_P: f32 = 0.4;
-/// `Quiet`: `blend_t` stays at 0 until pressure exceeds this.
-const QUIET_BLEND_START_P: f32 = 0.6;
-/// `Balanced`: `blend_t = pressure * gain`.
-const BALANCED_BLEND_GAIN: f32 = 0.85;
+/// `Quiet`: `blend_t` stays at 0 until pressure exceeds this (then capped
+/// at `quiet_max_blend_t` below a sustained emergency).
+const QUIET_BLEND_START_P: f32 = 0.65;
+/// `Balanced`: `blend_t` stays at 0 (the quiet anchor) until pressure
+/// exceeds this (~64 °C with the default floor/ceiling) ...
+const BALANCED_BLEND_START_P: f32 = 0.35;
+/// ... then ramps linearly, reaching this cap at pressure 1.0.
+const BALANCED_MAX_BLEND: f32 = 0.75;
 /// `Balanced`: pressure that counts as "sustained heat" (caps at `Balanced`) ...
 const BALANCED_HEAT_P: f32 = 0.75;
 /// ... and, sustained, at this pressure caps at `Silent`.
@@ -102,8 +106,13 @@ pub struct AutoModeEngine {
     applied_shift: Option<(ShiftMode, f64)>,
     force_shift: bool,
     force_curve: bool,
+    /// Set by an explicit budget/mode/Auto change: on the next tick a lower
+    /// `blend_t` target is applied at once instead of slewing down.
+    snap_blend_down: bool,
     bag_guard: bool,
     high_load_since: Option<f64>,
+    /// When the CPU first reached `emergency_temp_c` (cleared below it).
+    emergency_since: Option<f64>,
     heat_since: Option<f64>,
     thermal_latched: bool,
     boost_latched: bool,
@@ -170,8 +179,10 @@ impl AutoModeEngine {
             applied_shift: None,
             force_shift: false,
             force_curve: false,
+            snap_blend_down: false,
             bag_guard: false,
             high_load_since: None,
+            emergency_since: None,
             heat_since: None,
             thermal_latched: false,
             boost_latched: false,
@@ -216,12 +227,17 @@ impl AutoModeEngine {
     }
 
     /// Installs a manual override, replacing any previous one. Shift changes
-    /// it implies bypass dwell.
+    /// it implies bypass dwell. A budget or mode change lets a quieter fan
+    /// curve take effect on the next tick (no slow down-slew, no curve dwell).
     pub fn set_override(&mut self, now_secs: f64, spec: OverrideSpec) {
         let expires_at = match spec.duration {
             OverrideDuration::ForSecs(s) => Some(now_secs + s as f64),
             OverrideDuration::UntilIdle | OverrideDuration::Indefinite => None,
         };
+        if spec.budget.is_some() || spec.mode.is_some() {
+            self.snap_blend_down = true;
+            self.force_curve = true;
+        }
         self.active_override = Some(ActiveOverride {
             spec,
             expires_at,
@@ -230,11 +246,14 @@ impl AutoModeEngine {
         self.force_shift = true;
     }
 
-    /// Cancels any override and returns to Auto mode.
+    /// Cancels any override and returns to Auto mode. A quieter Auto fan
+    /// curve takes effect on the next tick (no slow down-slew, no curve dwell).
     pub fn clear_override(&mut self) {
         if self.active_override.take().is_some() {
             self.force_shift = true;
         }
+        self.snap_blend_down = true;
+        self.force_curve = true;
     }
 
     /// Accepts an advisory hint valid for `hint.ttl_secs` from `now_secs`.
@@ -307,7 +326,18 @@ impl AutoModeEngine {
 
         self.update_idle_baseline(now, s);
 
-        let emergency = temp >= cfg.emergency_temp_c;
+        // Brief turbo spikes past `emergency_temp_c` are normal on Tiger
+        // Lake; only a sustained excursion (or `critical_temp_c`) counts.
+        if temp >= cfg.emergency_temp_c {
+            self.emergency_since.get_or_insert(now);
+        } else {
+            self.emergency_since = None;
+        }
+        let emergency = temp >= cfg.critical_temp_c
+            || (temp >= cfg.emergency_temp_c
+                && self
+                    .emergency_since
+                    .is_some_and(|t| now - t >= cfg.emergency_sustain_secs));
         let pressure = self.pressure(temp_f);
         if pressure >= BALANCED_HEAT_P {
             self.heat_since.get_or_insert(now);
@@ -324,19 +354,33 @@ impl AutoModeEngine {
         }
         if emergency {
             reasons.push(format!("EMERGENCY {temp}°C >= {}°C", cfg.emergency_temp_c));
+        } else if let Some(since) = self.emergency_since {
+            reasons.push(format!(
+                "hot {temp}°C for {:.0}s (emergency after {:.0}s)",
+                now - since,
+                cfg.emergency_sustain_secs
+            ));
         }
 
         // --- blend_t target + slew -----------------------------------------
         let mut target = match budget {
             NoiseBudget::Quiet => {
-                ((pressure - QUIET_BLEND_START_P) / (1.0 - QUIET_BLEND_START_P)).clamp(0.0, 1.0)
+                (pressure - QUIET_BLEND_START_P) / (1.0 - QUIET_BLEND_START_P)
             }
-            NoiseBudget::Balanced => (pressure * BALANCED_BLEND_GAIN).clamp(0.0, 1.0),
-            NoiseBudget::Uncapped => (pressure * UNCAPPED_BLEND_GAIN).clamp(0.0, 1.0),
-        };
+            NoiseBudget::Balanced => {
+                (pressure - BALANCED_BLEND_START_P) / (1.0 - BALANCED_BLEND_START_P) * BALANCED_MAX_BLEND
+            }
+            NoiseBudget::Uncapped => pressure * UNCAPPED_BLEND_GAIN,
+        }
+        .clamp(0.0, if budget == NoiseBudget::Balanced { BALANCED_MAX_BLEND } else { 1.0 });
         if s.ac_online && s.charge_rate_mw >= cfg.fast_charge_mw_threshold {
             target = (target + cfg.fast_charge_cool_bias).min(1.0);
             reasons.push("fast charging: cooling bias".into());
+        }
+        // Quiet's ceiling holds even with the fast-charge bias; only a
+        // sustained emergency lifts it.
+        if budget == NoiseBudget::Quiet && !emergency {
+            target = target.min(cfg.quiet_max_blend_t);
         }
         let rpm_cap = match budget {
             NoiseBudget::Quiet => Some(cfg.quiet_max_rpm),
@@ -351,11 +395,17 @@ impl AutoModeEngine {
         }
         if emergency {
             self.blend_t = 1.0;
+        } else if self.snap_blend_down && target < self.blend_t {
+            // The user explicitly asked for a quieter budget / Auto: honour
+            // it now rather than over the ~5-minute down-slew.
+            self.blend_t = target;
+            reasons.push("explicit change: fan blend snapped down".into());
         } else {
             let up = cfg.slew_up_per_min * (dt / 60.0) as f32;
             let down = cfg.slew_down_per_min * (dt / 60.0) as f32;
             self.blend_t = (self.blend_t + (target - self.blend_t).clamp(-down, up)).clamp(0.0, 1.0);
         }
+        self.snap_blend_down = false;
 
         // --- Candidate curve ----------------------------------------------
         let mut candidate = cfg.blended_curve(self.blend_t);
@@ -748,8 +798,8 @@ mod tests {
         assert!((e.blend_t() - 0.30).abs() < 0.01, "up: {}", e.blend_t());
         let cool = SystemSignals { cpu_temp_c: 45, ..sig() };
         last(&mut e, 61.0, 120.0, 1.0, &cool);
-        // 60 s at 0.10/min → ~0.20 (one 1 s step went to the up-slew tick).
-        assert!((e.blend_t() - 0.20).abs() < 0.01, "down: {}", e.blend_t());
+        // 60 s at 0.20/min → ~0.10.
+        assert!((e.blend_t() - 0.10).abs() < 0.01, "down: {}", e.blend_t());
     }
 
     #[test]
@@ -769,7 +819,9 @@ mod tests {
     fn emergency_bypasses_slew_and_dwell() {
         let mut e = budget(NoiseBudget::Uncapped);
         e.tick(0.0, &sig());
-        let d = e.tick(1.0, &SystemSignals { cpu_temp_c: 92, ..sig() });
+        let hot = SystemSignals { cpu_temp_c: 92, ..sig() };
+        assert!(!e.tick(1.0, &hot).emergency);
+        let d = e.tick(7.0, &hot);
         assert!(d.emergency);
         assert_eq!(d.blend_t, 1.0);
         assert!(d.should_write_curve);
@@ -804,8 +856,8 @@ mod tests {
             c.curve_temp_deadband = 3;
         });
         e.set_override(0.0, OverrideSpec { budget: Some(NoiseBudget::Uncapped), ..spec(OverrideDuration::Indefinite) });
-        // Emergency pins the max anchor and writes it.
-        let d = e.tick(0.0, &SystemSignals { cpu_temp_c: 92, ..sig() });
+        // Critical temperature pins the max anchor and writes it.
+        let d = e.tick(0.0, &SystemSignals { cpu_temp_c: 95, ..sig() });
         assert_eq!(d.curve, e.config().max_anchor);
         // 73 °C under Uncapped targets blend ~0.95: a small step away from
         // the written max anchor, below the deadband → never written.
@@ -972,13 +1024,13 @@ mod tests {
         let warm = SystemSignals { cpu_temp_c: 80, cpu_util_pct: 40.0, ..sig() };
         last(&mut e, 0.0, 600.0, 5.0, &warm);
         let settled = e.blend_t();
-        assert!(settled > 0.6, "{settled}");
+        assert!((settled - 0.25).abs() < 1e-6, "{settled}");
         let loud = SystemSignals { fan_rpm: 3500, ..warm };
-        let d = last(&mut e, 605.0, 665.0, 5.0, &loud);
+        let d = last(&mut e, 605.0, 650.0, 5.0, &loud);
         assert!(d.reason.contains("soft rpm clamp"));
         let dropped = settled - e.blend_t();
-        // Slow: one minute at slew_down_per_min (0.10).
-        assert!(dropped > 0.05 && dropped < 0.11, "{dropped}");
+        // Slow: 50 s at slew_down_per_min (0.20/min) ≈ 0.167.
+        assert!(dropped > 0.15 && dropped < 0.18, "{dropped}");
         // At/above the HP ceiling the clamp yields to cooling.
         let hot_loud = SystemSignals { cpu_temp_c: 86, ..loud };
         let before = e.blend_t();
@@ -1139,7 +1191,9 @@ mod tests {
         let mut e = engine();
         e.set_override(0.0, OverrideSpec { mode: Some(ShiftMode::HighPerformance), ..spec(OverrideDuration::Indefinite) });
         assert_eq!(e.tick(0.0, &sig()).shift_mode, ShiftMode::HighPerformance);
-        let d = e.tick(1.0, &SystemSignals { cpu_temp_c: 93, ..sig() });
+        let hot = SystemSignals { cpu_temp_c: 93, ..sig() };
+        assert_eq!(e.tick(1.0, &hot).shift_mode, ShiftMode::HighPerformance, "brief spike");
+        let d = e.tick(7.0, &hot);
         assert_eq!(d.shift_mode, ShiftMode::Balanced);
         assert!(d.should_write_shift);
     }
@@ -1234,10 +1288,12 @@ mod tests {
         assert!(d.curve.up_thresholds.iter().zip(&safe.up_thresholds).all(|(a, b)| a <= b));
         d.curve.validate_for_board(&crate::board::BoardProfile::ms_14c4()).unwrap();
         assert_eq!(d.os_power_hint.as_ref().and_then(|h| h.boost_enabled), Some(false));
-        // Emergency in a bag also turns on Cooler Boost.
-        assert!(e.tick(3.0, &SystemSignals { cpu_temp_c: 92, ..bag }).cooler_boost);
+        // Sustained emergency in a bag also turns on Cooler Boost.
+        let hot_bag = SystemSignals { cpu_temp_c: 92, ..bag };
+        assert!(!e.tick(3.0, &hot_bag).cooler_boost);
+        assert!(e.tick(9.0, &hot_bag).cooler_boost);
         // Leaving the bag restores normal control immediately.
-        let d = e.tick(4.0, &sig());
+        let d = e.tick(10.0, &sig());
         assert!(!d.bag_guard);
         assert!(d.should_write_shift);
         assert_eq!(d.shift_mode, ShiftMode::HighPerformance);
@@ -1305,7 +1361,7 @@ mod tests {
         assert_eq!(learned.idle_baseline_c(), Some(40.0));
         let mut fresh = engine();
         fresh.tick(0.0, &sig());
-        let s = SystemSignals { cpu_temp_c: 60, ..sig() };
+        let s = SystemSignals { cpu_temp_c: 66, ..sig() };
         last(&mut learned, 705.0, 1300.0, 5.0, &s);
         last(&mut fresh, 5.0, 600.0, 5.0, &s);
         assert!(learned.blend_t() > fresh.blend_t());
@@ -1313,5 +1369,130 @@ mod tests {
         // Burst gate is identical: blocked above the ceiling regardless.
         let hot = SystemSignals { cpu_temp_c: 85, cpu_util_pct: 90.0, ..sig() };
         assert_eq!(learned.tick(1400.0, &hot).shift_mode, ShiftMode::Balanced);
+    }
+
+    // --- Quieter tuning ------------------------------------------------------
+
+    #[test]
+    fn brief_spike_is_not_an_emergency_but_sustained_heat_is() {
+        let mut e = engine();
+        let cool = SystemSignals { cpu_temp_c: 60, ..sig() };
+        let spike = SystemSignals { cpu_temp_c: 92, ..sig() };
+        e.tick(0.0, &cool);
+        // A 2 s spike to 92 °C (ticks at 2 s, 4 s), then back down.
+        for t in [2.0, 4.0] {
+            let d = e.tick(t, &spike);
+            assert!(!d.emergency, "t={t}");
+            assert!(d.blend_t < 1.0, "t={t}: {}", d.blend_t);
+            assert!(d.reason.contains("emergency after 6s"), "{}", d.reason);
+        }
+        let d = e.tick(6.0, &cool);
+        assert!(!d.emergency && d.blend_t < 0.1, "{}", d.blend_t);
+
+        // The dip reset the timer: 92 °C held for 6 s is an emergency.
+        let ds = run(&mut e, 10.0, 16.0, 2.0, &spike);
+        assert!(ds[..3].iter().all(|(_, d)| !d.emergency));
+        let (_, d) = ds.last().unwrap();
+        assert!(d.emergency);
+        assert_eq!(d.blend_t, 1.0);
+        assert_eq!(d.curve, e.config().max_anchor);
+
+        // Critical temperature is immediate.
+        let mut e = engine();
+        e.tick(0.0, &cool);
+        let d = e.tick(1.0, &SystemSignals { cpu_temp_c: 95, ..sig() });
+        assert!(d.emergency && d.cooler_boost);
+        assert_eq!(d.blend_t, 1.0);
+
+        // emergency_sustain_secs = 0 restores the instant gate.
+        let mut e = engine_with(|c| c.emergency_sustain_secs = 0.0);
+        e.tick(0.0, &cool);
+        assert!(e.tick(1.0, &spike).emergency);
+    }
+
+    #[test]
+    fn quiet_stays_capped_below_emergency() {
+        let mut e = budget(NoiseBudget::Quiet);
+        for (temp, rate) in [(85u8, 0), (91, 0), (91, 30_000)] {
+            let s = SystemSignals { cpu_temp_c: temp, charge_rate_mw: rate, ..sig() };
+            for (_, d) in run(&mut e, 0.0, 600.0, 5.0, &s) {
+                assert!(d.blend_t <= 0.25 + 1e-6, "{temp}°C {rate}mW: {}", d.blend_t);
+                assert!(!d.emergency);
+            }
+            e = budget(NoiseBudget::Quiet);
+        }
+        // Below QUIET_BLEND_START_P (~73 °C) it sits on the quiet anchor.
+        let mut e = budget(NoiseBudget::Quiet);
+        let d = last(&mut e, 0.0, 600.0, 5.0, &SystemSignals { cpu_temp_c: 73, ..sig() });
+        assert_eq!(d.blend_t, 0.0);
+        // A sustained emergency lifts the cap.
+        let d = last(&mut e, 605.0, 620.0, 5.0, &SystemSignals { cpu_temp_c: 92, ..sig() });
+        assert!(d.emergency);
+        assert_eq!(d.blend_t, 1.0);
+    }
+
+    #[test]
+    fn balanced_stays_on_quiet_anchor_until_moderate_heat_and_caps() {
+        let mut e = engine();
+        let mut t = 0.0;
+        for temp in 45..=64u8 {
+            for (_, d) in run(&mut e, t, t + 55.0, 5.0, &SystemSignals { cpu_temp_c: temp, ..sig() }) {
+                assert_eq!(d.blend_t, 0.0, "{temp}°C");
+                assert_eq!(d.curve, e.config().quiet_anchor, "{temp}°C");
+            }
+            t += 60.0;
+        }
+        last(&mut e, t, t + 120.0, 5.0, &SystemSignals { cpu_temp_c: 66, ..sig() });
+        assert!(e.blend_t() > 0.0);
+        // Normal Balanced ramping tops out at BALANCED_MAX_BLEND.
+        let mut e = engine();
+        last(&mut e, 0.0, 900.0, 5.0, &SystemSignals { cpu_temp_c: 91, ..sig() });
+        assert!((e.blend_t() - BALANCED_MAX_BLEND).abs() < 1e-6, "{}", e.blend_t());
+    }
+
+    #[test]
+    fn explicit_quieter_choice_snaps_blend_down() {
+        let warm = SystemSignals { cpu_temp_c: 80, ..sig() };
+
+        // Balanced → Quiet: drops to the Quiet cap on the very next tick.
+        let mut e = engine();
+        last(&mut e, 0.0, 600.0, 5.0, &warm);
+        let before = e.blend_t();
+        assert!(before > 0.5, "{before}");
+        e.set_override(600.0, OverrideSpec { budget: Some(NoiseBudget::Quiet), ..spec(OverrideDuration::Indefinite) });
+        let d = e.tick(601.0, &warm);
+        assert!((d.blend_t - 0.25).abs() < 1e-6, "{}", d.blend_t);
+        assert!(d.should_write_curve, "snap bypasses curve dwell");
+        assert_eq!(d.curve, e.config().blended_curve(0.25));
+        assert!(d.reason.contains("snapped down"));
+        // Afterwards it slews normally again.
+        let d = e.tick(606.0, &warm);
+        assert!((d.blend_t - 0.25).abs() < 1e-6);
+        assert!(!d.reason.contains("snapped down"));
+
+        // Uncapped override → Auto (clear_override): back to Balanced's target at once.
+        let mut e = engine();
+        e.set_override(0.0, OverrideSpec { budget: Some(NoiseBudget::Uncapped), ..spec(OverrideDuration::Indefinite) });
+        last(&mut e, 0.0, 600.0, 5.0, &warm);
+        assert_eq!(e.blend_t(), 1.0);
+        e.clear_override();
+        let d = e.tick(601.0, &warm);
+        let balanced_target = (e.pressure(80.0) - BALANCED_BLEND_START_P) / (1.0 - BALANCED_BLEND_START_P) * BALANCED_MAX_BLEND;
+        assert!((d.blend_t - balanced_target).abs() < 1e-6, "{} vs {balanced_target}", d.blend_t);
+        assert!(d.should_write_curve);
+
+        // Without an explicit change the same drop takes minutes.
+        let mut e = budget(NoiseBudget::Uncapped);
+        last(&mut e, 0.0, 600.0, 5.0, &warm);
+        let d = e.tick(601.0, &SystemSignals { cpu_temp_c: 50, ..sig() });
+        assert!(d.blend_t > 0.99, "{}", d.blend_t);
+
+        // A cooler-boost-only override doesn't snap.
+        let mut e = engine();
+        last(&mut e, 0.0, 600.0, 5.0, &warm);
+        let before = e.blend_t();
+        e.set_override(600.0, OverrideSpec { cooler_boost: Some(true), ..spec(OverrideDuration::Indefinite) });
+        let d = e.tick(601.0, &SystemSignals { cpu_temp_c: 50, ..sig() });
+        assert!(before - d.blend_t < 0.01);
     }
 }

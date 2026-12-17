@@ -50,16 +50,31 @@ Items that match the current EC state are tagged **Current**. Some subtitles sho
 Cooler Boost reads `On now · …` / `Off now · …`, Swap Win/Fn Keys reads `Swapped now · …` /
 `Normal now · …`, and Auto Fan & Power reads `Override active · …` while an override is in effect.
 
-Every command shows a short toast, for example:
+Every command shows a short toast. When the EC confirms a change, the toast also says how soon
+you will notice it:
+
+| Commands | Suffix |
+|---|---|
+| Charge limits, Charge to 100% Once, Cancel Top-Up, keyboard backlight, Swap Win/Fn Keys, Reload Config | `(immediate)` |
+| Cooler Boost | `(fan ramps in ~5s)` |
+| Auto Fan & Power, Quiet, Balanced, Force Silent, Force Max Battery | `(fan settles in ~5–15s)` |
+| Uncapped · 30 min, Uncapped until idle, Force High Performance · 30 min | `(fan ramps in ~10–20s)` |
+
+The suffix is left off when nothing changed (`✓ Already …`), on safety-policy notes, on
+mismatches and on errors. For example:
 
 ```
-✓ Quiet · EC confirmed
+✓ Quiet · EC confirmed (fan settles in ~5–15s)
+✓ Charge limit 78% · EC confirmed (immediate)
+✓ Cooler Boost on · EC confirmed (fan ramps in ~5s)
+✓ Uncapped · 30 min · EC confirmed (fan ramps in ~10–20s)
+✓ Already Quiet · EC confirmed
 ✓ Already Charge limit 60% · EC confirmed
 ✓ Silent profile · requested Silent but safety policy holds Balanced (cpu hot)
 ⚠ Cooler Boost on not confirmed: 0x98 read 0x02, expected 0x82 · run Check EC State
 ✓ EC matches config (25 registers)
 ⚠ EC mismatch (1 of 25): 0xD7 read 0x3C, expected 0xBC
-✓ Config reloaded
+✓ Config reloaded (immediate)
 ✗ Charge to 100% once failed (cannot run right now): top-up needs AC power (it ends as soon as AC is unplugged)
 ✗ Auto Fan & Power: The msi-oxide-ec daemon is not running (nothing is listening on \\.\pipe\msi-oxide-ec) …
 ```
@@ -176,8 +191,9 @@ dotnet build extensions\powertoys-cmdpal\MsiOxideEc.CmdPal.sln -c Release -r win
 
 The tests cover the wire JSON of every request and response (using the same vectors as
 `crates/msi-ec-protocol`), strict enum and duration parsing, pipe-name validation, the
-access-mask constants, 64 KiB framing, subtitle formatting, short toasts versus detailed log
-receipts, and the command catalog (stable keys, sections, top-level list, live subtitles). They also run a real
+access-mask constants, 64 KiB framing, subtitle formatting, short toasts (including settle-time
+hints) versus detailed log receipts, and the command catalog (stable keys, sections, top-level
+list, live subtitles, settle hints). They also run a real
 Named Pipe round-trip through the restricted `CreateFileW` handle, with timeout and disconnect
 cases.
 

@@ -45,8 +45,14 @@ pub struct DaemonConfig {
     pub curve_speed_deadband: u8,
     /// ... or at least this many °C change on some threshold / delta.
     pub curve_temp_deadband: u8,
-    /// At/above this CPU temperature slew and dwell are bypassed.
+    /// At/above this CPU temperature, held for `emergency_sustain_secs`,
+    /// slew and dwell are bypassed.
     pub emergency_temp_c: u8,
+    /// Seconds the CPU must stay at/above `emergency_temp_c` before the
+    /// emergency response engages (filters brief turbo spikes). Reaching
+    /// `critical_temp_c` engages it immediately.
+    #[serde(default = "default_emergency_sustain_secs")]
+    pub emergency_sustain_secs: f64,
     /// At/above this CPU temperature Cooler Boost is forced on regardless of
     /// budget or override.
     pub critical_temp_c: u8,
@@ -87,6 +93,10 @@ pub struct DaemonConfig {
     pub idle_clean_window_secs: f64,
     /// Soft fan RPM ceiling for the `Quiet` budget.
     pub quiet_max_rpm: u16,
+    /// Highest `blend_t` the `Quiet` budget may reach below a sustained
+    /// emergency.
+    #[serde(default = "default_quiet_max_blend_t")]
+    pub quiet_max_blend_t: f32,
     /// Soft fan RPM ceiling for the `Balanced` budget.
     pub balanced_max_rpm: u16,
     /// Seconds CPU load must stay below `low_load_cpu_pct` before an
@@ -106,6 +116,14 @@ fn default_top_up_complete_pct() -> u8 {
     99
 }
 
+fn default_emergency_sustain_secs() -> f64 {
+    6.0
+}
+
+fn default_quiet_max_blend_t() -> f32 {
+    0.25
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -114,12 +132,14 @@ impl Default for DaemonConfig {
             min_low_hysteresis_c: 6,
 
             slew_up_per_min: 0.30,
-            slew_down_per_min: 0.10,
+            // ~5 minutes from 1.0 back down to 0.0.
+            slew_down_per_min: 0.20,
             min_curve_dwell_secs: 25.0,
             min_shift_dwell_secs: 90.0,
             curve_speed_deadband: 3,
             curve_temp_deadband: 2,
             emergency_temp_c: 92,
+            emergency_sustain_secs: default_emergency_sustain_secs(),
             critical_temp_c: 95,
 
             low_battery_pct: 20,
@@ -137,23 +157,28 @@ impl Default for DaemonConfig {
             idle_baseline_max_c: 54.0,
             idle_clean_window_secs: 600.0,
             quiet_max_rpm: 2800,
+            quiet_max_blend_t: default_quiet_max_blend_t(),
             balanced_max_rpm: 4200,
             until_idle_settle_secs: 15.0,
 
+            // Proven Prestige 14Evo quiet curve; wide low-end hysteresis
+            // stops the fan pulsing around the first threshold.
             quiet_anchor: FanCurve {
-                up_thresholds: [52, 60, 68, 75, 82, 90],
-                down_deltas: [10, 6, 5, 4, 4, 3],
-                speeds: [0, 22, 30, 38, 46, 55, 68],
+                up_thresholds: [52, 59, 66, 73, 82, 90],
+                down_deltas: [8, 5, 4, 4, 4, 3],
+                speeds: [0, 22, 32, 38, 44, 52, 60],
             },
+            // High-cooling performance anchor curve for Prestige 14Evo.
             max_anchor: FanCurve {
-                up_thresholds: [42, 50, 58, 66, 74, 84],
-                down_deltas: [6, 4, 4, 3, 3, 3],
-                speeds: [0, 40, 55, 70, 88, 110, 144],
+                up_thresholds: [50, 57, 64, 71, 81, 90],
+                down_deltas: [6, 3, 3, 3, 4, 5],
+                speeds: [0, 40, 45, 50, 60, 80, 144],
             },
+            // Between the two anchors.
             safe_fallback_curve: FanCurve {
-                up_thresholds: [48, 56, 64, 72, 80, 88],
-                down_deltas: [8, 5, 4, 4, 3, 3],
-                speeds: [0, 30, 45, 60, 80, 100, 130],
+                up_thresholds: [50, 58, 65, 72, 81, 90],
+                down_deltas: [7, 4, 4, 3, 4, 4],
+                speeds: [0, 30, 38, 44, 52, 66, 100],
             },
         }
     }
@@ -285,6 +310,7 @@ impl DaemonConfig {
             ("sustained_burst_secs", self.sustained_burst_secs, false),
             ("idle_clean_window_secs", self.idle_clean_window_secs, false),
             ("until_idle_settle_secs", self.until_idle_settle_secs, true),
+            ("emergency_sustain_secs", self.emergency_sustain_secs, true),
         ] {
             if !v.is_finite() || v < 0.0 || (!allow_zero && v == 0.0) {
                 return bad(format!("{name} must be finite and {}", if allow_zero { ">= 0" } else { "> 0" }));
@@ -349,6 +375,9 @@ impl DaemonConfig {
         if self.quiet_max_rpm == 0 || self.quiet_max_rpm > self.balanced_max_rpm {
             return bad("require 0 < quiet_max_rpm <= balanced_max_rpm");
         }
+        if !(self.quiet_max_blend_t.is_finite() && (0.0..=1.0).contains(&self.quiet_max_blend_t)) {
+            return bad("quiet_max_blend_t must be in 0.0..=1.0");
+        }
         Ok(())
     }
 }
@@ -370,6 +399,25 @@ mod tests {
         // Quiet anchor keeps a wide (>= 8 °C) hysteresis at its lowest active threshold.
         assert!(c.quiet_anchor.down_deltas[0] >= 8);
         assert_eq!(c.quiet_anchor.speeds[0], 0);
+        assert_eq!(c.quiet_anchor.speeds, [0, 22, 32, 38, 44, 52, 60]);
+        assert_eq!(c.max_anchor.speeds, [0, 40, 45, 50, 60, 80, 144]);
+        assert_eq!(c.safe_fallback_curve.speeds, [0, 30, 38, 44, 52, 66, 100]);
+        // ~5 minutes from blend 1.0 back to 0.0.
+        assert!((1.0 / c.slew_down_per_min - 5.0).abs() < 1e-3);
+        assert_eq!(c.emergency_sustain_secs, 6.0);
+        assert_eq!(c.quiet_max_blend_t, 0.25);
+    }
+
+    #[test]
+    fn safe_fallback_sits_between_the_anchors() {
+        let c = DaemonConfig::default();
+        let (q, m, s) = (&c.quiet_anchor, &c.max_anchor, &c.safe_fallback_curve);
+        for i in 0..6 {
+            assert!(m.up_thresholds[i] <= s.up_thresholds[i] && s.up_thresholds[i] <= q.up_thresholds[i], "threshold {i}");
+        }
+        for i in 0..7 {
+            assert!(q.speeds[i] <= s.speeds[i] && s.speeds[i] <= m.speeds[i], "speed {i}");
+        }
     }
 
     #[test]
@@ -383,9 +431,9 @@ mod tests {
         assert_eq!(c.blended_curve(f32::NAN), c.quiet_anchor);
 
         let mid = c.blended_curve(0.5);
-        assert_eq!(mid.up_thresholds, [47, 55, 63, 71, 78, 87]);
-        assert_eq!(mid.down_deltas, [8, 5, 5, 4, 4, 3]);
-        assert_eq!(mid.speeds, [0, 31, 43, 54, 67, 83, 106]);
+        assert_eq!(mid.up_thresholds, [51, 58, 65, 72, 82, 90]);
+        assert_eq!(mid.down_deltas, [7, 4, 4, 4, 4, 4]);
+        assert_eq!(mid.speeds, [0, 31, 39, 44, 52, 66, 102]);
         mid.validate_for_board(&board()).unwrap();
     }
 
@@ -485,6 +533,23 @@ mod tests {
         check(&|c| c.default_charge_limit_pct = Some(101));
         check(&|c| c.top_up_complete_pct = 0);
         check(&|c| c.top_up_complete_pct = 101);
+        check(&|c| c.emergency_sustain_secs = -1.0);
+        check(&|c| c.emergency_sustain_secs = f64::NAN);
+        check(&|c| c.quiet_max_blend_t = -0.1);
+        check(&|c| c.quiet_max_blend_t = 1.1);
+        check(&|c| c.quiet_max_blend_t = f32::NAN);
+    }
+
+    #[test]
+    fn emergency_sustain_and_quiet_cap_parse_and_default() {
+        let p = DaemonConfig::from_toml_str("emergency_sustain_secs = 0.0\nquiet_max_blend_t = 1.0\n").unwrap();
+        assert_eq!(p.emergency_sustain_secs, 0.0);
+        assert_eq!(p.quiet_max_blend_t, 1.0);
+        p.validate(&board()).unwrap();
+        // Older files without the keys get the defaults.
+        let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
+        assert_eq!(old.emergency_sustain_secs, 6.0);
+        assert_eq!(old.quiet_max_blend_t, 0.25);
     }
 
     #[test]

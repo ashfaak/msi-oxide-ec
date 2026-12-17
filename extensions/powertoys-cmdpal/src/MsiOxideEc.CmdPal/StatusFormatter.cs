@@ -192,8 +192,15 @@ public static class StatusFormatter
         return s;
     }
 
-    /// <summary>Short user-facing toast for an <c>applied</c> receipt.</summary>
-    public static string AppliedToast(string action, VerificationReceipt r)
+    /// <summary><c> (fan settles in ~5–15s)</c>, or empty when there is no hint.</summary>
+    private static string SettleSuffix(string? settleHint) =>
+        string.IsNullOrWhiteSpace(settleHint) ? string.Empty : $" ({settleHint})";
+
+    /// <summary>
+    /// Short user-facing toast for an <c>applied</c> receipt. <paramref name="settleHint"/>
+    /// (e.g. <c>fan settles in ~5–15s</c>) is appended only when a register actually changed.
+    /// </summary>
+    public static string AppliedToast(string action, VerificationReceipt r, string? settleHint = null)
     {
         if (!r.Verified)
         {
@@ -210,7 +217,7 @@ public static class StatusFormatter
 
         return r.Operations.All(o => o.Before == o.Expected)
             ? $"✓ Already {action} · EC confirmed"
-            : $"✓ {action} · EC confirmed";
+            : $"✓ {action} · EC confirmed{SettleSuffix(settleHint)}";
     }
 
     /// <summary>Short user-facing toast for a <c>verify_state</c> receipt.</summary>
@@ -289,17 +296,18 @@ public static class StatusFormatter
     /// <summary>
     /// Summarises any response: a short <c>Toast</c> for the user, a detailed
     /// <c>Log</c> line (register ops, retries, daemon note) and the success flag.
+    /// <paramref name="settleHint"/> is added to confirmed-change toasts only.
     /// </summary>
-    public static (string Toast, string Log, bool Success) Describe(string action, Response response)
+    public static (string Toast, string Log, bool Success) Describe(string action, Response response, string? settleHint = null)
     {
         switch (response)
         {
             case AppliedResponse a:
-                return (AppliedToast(action, a.Receipt), Receipt(action, a.Receipt), a.Receipt.Verified);
+                return (AppliedToast(action, a.Receipt, settleHint), Receipt(action, a.Receipt), a.Receipt.Verified);
             case VerifiedResponse v:
                 return (VerifyToast(v.Receipt), Receipt(action, v.Receipt), v.Receipt.Verified);
             case ConfigReloadedResponse c:
-                return ("✓ Config reloaded", $"✓ {action}: {c.Note ?? "configuration reloaded"}", true);
+                return ($"✓ Config reloaded{SettleSuffix(settleHint)}", $"✓ {action}: {c.Note ?? "configuration reloaded"}", true);
             default:
                 var (text, ok) = response switch
                 {

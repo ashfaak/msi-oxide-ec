@@ -39,7 +39,8 @@ floor    = idle_baseline_max_c                          (no T_idle learned yet)
 pressure = max(0, (T − floor) / (high_perf_temp_ceil_c − floor))
 ```
 
-With the defaults, pressure is 0 at 54 °C and 1 at 84 °C. It is not clamped above 1.
+With the defaults, pressure is 0 at 54 °C and 1 at 84 °C (each 0.1 of pressure ≈ 3 °C). It is
+not clamped above 1.
 
 ## 3. Anchor interpolation
 
@@ -53,8 +54,16 @@ After rounding, the curve is repaired so it is always board-safe:
   increasing integer sequences already guarantees this, and the repair step is defensive.
 * Every `down_delta` stays in `1..=up_threshold`.
 * `down_deltas[0] ≥ min_low_hysteresis_c` (default 6). This is the low-end hysteresis that stops
-  the fan hunting on and off around the first threshold. The quiet anchor ships with 10 °C.
+  the fan hunting on and off around the first threshold. The quiet anchor ships with 8 °C.
 * `speeds` stay non-decreasing.
+
+Default curves (`up_thresholds` °C / `down_deltas` °C / `speeds` %):
+
+| Curve | `up_thresholds` | `down_deltas` | `speeds` |
+|---|---|---|---|
+| `quiet_anchor` (proven Prestige 14Evo quiet curve) | 52, 59, 66, 73, 82, 90 | 8, 5, 4, 4, 4, 3 | 0, 22, 32, 38, 44, 52, 60 |
+| `safe_fallback_curve` (between the two) | 50, 58, 65, 72, 81, 90 | 7, 4, 4, 3, 4, 4 | 0, 30, 38, 44, 52, 66, 100 |
+| `max_anchor` (Prestige 14Evo high-cooling curve) | 50, 57, 64, 71, 81, 90 | 6, 3, 3, 3, 4, 5 | 0, 40, 45, 50, 60, 80, 144 |
 
 `DaemonConfig::validate` requires that the max anchor is everywhere at least as aggressive as the
 quiet anchor (thresholds ≤, speeds ≥). It also checks that 21 sample blends pass board
@@ -64,8 +73,8 @@ validation. The endpoints are exact: `t = 0` gives `quiet_anchor` and `t = 1` gi
 
 | Layer | Mechanism | Default | Bypass |
 |---|---|---|---|
-| `blend_t` slew | moves toward target by ≤ `slew_up_per_min·Δt/60` going up and ≤ `slew_down_per_min·Δt/60` going down (Δt capped at 30 s) | 0.30 / 0.10 per min | emergency → jump to 1.0 |
-| Curve dwell | no curve write within `min_curve_dwell_secs` of the last one | 25 s | emergency, Bag Guard transition |
+| `blend_t` slew | moves toward target by ≤ `slew_up_per_min·Δt/60` going up and ≤ `slew_down_per_min·Δt/60` going down (Δt capped at 30 s). Down-slew takes ~5 min from 1.0 to 0.0. | 0.30 / 0.20 per min | sustained emergency → jump to 1.0; explicit budget/mode/Auto change → snap *down* to the new target |
+| Curve dwell | no curve write within `min_curve_dwell_secs` of the last one | 25 s | emergency, Bag Guard transition, override set/cleared (budget or mode), config reload |
 | Curve deadband | write only if some speed moves ≥ `curve_speed_deadband` or some threshold/delta moves ≥ `curve_temp_deadband`. Landing exactly on an anchor always flushes. | 3 / 2 °C | same |
 | Shift dwell | non-forced changes wait `min_shift_dwell_secs` | 90 s | see below |
 | Mid-burst | while `cpu_util ≥ high_load_cpu_pct`, non-forced changes to anything other than `HighPerformance` are deferred | — | see below |
@@ -91,21 +100,43 @@ Effective budget = explicit override budget → active `ContextHint` budget → 
 
 | Budget | `blend_t` target | Shift escalation | RPM soft ceiling |
 |---|---|---|---|
-| `Quiet` | 0 until pressure 0.6, then linear to 1 at pressure 1 | **Shift is cut first:** cap `Balanced` at p ≥ 0.2, `Silent` at p ≥ 0.4. Idle maps to `Silent`. | `quiet_max_rpm` (2800) |
-| `Balanced` | `0.85 · p` | Moderate fan ramp. After `sustained_burst_secs` at p ≥ 0.75, cap `Balanced`; at p ≥ 0.9, cap `Silent`. | `balanced_max_rpm` (4200) |
+| `Quiet` | 0 until pressure 0.65 (~73.5 °C), then `(p − 0.65) / 0.35`, **capped at `quiet_max_blend_t` (0.25)** below a sustained emergency | **Shift is cut first:** cap `Balanced` at p ≥ 0.2, `Silent` at p ≥ 0.4. Idle maps to `Silent`. | `quiet_max_rpm` (2800) |
+| `Balanced` (default) | 0 (**exactly `quiet_anchor`**) until pressure 0.35 (~64.5 °C), then `(p − 0.35) / 0.65 · 0.75`, capped at 0.75 | Moderate fan ramp. After `sustained_burst_secs` at p ≥ 0.75, cap `Balanced`; at p ≥ 0.9, cap `Silent`. | `balanced_max_rpm` (4200) |
 | `Uncapped` | `min(1, 1.5 · p)` | **Fans first.** HP thermal latch and sustained gate are ignored. Shift is cut (to `Balanced`) only at emergency. Cooler Boost at emergency. | none |
 
+So under the default `Balanced` budget, light and moderate use (≤ ~64 °C) runs the proven quiet
+curve unchanged, and normal heat never pushes past 75 % of the way to `max_anchor`. Only a
+sustained emergency reaches the full max anchor.
+
 **Soft RPM clamp.** While `fan_rpm` is above the budget ceiling and `T < high_perf_temp_ceil_c`,
-the `blend_t` target is set to 0. Because of the slow down-slew (0.10/min), this nudges fan noise
+the `blend_t` target is set to 0. Because of the slow down-slew (0.20/min), this nudges fan noise
 down gradually. At or above the ceiling, cooling wins.
 
 **Fast charging.** On AC with `charge_rate_mw ≥ fast_charge_mw_threshold`, `fast_charge_cool_bias`
-(0.15) is added to the target.
+(0.15) is added to the target (it can lift `Balanced` above 0.75). The `Quiet` cap still applies
+on top of the bias.
 
-**Emergency** (`T ≥ emergency_temp_c`, 92 °C): `blend_t = 1.0` immediately, writes are forced, and
-Shift is capped (`Silent`, or `Balanced` under `Uncapped`). Cooler Boost turns on under `Uncapped`
-or Bag Guard. At `critical_temp_c` (95 °C), Cooler Boost is forced on for every budget and cannot
-be overridden.
+**Explicit changes snap down.** Picking a budget or Shift mode (`set_override` with `budget` or
+`mode`) or returning to Auto (`clear_override`) arms a one-shot snap: on the next tick, if the new
+target is *below* the current `blend_t`, `blend_t` jumps straight to it and the curve is written
+without waiting for the curve dwell. Switching from a hot `Uncapped` session to `Quiet` therefore
+quietens the fan within one tick (the fan itself then settles over ~5–15 s), not over the
+~5-minute down-slew. Upward moves still slew. A Cooler-Boost-only override does not snap.
+
+**Emergency** (sustained gate). The emergency response engages when either:
+
+* `T ≥ critical_temp_c` (95 °C), immediately; or
+* `T ≥ emergency_temp_c` (92 °C) has held continuously for `emergency_sustain_secs` (6 s). Any
+  sample below 92 °C resets the timer.
+
+Tiger Lake routinely spikes to 92 °C for a second or two under turbo. The sustained gate stops
+those spikes from snapping `blend_t` to 1.0 and blasting the fans. While the timer runs, the reason
+shows `hot 92°C for Ns (emergency after 6s)`. Set `emergency_sustain_secs = 0` to restore the
+instant gate.
+
+Once engaged: `blend_t = 1.0` immediately, writes are forced, and Shift is capped (`Silent`, or
+`Balanced` under `Uncapped`). Cooler Boost turns on under `Uncapped` or Bag Guard. At
+`critical_temp_c`, Cooler Boost is forced on for every budget and cannot be overridden.
 
 ## 6. Shift selection (Auto)
 
@@ -148,7 +179,8 @@ with `clear_override`:
   (15 s). Any load blip resets that timer.
 * `Indefinite` lasts until cleared.
 
-Expiry returns control to Auto and forces a Shift re-evaluation. A shift override is still capped
+Expiry returns control to Auto and forces a Shift re-evaluation (expiry is not an explicit user
+change, so it does not snap `blend_t`; it slews). A shift override is still capped
 at `Balanced` during an emergency and is replaced entirely by Bag Guard.
 
 `ContextHint { budget_override?, ttl_secs }` is an advisory seam, for example a session agent
@@ -173,4 +205,4 @@ a load-duration check.
 ## 10. `os_power_hint`
 
 This is a seam for a future phase (EPP / processor boost via power-plan APIs). It is currently
-`Some` only under Bag Guard (`epp 100, boost off`) and emergency (`boost off`).
+`Some` only under Bag Guard (`epp 100, boost off`) and a (sustained) emergency (`boost off`).

@@ -65,6 +65,50 @@ public class EcCatalogTests
         Assert.Equal(78, req.Percent);
     }
 
+    [Theory]
+    [InlineData("ChargeLimit60", EcCatalog.SettleImmediate)]
+    [InlineData("ChargeLimit78", EcCatalog.SettleImmediate)]
+    [InlineData("ChargeLimit100", EcCatalog.SettleImmediate)]
+    [InlineData("TopUpOnce", EcCatalog.SettleImmediate)]
+    [InlineData("CancelTopUp", EcCatalog.SettleImmediate)]
+    [InlineData("BacklightOff", EcCatalog.SettleImmediate)]
+    [InlineData("BacklightLow", EcCatalog.SettleImmediate)]
+    [InlineData("BacklightMedium", EcCatalog.SettleImmediate)]
+    [InlineData("BacklightHigh", EcCatalog.SettleImmediate)]
+    [InlineData("FnSwapToggle", EcCatalog.SettleImmediate)]
+    [InlineData("ReloadConfig", EcCatalog.SettleImmediate)]
+    [InlineData("CoolerBoostToggle", EcCatalog.SettleCoolerBoost)]
+    [InlineData("AutoMode", EcCatalog.SettleFanQuieter)]
+    [InlineData("BudgetQuiet", EcCatalog.SettleFanQuieter)]
+    [InlineData("BudgetBalanced", EcCatalog.SettleFanQuieter)]
+    [InlineData("ShiftSilent", EcCatalog.SettleFanQuieter)]
+    [InlineData("ShiftMaxBattery", EcCatalog.SettleFanQuieter)]
+    [InlineData("BudgetUncapped30m", EcCatalog.SettleFanRamp)]
+    [InlineData("BudgetUncappedUntilIdle", EcCatalog.SettleFanRamp)]
+    [InlineData("ShiftHighPerformance30m", EcCatalog.SettleFanRamp)]
+    [InlineData("VerifyState", null)]
+    public void Actions_carry_their_settle_hint(string key, string? hint) =>
+        Assert.Equal(hint, EcCatalog.Get(key).SettleHint);
+
+    [Fact]
+    public void Settle_hint_texts()
+    {
+        Assert.Equal("immediate", EcCatalog.SettleImmediate);
+        Assert.Equal("fan ramps in ~5s", EcCatalog.SettleCoolerBoost);
+        Assert.Equal("fan settles in ~5–15s", EcCatalog.SettleFanQuieter);
+        Assert.Equal("fan ramps in ~10–20s", EcCatalog.SettleFanRamp);
+    }
+
+    [Fact]
+    public void Build_action_attaches_the_definition_hint()
+    {
+        var action = EcCatalog.Get("BudgetQuiet").BuildAction(null!);
+        Assert.Equal(EcCatalog.SettleFanQuieter, action.SettleHint);
+        Assert.Equal("Quiet", action.Label);
+        Assert.IsType<SetNoiseBudgetRequest>(action.Request);
+        Assert.Null(EcCatalog.Get("VerifyState").BuildAction(null!).SettleHint);
+    }
+
     [Fact]
     public void Live_subtitles_reflect_current_state()
     {

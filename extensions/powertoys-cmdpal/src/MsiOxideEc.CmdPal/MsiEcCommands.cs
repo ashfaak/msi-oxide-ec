@@ -97,7 +97,7 @@ public sealed class MsiEcService : IEcStatusSource
         {
             var action = build(this);
             var response = Client.Call(action.Request);
-            return StatusFormatter.Describe(action.Label, response);
+            return StatusFormatter.Describe(action.Label, response, action.SettleHint);
         }
         catch (EcActionUnavailableException e)
         {
@@ -154,5 +154,5 @@ public sealed partial class EcCommand : InvokableCommand
         Icon = new IconInfo(definition.Glyph);
     }
 
-    public override CommandResult Invoke() => _service.Execute(_definition.Title, _definition.Build, _keepOpen);
+    public override CommandResult Invoke() => _service.Execute(_definition.Title, _definition.BuildAction, _keepOpen);
 }

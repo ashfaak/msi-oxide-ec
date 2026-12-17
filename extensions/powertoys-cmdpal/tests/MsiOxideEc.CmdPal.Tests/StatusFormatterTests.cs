@@ -142,6 +142,43 @@ public class StatusFormatterTests
         Assert.Equal("✓ Charge limit 78%: verified by EC read-back (2 registers) · 0xD7: 0xBC → 0xCE ✓ · 0xD2: 0xC1 → 0xC1 ✓ · charge limit set to 78%", log);
     }
 
+    [Theory]
+    [InlineData("Charge Limit 78%", EcCatalog.SettleImmediate, "✓ Charge Limit 78% · EC confirmed (immediate)")]
+    [InlineData("Cooler Boost on", EcCatalog.SettleCoolerBoost, "✓ Cooler Boost on · EC confirmed (fan ramps in ~5s)")]
+    [InlineData("Quiet", EcCatalog.SettleFanQuieter, "✓ Quiet · EC confirmed (fan settles in ~5–15s)")]
+    [InlineData("Uncapped · 30 min", EcCatalog.SettleFanRamp, "✓ Uncapped · 30 min · EC confirmed (fan ramps in ~10–20s)")]
+    [InlineData("Quiet", null, "✓ Quiet · EC confirmed")]
+    public void Applied_toast_appends_settle_hint_when_a_register_changed(string action, string? hint, string expected)
+    {
+        var r = new VerificationReceipt { Verified = true, Operations = [Op(0xD2, 0xC0, 0xC1, 0xC1)], Note = "wrote 1 register(s), audited 0 more" };
+        var (toast, log, ok) = StatusFormatter.Describe(action, new AppliedResponse(r), hint);
+        Assert.True(ok);
+        Assert.Equal(expected, toast);
+        // The detailed log is unchanged by the hint and keeps the hex registers.
+        Assert.Equal(StatusFormatter.Receipt(action, r), log);
+        Assert.Contains("0xD2: 0xC0 → 0xC1 ✓", log);
+    }
+
+    [Fact]
+    public void Settle_hint_is_omitted_for_already_mismatch_safety_and_errors()
+    {
+        const string Hint = EcCatalog.SettleFanQuieter;
+        var unchanged = new VerificationReceipt { Verified = true, Operations = [Op(0xD2, 0xC1, 0xC1, 0xC1)] };
+        Assert.Equal("✓ Already Quiet · EC confirmed", StatusFormatter.Describe("Quiet", new AppliedResponse(unchanged), Hint).Toast);
+
+        var mismatch = new VerificationReceipt { Verified = false, Operations = [Op(0x98, 0x02, 0x82, 0x02)] };
+        Assert.Equal("⚠ Quiet not confirmed: 0x98 read 0x02, expected 0x82 · run Check EC State", StatusFormatter.Describe("Quiet", new AppliedResponse(mismatch), Hint).Toast);
+
+        var safety = new VerificationReceipt { Verified = true, Operations = [Op(0xD2, 0xC0, 0xC1, 0xC1)], Note = "effective budget is Balanced" };
+        Assert.Equal("✓ Quiet · effective budget is Balanced", StatusFormatter.Describe("Quiet", new AppliedResponse(safety), Hint).Toast);
+
+        var error = StatusFormatter.Describe("Quiet", new ErrorResponse(new ProtocolError { Code = ErrorCodes.Backend, Message = "m" }), Hint);
+        Assert.Equal("✗ Quiet failed (EC/WMI access failed): m", error.Toast);
+
+        var verify = new VerificationReceipt { Verified = true, Operations = [Op(0xD2, 0xC1, 0xC1, 0xC1)] };
+        Assert.Equal("✓ EC matches config (1 register)", StatusFormatter.Describe("Check EC State", new VerifiedResponse(verify), Hint).Toast);
+    }
+
     [Fact]
     public void Applied_toast_says_already_when_nothing_changed()
     {
@@ -233,6 +270,7 @@ public class StatusFormatterTests
         Assert.Equal("✓ Config reloaded", reload.Toast);
         Assert.Equal("✓ Reload Config: reloaded C:\\ProgramData\\msi-oxide-ec\\config.toml", reload.Log);
         Assert.Equal("✓ Reload Config: configuration reloaded", StatusFormatter.Describe("Reload Config", new ConfigReloadedResponse(null)).Log);
+        Assert.Equal("✓ Config reloaded (immediate)", StatusFormatter.Describe("Reload Config", new ConfigReloadedResponse(null), EcCatalog.SettleImmediate).Toast);
 
         var (toast, log, ok) = StatusFormatter.Describe("Charge limit 40%", new ErrorResponse(new ProtocolError { Code = ErrorCodes.InvalidArgument, Message = "40 is outside 50..=100" }));
         Assert.False(ok);
