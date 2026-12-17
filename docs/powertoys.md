@@ -235,7 +235,7 @@ hotkeys work from any app without a UAC prompt.
 | `Ctrl + Alt + Shift + 6` | `charge-limit 60` | Charge limit 60 % |
 | `Ctrl + Alt + Shift + 7` | `charge-limit 78` | Charge limit 78 % |
 | `Ctrl + Alt + Shift + 0` | `charge-limit 100` | Charge limit 100 % |
-| `Ctrl + Alt + Shift + T` | `charge-limit top-up --revert 60` | Charge to 100 % once, then back to 60 % |
+| `Ctrl + Alt + Shift + T` | `charge-limit top-up --revert 60` | Charge to 100 % once (or pass e.g. `top-up 75`), then back to 60 % |
 | `Ctrl + Alt + Shift + K` | `kbd off` | Keyboard backlight off |
 | `Ctrl + Alt + Shift + L` | `kbd high` | Keyboard backlight high |
 

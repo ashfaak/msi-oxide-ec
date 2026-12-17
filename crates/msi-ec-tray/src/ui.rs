@@ -243,6 +243,7 @@ pub struct TrayApp {
     uncapped_apps_text: String,
     rules_feedback: Option<String>,
     charge_limit_input: u8,
+    top_up_target_input: u8,
     override_choice: OverrideChoice,
     start_at_login: bool,
     hide_after_first_frame: bool,
@@ -287,6 +288,7 @@ impl TrayApp {
             uncapped_apps_text,
             rules_feedback: None,
             charge_limit_input: 80,
+            top_up_target_input: 100,
             override_choice: OverrideChoice::Indefinite,
             start_at_login: crate::startup::is_startup_enabled(),
             hide_after_first_frame: start_minimized,
@@ -583,11 +585,21 @@ impl TrayApp {
                         if ui.small_button("Cancel Top-Up").clicked() {
                             self.send_command(Request::CancelTopUp, "Cancel Top-Up");
                         }
-                    } else if ui.small_button("Top-Up 100%").clicked() {
-                        self.send_command(
-                            Request::StartTopUp { revert_pct: None },
-                            "Start Top-Up",
+                    } else {
+                        ui.add(
+                            egui::DragValue::new(&mut self.top_up_target_input)
+                                .range(50..=100)
+                                .suffix("%"),
                         );
+                        if ui.small_button("Top-Up").clicked() {
+                            self.send_command(
+                                Request::StartTopUp {
+                                    target_pct: Some(self.top_up_target_input),
+                                    revert_pct: None,
+                                },
+                                "Start Top-Up",
+                            );
+                        }
                     }
                 });
                 ui.label(
@@ -1243,6 +1255,7 @@ mod tests {
             last_receipt: None,
             top_up_active: false,
             top_up_revert_pct: None,
+            top_up_target_pct: None,
         }
     }
 

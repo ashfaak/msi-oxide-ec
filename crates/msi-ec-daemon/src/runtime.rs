@@ -260,6 +260,8 @@ struct State {
     top_up_active: bool,
     /// Limit restored when the top-up ends.
     top_up_revert_pct: Option<u8>,
+    /// Target charge limit (%) for an active top-up.
+    top_up_target_pct: Option<u8>,
     /// An `MSI_Event` fired: on the next tick, adopt hardware-key changes
     /// (Cooler Boost, keyboard backlight, Win/Fn swap) instead of undoing them.
     hotkey_pending: bool,
@@ -410,11 +412,24 @@ impl<B: EcBackend> Shared<B> {
         if !st.top_up_active {
             return;
         }
-        let complete = st.engine.config().top_up_complete_pct;
+        let target = st.top_up_target_pct.unwrap_or(100);
+        let complete = if target >= 100 {
+            st.engine.config().top_up_complete_pct
+        } else {
+            target
+        };
         let why = if !os.ac_online {
             "AC unplugged".to_owned()
         } else if os.battery_pct >= complete {
             format!("battery reached {}% (>= {complete}%)", os.battery_pct)
+        } else if target < 100
+            && os.battery_pct >= target.saturating_sub(1)
+            && os.charge_rate_mw <= 0
+        {
+            format!(
+                "battery settled at {}% near {target}% target",
+                os.battery_pct
+            )
         } else {
             return;
         };
@@ -425,6 +440,7 @@ impl<B: EcBackend> Shared<B> {
             Ok(v) => {
                 st.top_up_active = false;
                 st.top_up_revert_pct = None;
+                st.top_up_target_pct = None;
                 st.expected.charge_limit_pct = Some(revert);
                 let note = format!("top-up finished ({why}): charge limit restored to {revert}%");
                 info!("{note}");
@@ -688,6 +704,7 @@ impl<B: EcBackend> Shared<B> {
             last_receipt: st.last_receipt.clone(),
             top_up_active: st.top_up_active,
             top_up_revert_pct: st.top_up_revert_pct.filter(|_| st.top_up_active),
+            top_up_target_pct: st.top_up_target_pct.filter(|_| st.top_up_active),
         })
     }
 
@@ -754,6 +771,7 @@ impl<B: EcBackend> Shared<B> {
                     }
                 }
                 st.top_up_revert_pct = None;
+                st.top_up_target_pct = None;
                 st.expected.charge_limit_pct = Some(percent);
                 self.preference_applied(&mut st, v, note)
             }
@@ -764,15 +782,29 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
-    fn start_top_up(&self, explicit: Option<u8>) -> Response {
-        info!(revert = ?explicit, "IPC: start_top_up");
+    fn start_top_up(&self, target_opt: Option<u8>, explicit: Option<u8>) -> Response {
+        info!(target = ?target_opt, revert = ?explicit, "IPC: start_top_up");
         let Some(cl) = self.controller.board().charge_limit else {
             return ec_error_response(&EcError::Unsupported("charge limit"));
+        };
+        let target = match target_opt {
+            Some(p) if !cl.contains(p) => {
+                return ec_error_response(&EcError::InvalidArgument(format!(
+                    "top-up target {p}% outside {}..={}%",
+                    cl.min_pct, cl.max_pct
+                )));
+            }
+            Some(p) => p,
+            None => cl.max_pct,
         };
         let mut st = self.lock_state();
         let os = st.sensors.sample();
         st.last_os = os;
-        let complete = st.engine.config().top_up_complete_pct;
+        let complete = if target >= cl.max_pct {
+            st.engine.config().top_up_complete_pct
+        } else {
+            target
+        };
         if !os.ac_online {
             return Response::error(
                 error_codes::PRECONDITION_FAILED,
@@ -783,7 +815,7 @@ impl<B: EcBackend> Shared<B> {
             return Response::error(
                 error_codes::PRECONDITION_FAILED,
                 format!(
-                    "battery already at {}% (top_up_complete_pct = {complete}%)",
+                    "battery already at {}% (target = {complete}%)",
                     os.battery_pct
                 ),
             );
@@ -796,23 +828,27 @@ impl<B: EcBackend> Shared<B> {
                 )));
             }
             Some(p) => p,
-            // Restarting a running top-up keeps its original revert target
-            // (the EC already reads 100% by now).
+            // Restarting a running top-up keeps its original revert target.
             None if st.top_up_active && st.top_up_revert_pct.is_some() => {
                 st.top_up_revert_pct.unwrap_or(DEFAULT_TOP_UP_REVERT_PCT)
             }
             None => match self.controller.read_charge_limit() {
-                Ok(Some(cur)) if cur < 100 => cur,
+                Ok(Some(cur)) if cur < target => cur,
                 Ok(_) | Err(EcError::UnknownRegisterValue { .. }) => Self::fallback_revert_pct(&st),
                 Err(e) => return ec_error_response(&e),
             },
         };
         let revert = revert.clamp(cl.min_pct, cl.max_pct);
-        let target = cl.max_pct;
+        if target <= revert {
+            return ec_error_response(&EcError::InvalidArgument(format!(
+                "top-up target {target}% must be greater than revert limit {revert}%"
+            )));
+        }
         match self.controller.set_charge_limit(target) {
             Ok(v) => {
                 st.top_up_active = true;
                 st.top_up_revert_pct = Some(revert);
+                st.top_up_target_pct = Some(target);
                 st.expected.charge_limit_pct = Some(target);
                 let note = format!(
                     "top-up started: charge limit {target}%; auto-reverts to {revert}% \
@@ -843,6 +879,7 @@ impl<B: EcBackend> Shared<B> {
             Ok(v) => {
                 st.top_up_active = false;
                 st.top_up_revert_pct = None;
+                st.top_up_target_pct = None;
                 st.expected.charge_limit_pct = Some(revert);
                 self.preference_applied(
                     &mut st,
@@ -944,7 +981,10 @@ impl<B: EcBackend> Shared<B> {
             }
             Request::ReloadConfig => self.reload_config(),
             Request::SetChargeLimit { percent } => self.set_charge_limit(percent),
-            Request::StartTopUp { revert_pct } => self.start_top_up(revert_pct),
+            Request::StartTopUp {
+                target_pct,
+                revert_pct,
+            } => self.start_top_up(target_pct, revert_pct),
             Request::CancelTopUp => self.cancel_top_up(),
             Request::SetKeyboardBacklight { level } => {
                 info!(level, "IPC: set_keyboard_backlight");
@@ -1166,6 +1206,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 force_reapply: false,
                 top_up_active: false,
                 top_up_revert_pct: None,
+                top_up_target_pct: None,
                 hotkey_pending: false,
                 preview_curve: None,
                 os_power: if cfg!(test) {
@@ -1626,7 +1667,10 @@ mod tests {
         let (rt, _) = start_with_sensors("topup-full", sensors.clone(), None);
         let m = Arc::clone(rt.controller().backend());
 
-        let r = applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        let r = applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: None,
+        }));
         assert!(r.verified);
         assert_eq!(r.operations[0].expected, 0x80 + 100);
         let note = r.note.unwrap();
@@ -1637,7 +1681,10 @@ mod tests {
         assert_eq!(s.telemetry.charge_limit_pct, Some(100));
 
         // Restarting keeps the original revert target (EC now reads 100%).
-        applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: None,
+        }));
         assert_eq!(status_of(&rt).top_up_revert_pct, Some(60));
 
         sensors.set(|o| o.battery_pct = 98);
@@ -1664,7 +1711,10 @@ mod tests {
         let m = Arc::clone(rt.controller().backend());
 
         // Explicit revert target.
-        applied(rt.handle_request(Request::StartTopUp { revert_pct: Some(80) }));
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: Some(80),
+        }));
         assert_eq!(status_of(&rt).top_up_revert_pct, Some(80));
         sensors.set(|o| o.ac_online = false);
         // PowerStatusChanged wakes the ticker; run its tick synchronously here.
@@ -1674,16 +1724,28 @@ mod tests {
 
         // Starting on battery is refused without writing.
         let writes = m.write_log().len();
-        assert_eq!(error_code(rt.handle_request(Request::StartTopUp { revert_pct: None })), error_codes::PRECONDITION_FAILED);
+        assert_eq!(
+            error_code(rt.handle_request(Request::StartTopUp {
+                target_pct: None,
+                revert_pct: None,
+            })),
+            error_codes::PRECONDITION_FAILED
+        );
         assert_eq!(m.write_log().len(), writes);
         sensors.set(|o| o.ac_online = true);
         assert_eq!(
-            error_code(rt.handle_request(Request::StartTopUp { revert_pct: Some(30) })),
+            error_code(rt.handle_request(Request::StartTopUp {
+                target_pct: None,
+                revert_pct: Some(30),
+            })),
             error_codes::INVALID_ARGUMENT
         );
 
         // Current EC limit (80) is the revert target when none is given.
-        applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: None,
+        }));
         assert_eq!(status_of(&rt).top_up_revert_pct, Some(80));
         let r = applied(rt.handle_request(Request::CancelTopUp));
         assert!(r.note.unwrap().contains("restored to 80%"));
@@ -1694,7 +1756,10 @@ mod tests {
 
         // EC already at 100%: falls back to default_charge_limit_pct.
         m.poke(0xD7, 0x80 + 100);
-        applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: None,
+        }));
         assert_eq!(status_of(&rt).top_up_revert_pct, Some(70));
         // An explicit set_charge_limit cancels the top-up.
         let r = applied(rt.handle_request(Request::SetChargeLimit { percent: 90 }));
@@ -1710,7 +1775,10 @@ mod tests {
         let sensors = SharedSensors::default();
         sensors.set(|o| o.battery_pct = 50);
         let (rt, _) = start_with_sensors("topup-standby", sensors.clone(), None);
-        applied(rt.handle_request(Request::StartTopUp { revert_pct: Some(75) }));
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: Some(75),
+        }));
         rt.notify(PresenceEvent::DisplayOn(false));
         {
             let mut st = rt.shared.lock_state();
@@ -1722,6 +1790,69 @@ mod tests {
             assert!(!st.top_up_active);
         }
         assert_eq!(rt.controller().backend().peek(0xD7), 0x80 + 75);
+    }
+
+    #[test]
+    fn custom_target_top_up_and_early_settle() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| {
+            o.battery_pct = 50;
+            o.charge_rate_mw = 15_000;
+        });
+        let (rt, _) = start_with_sensors("topup-custom", sensors.clone(), None);
+        let m = Arc::clone(rt.controller().backend());
+
+        // Validation: target <= revert and already-at-target are rejected.
+        assert_eq!(
+            error_code(rt.handle_request(Request::StartTopUp {
+                target_pct: Some(60),
+                revert_pct: Some(60),
+            })),
+            error_codes::INVALID_ARGUMENT
+        );
+        sensors.set(|o| o.battery_pct = 75);
+        assert_eq!(
+            error_code(rt.handle_request(Request::StartTopUp {
+                target_pct: Some(75),
+                revert_pct: None,
+            })),
+            error_codes::PRECONDITION_FAILED
+        );
+
+        // Charge to 75%, auto-revert to 60%.
+        sensors.set(|o| o.battery_pct = 50);
+        let r = applied(rt.handle_request(Request::StartTopUp {
+            target_pct: Some(75),
+            revert_pct: None,
+        }));
+        assert_eq!(m.peek(0xD7), 0x80 + 75);
+        assert!(r.note.unwrap().contains("charge limit 75%"));
+        let s = status_of(&rt);
+        assert_eq!(s.top_up_target_pct, Some(75));
+        assert_eq!(s.top_up_revert_pct, Some(60));
+
+        sensors.set(|o| o.battery_pct = 75);
+        tick(&rt);
+        assert_eq!(m.peek(0xD7), 0x80 + 60);
+        assert!(!status_of(&rt).top_up_active);
+        assert_eq!(status_of(&rt).top_up_target_pct, None);
+
+        // Early settle: EC stops 1% shy (74%) with 0 mW charge rate.
+        sensors.set(|o| {
+            o.battery_pct = 50;
+            o.charge_rate_mw = 12_000;
+        });
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: Some(75),
+            revert_pct: None,
+        }));
+        sensors.set(|o| {
+            o.battery_pct = 74;
+            o.charge_rate_mw = 0;
+        });
+        tick(&rt);
+        assert_eq!(m.peek(0xD7), 0x80 + 60);
+        assert!(!status_of(&rt).top_up_active);
     }
 
     #[test]

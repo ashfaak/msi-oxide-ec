@@ -514,5 +514,18 @@ fn doctor_and_record_against_mock_daemon() {
     assert!(parsed.get("cpu_temp_c").is_some());
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // Custom target top-up: 95% (mock battery is at 90%) then revert to 60%.
+    msi_ec(&pipe, &["charge-limit", "60"]).ok();
+    msi_ec(&pipe, &["charge-limit", "top-up", "95"])
+        .ok()
+        .has("Charge limit top-up -> 95%");
+    let st_top = status(&pipe);
+    assert!(st_top.top_up_active);
+    assert_eq!(st_top.top_up_target_pct, Some(95));
+    assert_eq!(st_top.top_up_revert_pct, Some(60));
+    assert_eq!(st_top.telemetry.charge_limit_pct, Some(95));
+    msi_ec(&pipe, &["charge-limit", "cancel-top-up"]).ok();
+
     rt.shutdown();
 }

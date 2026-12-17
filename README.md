@@ -65,7 +65,7 @@ msi-ec budget uncapped --until-idle    # Allow max cooling until load drops
 msi-ec boost toggle                    # Toggle Cooler Boost
 msi-ec mode auto                       # Return to Auto-Mode immediately
 msi-ec charge-limit 60                 # Set battery charge cap (50-100%)
-msi-ec charge-limit top-up             # Top up to 100% once, then auto-revert
+msi-ec charge-limit top-up [50..100]   # Top up to target (default 100%) once, then auto-revert
 msi-ec kbd low                         # Keyboard backlight (off | low | med | high | 0..3)
 msi-ec fn-swap toggle                  # Swap Win and Fn keys
 msi-ec reload                          # Hot-reload config.toml without restarting service

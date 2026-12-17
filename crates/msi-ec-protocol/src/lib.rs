@@ -240,6 +240,9 @@ pub struct StatusSnapshot {
     /// Charge limit restored when the top-up completes or AC is unplugged.
     #[serde(default)]
     pub top_up_revert_pct: Option<u8>,
+    /// Target charge limit (%) for an active top-up (`None` implies 100%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_up_target_pct: Option<u8>,
 }
 
 /// Machine-readable error returned in [`Response::Error`].
@@ -327,9 +330,11 @@ pub enum Request {
     ReloadConfig,
     /// Persistently set the battery charge limit (cancels any top-up).
     SetChargeLimit { percent: u8 },
-    /// Charge to 100% once, then restore `revert_pct` (or the current limit)
-    /// when the battery is full or AC is unplugged.
+    /// Charge to `target_pct` (default `100%`) once, then restore `revert_pct`
+    /// (or the current limit) when reached or when AC is unplugged.
     StartTopUp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_pct: Option<u8>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revert_pct: Option<u8>,
     },
@@ -479,6 +484,7 @@ mod tests {
             last_receipt: Some(sample_receipt()),
             top_up_active: true,
             top_up_revert_pct: Some(60),
+            top_up_target_pct: Some(100),
         }
     }
 
@@ -617,6 +623,7 @@ mod tests {
         minimal.last_receipt = None;
         minimal.top_up_active = false;
         minimal.top_up_revert_pct = None;
+        minimal.top_up_target_pct = None;
         minimal.telemetry.charge_limit_pct = None;
         minimal.telemetry.keyboard_backlight = None;
         minimal.telemetry.fn_swapped = None;
@@ -687,9 +694,13 @@ mod tests {
             }),
             Request::ReloadConfig,
             Request::SetChargeLimit { percent: 60 },
-            Request::StartTopUp { revert_pct: None },
             Request::StartTopUp {
-                revert_pct: Some(80),
+                target_pct: None,
+                revert_pct: None,
+            },
+            Request::StartTopUp {
+                target_pct: Some(75),
+                revert_pct: Some(60),
             },
             Request::CancelTopUp,
             Request::SetKeyboardBacklight { level: 3 },
@@ -836,14 +847,32 @@ mod tests {
                 json!({"type": "set_charge_limit", "percent": 80}),
             ),
             (
-                Request::StartTopUp { revert_pct: None },
+                Request::StartTopUp {
+                    target_pct: None,
+                    revert_pct: None,
+                },
                 json!({"type": "start_top_up"}),
             ),
             (
                 Request::StartTopUp {
+                    target_pct: Some(75),
+                    revert_pct: None,
+                },
+                json!({"type": "start_top_up", "target_pct": 75}),
+            ),
+            (
+                Request::StartTopUp {
+                    target_pct: None,
                     revert_pct: Some(60),
                 },
                 json!({"type": "start_top_up", "revert_pct": 60}),
+            ),
+            (
+                Request::StartTopUp {
+                    target_pct: Some(75),
+                    revert_pct: Some(60),
+                },
+                json!({"type": "start_top_up", "target_pct": 75, "revert_pct": 60}),
             ),
             (Request::CancelTopUp, json!({"type": "cancel_top_up"})),
             (

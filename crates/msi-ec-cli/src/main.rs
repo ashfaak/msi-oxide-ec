@@ -83,13 +83,15 @@ enum Command {
     /// Re-read the daemon's config.toml and apply it (rejected files leave
     /// the running config untouched).
     Reload,
-    /// Set the battery charge limit (50..100), or charge to 100% once.
+    /// Set the battery charge limit (50..100), or charge to a target once (default 100%).
     #[command(name = "charge-limit")]
     ChargeLimit {
-        /// A percentage (50..100), `top-up` (charge to 100% once, then
-        /// revert), or `cancel-top-up`.
+        /// A percentage (50..100), `top-up` (charge once then revert), or `cancel-top-up`.
         #[arg(value_name = "50..100|top-up|cancel-top-up", value_parser = parse_charge_arg)]
         value: ChargeArg,
+        /// With `top-up`: target percentage to charge to once (default: 100).
+        #[arg(value_name = "50..100", value_parser = parse_charge_pct)]
+        target: Option<u8>,
         /// With `top-up`: the limit to restore afterwards (default: the
         /// current limit, else the daemon's default_charge_limit_pct, else 60).
         #[arg(long, value_name = "50..100", value_parser = parse_charge_pct)]
@@ -407,20 +409,33 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
             SwitchArg::On | SwitchArg::Off => Ok(boost_plan(state == SwitchArg::On, duration, None)),
         },
         Command::Reload => single(Request::ReloadConfig, "config reloaded".into()),
-        Command::ChargeLimit { value, revert } => match (value, revert) {
-            (ChargeArg::TopUp, revert) => single(
-                Request::StartTopUp { revert_pct: revert },
-                match revert {
-                    Some(r) => format!("Charge limit top-up -> 100% (then {r}%)"),
-                    None => "Charge limit top-up -> 100%".into(),
-                },
-            ),
-            (_, Some(_)) => Err("--revert only applies to `charge-limit top-up`".into()),
-            (ChargeArg::Percent(p), None) => single(
+        Command::ChargeLimit {
+            value,
+            target,
+            revert,
+        } => match (value, target, revert) {
+            (ChargeArg::TopUp, target, revert) => {
+                let t = target.unwrap_or(100);
+                single(
+                    Request::StartTopUp {
+                        target_pct: target,
+                        revert_pct: revert,
+                    },
+                    match revert {
+                        Some(r) => format!("Charge limit top-up -> {t}% (then {r}%)"),
+                        None => format!("Charge limit top-up -> {t}%"),
+                    },
+                )
+            }
+            (_, Some(_), _) => Err("target percentage only applies to `charge-limit top-up`".into()),
+            (_, None, Some(_)) => Err("--revert only applies to `charge-limit top-up`".into()),
+            (ChargeArg::Percent(p), None, None) => single(
                 Request::SetChargeLimit { percent: p },
                 format!("Charge limit -> {p}%"),
             ),
-            (ChargeArg::CancelTopUp, None) => single(Request::CancelTopUp, "Charge limit top-up cancelled".into()),
+            (ChargeArg::CancelTopUp, None, None) => {
+                single(Request::CancelTopUp, "Charge limit top-up cancelled".into())
+            }
         },
         Command::Kbd { level } => single(
             Request::SetKeyboardBacklight { level },
@@ -978,14 +993,41 @@ mod tests {
         assert_eq!(request_of(&["charge-limit", "80"]), Request::SetChargeLimit { percent: 80 });
         assert_eq!(request_of(&["charge-limit", "50"]), Request::SetChargeLimit { percent: 50 });
         assert_eq!(request_of(&["charge-limit", "100%"]), Request::SetChargeLimit { percent: 100 });
-        assert_eq!(request_of(&["charge-limit", "top-up"]), Request::StartTopUp { revert_pct: None });
+        assert_eq!(
+            request_of(&["charge-limit", "top-up"]),
+            Request::StartTopUp {
+                target_pct: None,
+                revert_pct: None
+            }
+        );
+        assert_eq!(
+            request_of(&["charge-limit", "top-up", "75"]),
+            Request::StartTopUp {
+                target_pct: Some(75),
+                revert_pct: None
+            }
+        );
+        assert_eq!(
+            request_of(&["charge-limit", "top-up", "75", "--revert", "60"]),
+            Request::StartTopUp {
+                target_pct: Some(75),
+                revert_pct: Some(60)
+            }
+        );
         assert_eq!(
             request_of(&["charge-limit", "top-up", "--revert", "70"]),
-            Request::StartTopUp { revert_pct: Some(70) }
+            Request::StartTopUp {
+                target_pct: None,
+                revert_pct: Some(70)
+            }
         );
         assert_eq!(request_of(&["charge-limit", "cancel-top-up"]), Request::CancelTopUp);
         match plan_of(&["charge-limit", "top-up", "--revert", "60"]) {
             Plan::Single { label, .. } => assert_eq!(label, "Charge limit top-up -> 100% (then 60%)"),
+            other => panic!("{other:?}"),
+        }
+        match plan_of(&["charge-limit", "top-up", "75", "--revert", "60"]) {
+            Plan::Single { label, .. } => assert_eq!(label, "Charge limit top-up -> 75% (then 60%)"),
             other => panic!("{other:?}"),
         }
         for (arg, level) in [
@@ -1034,6 +1076,8 @@ mod tests {
         assert!(plan(&c.command).unwrap_err().contains("--revert"));
         let c = parse(&["charge-limit", "cancel-top-up", "--revert", "60"]).unwrap();
         assert!(plan(&c.command).is_err());
+        let c = parse(&["charge-limit", "80", "75"]).unwrap();
+        assert!(plan(&c.command).unwrap_err().contains("top-up"));
     }
 
     #[test]
@@ -1053,7 +1097,10 @@ mod tests {
         let empty = Response::Applied(msi_ec_protocol::VerificationReceipt::from_operations(vec![]));
         for req in [
             Request::SetChargeLimit { percent: 60 },
-            Request::StartTopUp { revert_pct: None },
+            Request::StartTopUp {
+                target_pct: None,
+                revert_pct: None,
+            },
             Request::CancelTopUp,
             Request::SetKeyboardBacklight { level: 1 },
             Request::SetFnSwap { swapped: true },

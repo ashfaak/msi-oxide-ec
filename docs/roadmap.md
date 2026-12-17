@@ -13,7 +13,7 @@
 ## Phase B — Expanded EC Hardware Features *(Native `MSI_ACPI`)*
 
 ### Confirmed on `MS-14C4` (`Prestige 14Evo A11M`)
-- [x] **Battery Charge Limit (`0xD7`, `0x80 + %`):** `msi-ec charge-limit <50..100>`, `top-up` (one-shot 100% → auto-revert when full or unplugged), and `cancel-top-up`.
+- [x] **Battery Charge Limit (`0xD7`, `0x80 + %`):** `msi-ec charge-limit <50..100>`, `top-up [50..100]` (one-shot charge to target, default 100% → auto-revert when reached or unplugged), and `cancel-top-up`.
 - [x] **Keyboard Backlight (`0xD3`, `0x80..0x83`):** `msi-ec kbd <off|low|med|high|0..3>` with verified read-back *(optional auto-dim on low battery/lid-closed queued)*.
 - [x] **Win / Fn Key Swap (`0xE8`, bit 4):** `msi-ec fn-swap <on|off|toggle>` with verified RMW bit preservation.
 - [x] **Hardware Fn-Key Event Listener (`root\WMI` → `MSI_Event`):**

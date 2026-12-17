@@ -70,10 +70,16 @@ fn charge_limit_line(s: &StatusSnapshot) -> String {
         Some(p) => format!("{p}%"),
         None => "n/a".into(),
     };
-    match (s.top_up_active, s.top_up_revert_pct) {
-        (true, Some(r)) => format!("{base}  (top-up -> {r}%)"),
-        (true, None) => format!("{base}  (top-up)"),
-        (false, _) => base,
+    if !s.top_up_active {
+        return base;
+    }
+    let target_tag = match s.top_up_target_pct {
+        Some(t) if t < 100 => format!(" {t}%"),
+        _ => String::new(),
+    };
+    match s.top_up_revert_pct {
+        Some(r) => format!("{base}  (top-up{target_tag} -> {r}%)"),
+        None => format!("{base}  (top-up{target_tag})"),
     }
 }
 
@@ -265,6 +271,7 @@ mod tests {
             last_receipt: Some(VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1)])),
             top_up_active: true,
             top_up_revert_pct: Some(60),
+            top_up_target_pct: Some(100),
         }
     }
 

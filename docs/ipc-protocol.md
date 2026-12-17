@@ -133,13 +133,15 @@ a value the profile cannot decode, or when the daemon predates Phase 6.
   "reason": "idle, quiet budget",
   "last_receipt": { "...": "VerificationReceipt or null" },
   "top_up_active": true,
-  "top_up_revert_pct": 60
+  "top_up_revert_pct": 60,
+  "top_up_target_pct": 100
 }
 ```
 
 `blend_t` runs from 0.0 (quiet target) to 1.0 (performance target).
-`top_up_active` (default `false`) and `top_up_revert_pct` (default `null`)
-describe a running `start_top_up`; both are optional for older daemons.
+`top_up_active` (default `false`), `top_up_revert_pct` (default `null`), and
+`top_up_target_pct` (default `null`, meaning 100 %) describe a running
+`start_top_up`; all three are optional for older daemons.
 
 ### `ProtocolError`
 
@@ -176,7 +178,7 @@ Clients should treat unknown codes as generic errors.
 | `push_context_hint`  | `{"type":"push_context_hint","source":"session-agent","budget_override":"quiet","ttl_secs":900}` | `hint_accepted` |
 | `reload_config`      | `{"type":"reload_config"}`                                              | `config_reloaded` |
 | `set_charge_limit`   | `{"type":"set_charge_limit","percent":80}`                              | `applied`        |
-| `start_top_up`       | `{"type":"start_top_up","revert_pct":60}` (`revert_pct` optional)       | `applied`        |
+| `start_top_up`       | `{"type":"start_top_up","target_pct":75,"revert_pct":60}` (`target_pct`, `revert_pct` optional) | `applied`        |
 | `cancel_top_up`      | `{"type":"cancel_top_up"}`                                              | `applied`        |
 | `set_keyboard_backlight` | `{"type":"set_keyboard_backlight","level":2}`                       | `applied`        |
 | `set_fn_swap`        | `{"type":"set_fn_swap","swapped":true}`                                 | `applied`        |
@@ -209,26 +211,29 @@ the EC keeps them across reboots.
 
 ### Top-up
 
-`start_top_up` raises the charge limit to `max_pct` (100 %) for a single full
-charge. The daemon picks the limit to restore in this order:
+`start_top_up` raises the charge limit to `target_pct` (default `max_pct`, 100 %)
+for a single charge. `target_pct` must be within `min_pct..=max_pct` and strictly
+greater than the revert limit. The daemon picks the limit to restore in this order:
 
 1. `revert_pct` from the request (must be within `min_pct..=max_pct`).
 2. If a top-up is already running, its existing revert target.
-3. The EC's current limit, if it is below 100 %.
+3. The EC's current limit, if it is below `target_pct`.
 4. `default_charge_limit_pct` from `config.toml`, or 60 % if that is unset.
 
 The daemon checks on every policy tick, and on every power-status change
-(including during standby). When the battery reaches `top_up_complete_pct`
-(default 99) or AC is unplugged, it writes the revert limit back and clears
-`top_up_active`. If that write fails, the top-up stays active and the next
+(including during standby). When AC is unplugged, when the battery reaches the
+completion threshold (`top_up_complete_pct`, default 99 %, for 100 % targets;
+`target_pct` for custom targets), or when a custom target `< 100 %` settles 1 %
+below target with `charge_rate_mw <= 0`, it writes the revert limit back and
+clears `top_up_active`. If that write fails, the top-up stays active and the next
 tick retries.
 
 `start_top_up` answers `precondition_failed` without writing when the laptop
-is on battery, or when the battery is already at or above
-`top_up_complete_pct`. `cancel_top_up` restores the revert limit
+is on battery, or when the battery is already at or above the completion
+threshold. `cancel_top_up` restores the revert limit
 immediately. If no top-up is running it answers `applied` with no
 operations. Top-up state lives in daemon memory only: if the daemon stops
-mid-top-up, the EC keeps the 100 % limit.
+mid-top-up, the EC keeps the raised limit.
 
 ### `reload_config`
 

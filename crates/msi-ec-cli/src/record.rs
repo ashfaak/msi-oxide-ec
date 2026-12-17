@@ -300,6 +300,7 @@ mod tests {
             last_receipt: None,
             top_up_active: false,
             top_up_revert_pct: None,
+            top_up_target_pct: None,
         };
         TelemetryRow::from_status(1_700_000_000, &st)
     }
