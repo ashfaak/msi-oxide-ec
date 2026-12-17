@@ -1,82 +1,67 @@
 # msi-oxide-ec
 
-A clean-room, driver-free Rust Windows Service and zero-admin CLI for MSI laptop Embedded Controller (EC) fan curves, Shift performance modes, Cooler Boost, and presence-aware Auto-Mode — communicating over MSI's native `root\WMI` → `MSI_ACPI` interface with **no WinRing0** and **no bloated vendor suites**.
+A Rust Windows service and non-admin CLI for MSI laptop fan curves, Shift performance modes, Cooler Boost, battery charge limits, keyboard backlight, and Win/Fn key swap. It talks to MSI's `root\WMI` (`MSI_ACPI`) interface directly, without WinRing0 or MSI Center.
 
-Dual-licensed under **MIT OR Apache-2.0**.
+Dual-licensed under MIT or Apache-2.0.
 
----
+## Why it exists
 
-## Why `msi-oxide-ec`?
+- **No WinRing0:** Uses Windows' built-in `root\WMI` → `MSI_ACPI` (`Package_32`) bridge over COM, so there is no vulnerable kernel driver to trigger Defender.
+- **No UAC prompts:** The `LocalSystem` service (`msi-oxide-ec`) owns the WMI handle and exposes `\\.\pipe\msi-oxide-ec` locally (`PIPE_REJECT_REMOTE_CLIENTS`). Non-admin clients get read and `FILE_WRITE_DATA` access only (no `FILE_CREATE_PIPE_INSTANCE`).
+- **Read-back verification:** Every register write reads before, writes, settles, and reads back (retrying once on mismatch), using read-modify-write for bitfields (`0x98`, `0xE8`).
+- **Small footprint:** About 6.5 MB private RAM and near-zero idle CPU.
 
-- **Zero WinRing0:** Uses Windows' built-in ACPI-WMI bridge (`root\WMI` → `MSI_ACPI` `Package_32`) via native COM — no vulnerable kernel drivers and no Windows Defender headaches.
-- **Zero UAC for daily use:** The `LocalSystem` Windows Service (`msi-oxide-ec`) owns the WMI/EC connection and exposes a hardened Named Pipe (`\\.\pipe\msi-oxide-ec`) with `PIPE_REJECT_REMOTE_CLIENTS` and an explicit DACL (`SYSTEM`, `Administrators`, and `OW` full control; Interactive/Authenticated users get `GENERIC_READ | FILE_WRITE_DATA` only — no `FILE_CREATE_PIPE_INSTANCE`).
-- **Verified EC writes:** Every register write runs `read_before → write → settle → read_after` (with 1 automatic retry) and strict Read-Modify-Write bit preservation on bitfields (`0x98`), returning a register-level `VerificationReceipt`.
-- **Featherweight footprint:** ~6.5 MB private RAM, ~0% idle CPU.
+## Verified hardware
 
----
+Tested on an **MSI Prestige 14Evo A11M** (`MS-14C4`, EC firmware `14C4EMS1.116`) using [`boards/ms-14c4.toml`](boards/ms-14c4.toml). Other models can be added as TOML board profiles.
 
-## Verified Hardware
+## Workspace layout
 
-- **MSI Prestige 14Evo A11M** (`MS-14C4`, EC firmware `14C4EMS1.116`) — single-fan chassis defined in [`boards/ms-14c4.toml`](boards/ms-14c4.toml).
-- Additional MSI models can be added via declarative TOML board profiles.
-
----
-
-## Workspace Architecture
-
-| Crate | Purpose |
+| Crate | Role |
 |---|---|
-| [`msi-ec-protocol`](crates/msi-ec-protocol) | Newline-delimited JSON IPC contract (`Request`, `Response`, `VerificationReceipt`, `ContextHint`, `OsPowerHint`) |
-| [`msi-ec-core`](crates/msi-ec-core) | `EcBackend` trait, native COM/WMI `MsiAcpiBackend`, `MockEcBackend`, `EcController` write-verify engine, `DaemonConfig`, and deterministic `AutoModeEngine` |
-| [`msi-ec-daemon`](crates/msi-ec-daemon) | `LocalSystem` Windows Service, hardened Named Pipe server, Session-0 `GetSystemTimes` & `BatteryStatus` telemetry, S0ix Modern Standby / lid / display / lock presence tracker |
-| [`msi-ec-cli`](crates/msi-ec-cli) | Zero-admin `msi-ec` CLI (`ping`, `status`, `mode`, `budget`, `boost`, `verify`, `watch`, `hint`, `--json`) |
+| [`msi-ec-protocol`](crates/msi-ec-protocol) | Newline-delimited JSON IPC types (`Request`, `Response`, `VerificationReceipt`, `ContextHint`, `OsPowerHint`) |
+| [`msi-ec-core`](crates/msi-ec-core) | `EcBackend` trait, COM/WMI `MsiAcpiBackend`, `MockEcBackend`, `EcController`, `DaemonConfig`, and `AutoModeEngine` |
+| [`msi-ec-daemon`](crates/msi-ec-daemon) | `LocalSystem` Windows service, Named Pipe server, Session-0 `GetSystemTimes` / `BatteryStatus` telemetry, and S0ix standby/presence tracking |
+| [`msi-ec-cli`](crates/msi-ec-cli) | Non-admin `msi-ec` CLI (`ping`, `status`, `mode`, `budget`, `boost`, `charge-limit`, `kbd`, `fn-swap`, `reload`, `verify`, `watch`, `hint`) |
 
----
+## How Auto-Mode works
 
-## Auto-Mode Overview
+Instead of maintaining five static curves, you set two boundary curves (`quiet_anchor` and `max_anchor`) in `C:\ProgramData\msi-oxide-ec\config.toml`. `AutoModeEngine` blends between them using:
 
-Instead of juggling static curves, you define **two extreme anchors** (`quiet_anchor` and `max_anchor`) in `C:\ProgramData\msi-oxide-ec\config.toml`, and `AutoModeEngine` continuously blends between them with:
+- Asymmetric slew limits and dwell timers so the fan doesn't pulse at idle or step audibly under brief spikes
+- Noise budgets (`quiet`, `balanced`, `uncapped`) that set escalation order (cutting power first under `quiet`, ramping fans first under `uncapped`)
+- Timed overrides (`--for 30m`, `--until-idle`) that revert to automatic control on expiry
+- Bursty vs. sustained `HighPerformance` gating with a clean-window `T_idle` baseline
+- S0ix Modern Standby handover (hands the fan to EC `Auto` and pauses polling when the display turns off) and Bag Guard (caps power when closed, display-off, and on battery, without throttling docked clamshell mode)
 
-- **Asymmetric slew limiting & dwell timers** (eliminates Tiger Lake idle fan pulsing and audible stepping)
-- **Noise budgets (`quiet` | `balanced` | `uncapped`)** that control escalation order (cutting power first under `quiet`, ramping fans first under `uncapped`)
-- **Timed overrides** (`--for 30m`, `--until-idle`) that automatically revert to Auto-Mode
-- **Bursty vs. sustained `HighPerformance` gating** + clean-window `T_idle` thermal baseline bias
-- **S0ix Modern Standby & Bag Guard** (re-applies on display/lid wake; caps power when lid is closed, display is off, and on battery — without throttling docked clamshell mode)
+See [`docs/auto-mode.md`](docs/auto-mode.md) and [`docs/ipc-protocol.md`](docs/ipc-protocol.md) for the full design.
 
-See [`docs/auto-mode.md`](docs/auto-mode.md) and [`docs/ipc-protocol.md`](docs/ipc-protocol.md) for full technical specifications.
+## Build and install
 
----
+You need the Rust MSVC toolchain (`x86_64-pc-windows-msvc`), Visual Studio Build Tools (`VCTools`), and `MSI_ACPI` registered in `root\WMI` (already present if MSI firmware software has been initialized on the laptop).
 
-## Build & Install
-
-### Prerequisites
-- Rust MSVC toolchain (`x86_64-pc-windows-msvc`) + Visual Studio Build Tools (`VCTools`)
-- MSI `MSI_ACPI` WMI class present in `root\WMI` (already present on MSI laptops that have had MSI firmware/software initialized)
-
-### Build & Test
 ```powershell
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace
 ```
 
-### Install Windows Service (Elevated once)
+Install and start the Windows service from an elevated shell once:
+
 ```powershell
 Copy-Item target\release\msi-ec-daemon.exe, target\release\msi-ec.exe "C:\Program Files\msi-oxide-ec\"
 & "C:\Program Files\msi-oxide-ec\msi-ec-daemon.exe" install
 Start-Service msi-oxide-ec
 ```
 
----
-
-## CLI Usage (No Admin Required)
+## CLI usage (no admin required)
 
 ```powershell
 msi-ec status                          # Live telemetry, Auto-Mode state, and last receipt
 msi-ec status --json                   # Machine-readable JSON output
 msi-ec mode silent --for 30m           # Temporary Shift override with read-back verification
 msi-ec budget uncapped --until-idle    # Allow max cooling until load drops
-msi-ec boost toggle                    # Read-Modify-Write toggle on Cooler Boost (0x98 bit 7)
+msi-ec boost toggle                    # Read-modify-write toggle on Cooler Boost (0x98 bit 7)
 msi-ec mode auto                       # Return to Auto-Mode immediately
 msi-ec charge-limit 60                 # Set battery charge cap (50-100%, verified 0xD7)
 msi-ec charge-limit top-up             # Top up to 100% once, then auto-revert to 60%
@@ -87,21 +72,15 @@ msi-ec verify                          # Audit all 25 live EC registers against 
 msi-ec watch                           # Live refreshing terminal view
 ```
 
-### PowerToys
+## PowerToys
 
-A **Command Palette** extension (`Win + Alt + Space` → `MSI`) and zero-UAC **Keyboard Manager**
-hotkeys are documented in [`docs/powertoys.md`](docs/powertoys.md). Source:
-[`extensions/powertoys-cmdpal/`](extensions/powertoys-cmdpal/).
-
----
+A **Command Palette** extension (`Win + Alt + Space` → `Oxide`, exposing `Oxide EC` and `Oxide EC: ...` commands) and zero-UAC **Keyboard Manager** hotkeys are documented in [`docs/powertoys.md`](docs/powertoys.md). Extension source: [`extensions/powertoys-cmdpal/`](extensions/powertoys-cmdpal/).
 
 ## Roadmap
 
-See [`docs/roadmap.md`](docs/roadmap.md) for the full next-phase polish & feature plan, including:
+See [`docs/roadmap.md`](docs/roadmap.md) for the full plan. Next up:
 
-- Service shutdown/startup log polish (`Winmgmt` SCM dependency & Session-0 cleanup)
-- Battery charge threshold (`0xD7`) & keyboard backlight (`0xD3`) controls
-- PowerToys **Command Palette (`CmdPal`)** extension & hotkey integration over `\\.\pipe\msi-oxide-ec`
-- Native Rust tray / GUI curve editor
-- Optional OS power-plan (`PERFEPP` / `PERFBOOSTMODE`) actuator & user-session `ContextHint` agent
-- Additional MSI laptop TOML board profiles
+- `MSI_Event` hotkey listener so physical Fn keys cooperate with the daemon
+- `msi-ec probe` and `msi-ec tune` for onboarding and calibrating other MSI laptop models
+- Native Rust tray/GUI curve editor, `ContextHint` app/mic rules, and optional `OsPowerHint` (`PERFEPP`) actuator
+- `msi-ec doctor` diagnostics, CSV/JSONL telemetry recording, and `winget` / installer packaging
