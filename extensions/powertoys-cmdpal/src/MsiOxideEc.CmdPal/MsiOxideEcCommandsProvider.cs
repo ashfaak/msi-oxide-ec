@@ -4,8 +4,8 @@ using MsiOxideEc.CmdPal.Toolkit;
 namespace MsiOxideEc.CmdPal;
 
 /// <summary>
-/// Command Palette provider: the "MSI Oxide EC" page (with a live status
-/// subtitle) plus direct "MSI EC: …" quick commands for typing and hotkeys.
+/// Command Palette provider: the "Oxide EC" page (with a live status
+/// subtitle) plus direct "Oxide EC: …" quick commands for typing and hotkeys.
 /// </summary>
 public sealed partial class MsiOxideEcCommandsProvider : CommandProvider
 {
@@ -28,14 +28,14 @@ public sealed partial class MsiOxideEcCommandsProvider : CommandProvider
     public MsiOxideEcCommandsProvider(MsiEcService service)
     {
         _service = service;
-        DisplayName = "MSI Oxide EC";
+        DisplayName = "Oxide EC";
         Id = "MsiOxideEc";
         Icon = new IconInfo(EcCatalog.GlyphApp);
 
         _page = new MsiOxideEcPage(service);
         _pageItem = new CommandItem(_page)
         {
-            Title = "MSI Oxide EC",
+            Title = "Oxide EC",
             Subtitle = service.Subtitle,
         };
 

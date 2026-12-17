@@ -28,7 +28,7 @@ internal sealed partial class RefreshStatusCommand : InvokableCommand
     }
 }
 
-/// <summary>The "MSI Oxide EC" list page: live status + every daemon action.</summary>
+/// <summary>The "Oxide EC" list page: live status + every daemon action.</summary>
 public sealed partial class MsiOxideEcPage : ListPage
 {
     private readonly MsiEcService _service;
@@ -42,9 +42,9 @@ public sealed partial class MsiOxideEcPage : ListPage
         _refresh = new RefreshStatusCommand(service);
         Id = EcCatalog.IdPrefix + "Page";
         Name = "Open";
-        Title = "MSI Oxide EC";
+        Title = "Oxide EC";
         Icon = new IconInfo(EcCatalog.GlyphApp);
-        PlaceholderText = "Search MSI EC actions (mode, budget, charge, backlight…)";
+        PlaceholderText = "Search Oxide EC actions (mode, budget, charge, backlight…)";
         ShowDetails = true;
 
         _definitions = [.. EcCatalog.All];
@@ -128,7 +128,7 @@ public sealed partial class MsiOxideEcPage : ListPage
             Tags = [new Tag(status.AutoModeEnabled && status.ActiveOverrideRemainingSecs is null ? "Auto" : "Override")],
             Details = new Details
             {
-                Title = "MSI Oxide EC status",
+                Title = "Oxide EC status",
                 Body = StatusFormatter.Details(status).Replace("\n", "  \n", StringComparison.Ordinal),
             },
         };

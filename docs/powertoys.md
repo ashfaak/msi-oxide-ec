@@ -2,8 +2,8 @@
 
 `msi-oxide-ec` integrates with [PowerToys](https://learn.microsoft.com/windows/powertoys/) in two ways:
 
-1. **Command Palette (CmdPal) extension**: a searchable "MSI Oxide EC" page with a live status
-   line, plus direct `MSI EC: …` commands you can type or bind to hotkeys. Every action shows
+1. **Command Palette (CmdPal) extension**: a searchable "Oxide EC" page with a live status
+   line, plus direct `Oxide EC: …` commands you can type or bind to hotkeys. Every action shows
    the daemon's **verified EC read-back** in a toast.
 2. **Keyboard Manager shortcuts**: global hotkeys that run the zero-admin `msi-ec.exe` CLI in
    a hidden window. No UAC prompt and no extension needed.
@@ -23,16 +23,16 @@ Top-level commands (type `MSI` after opening Command Palette with `Win + Alt + S
 
 | Command | Daemon request |
 |---|---|
-| **MSI Oxide EC** (page; subtitle shows `CPU °C · RPM · Shift · Budget · Charge %`, or `Daemon not running`) | `get_status` |
-| `MSI EC: Auto-Mode` | `set_auto_mode` |
-| `MSI EC: Budget Quiet` | `set_noise_budget` `quiet` (daemon default duration) |
-| `MSI EC: Budget Balanced` | `set_noise_budget` `balanced` (daemon default duration) |
-| `MSI EC: Budget Uncapped (30m)` | `set_noise_budget` `uncapped`, `{"for_secs":1800}` |
-| `MSI EC: Cooler Boost Toggle` | `get_status`, then `set_cooler_boost` with the opposite state |
-| `MSI EC: Charge Limit 60%` / `78%` / `100%` | `set_charge_limit` |
-| `MSI EC: Top-Up Battery Once (100% -> 60%)` | `start_top_up` `revert_pct: 60` |
+| **Oxide EC** (page; subtitle shows `CPU °C · RPM · Shift · Budget · Charge %`, or `Daemon not running`) | `get_status` |
+| `Oxide EC: Auto-Mode` | `set_auto_mode` |
+| `Oxide EC: Budget Quiet` | `set_noise_budget` `quiet` (daemon default duration) |
+| `Oxide EC: Budget Balanced` | `set_noise_budget` `balanced` (daemon default duration) |
+| `Oxide EC: Budget Uncapped (30m)` | `set_noise_budget` `uncapped`, `{"for_secs":1800}` |
+| `Oxide EC: Cooler Boost Toggle` | `get_status`, then `set_cooler_boost` with the opposite state |
+| `Oxide EC: Charge Limit 60%` / `78%` / `100%` | `set_charge_limit` |
+| `Oxide EC: Top-Up Battery Once (100% -> 60%)` | `start_top_up` `revert_pct: 60` |
 
-Inside the **MSI Oxide EC** page:
+Inside the **Oxide EC** page:
 
 * **Status**: live telemetry and policy. The details pane shows firmware, fan mode, battery
   rate, charge limit and top-up, backlight and Win/Fn swap. Press `Enter` (or use the
@@ -55,7 +55,7 @@ Every command shows a toast, for example:
 ✗ Auto-Mode: The msi-oxide-ec daemon is not running (nothing is listening on \\.\pipe\msi-oxide-ec) …
 ```
 
-Page actions keep the palette open so you can chain them. Top-level `MSI EC: …` commands
+Page actions keep the palette open so you can chain them. Top-level `Oxide EC: …` commands
 dismiss the palette and still show the toast.
 
 ### Requirements
@@ -101,11 +101,11 @@ Command Palette can bind any top-level command to a global hotkey or an alias:
 
 1. Open Command Palette settings (PowerToys Settings → Command Palette → *Open Command
    Palette settings*, or the settings command inside the palette).
-2. Go to **Extensions → MSI Oxide EC**. Every top-level command is listed there: the page and
-   each `MSI EC: …` quick command.
+2. Go to **Extensions → Oxide EC**. Every top-level command is listed there: the page and
+   each `Oxide EC: …` quick command.
 3. Select a command and set a **Hotkey** (for example `Win + Ctrl + Q` for
-   **MSI EC: Budget Quiet**) and/or an **Alias**. Aliases such as `ec` → **MSI Oxide EC** or
-   `quiet` → **MSI EC: Budget Quiet** let you jump straight to a command by typing the alias.
+   **Oxide EC: Budget Quiet**) and/or an **Alias**. Aliases such as `ec` → **Oxide EC** or
+   `quiet` → **Oxide EC: Budget Quiet** let you jump straight to a command by typing the alias.
 
 The command IDs are stable (`MsiOxideEc.AutoMode`, `MsiOxideEc.BudgetQuiet`,
 `MsiOxideEc.ChargeLimit60`, …, and `MsiOxideEc.Page` for the page), so bindings survive rebuilds
@@ -217,7 +217,7 @@ it. Use the Command Palette item or `msi-ec fn-swap toggle` from a terminal inst
 
 Hidden shortcuts give no visual feedback. To confirm what happened:
 
-* open the Command Palette **MSI Oxide EC** page. Its status line and the **Current** tags
+* open the Command Palette **Oxide EC** page. Its status line and the **Current** tags
   show the live EC state;
 * or run `msi-ec status` (shows the last verification receipt) or `msi-ec verify`;
 * `msi-ec` exit codes: `0` ok, `1` daemon error or unverified write, `2` usage error,

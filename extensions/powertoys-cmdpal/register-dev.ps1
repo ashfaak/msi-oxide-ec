@@ -98,7 +98,7 @@ Write-Host ''
 Write-Host 'Next steps:'
 Write-Host '  1. Open Command Palette (Win + Alt + Space).'
 Write-Host '  2. Run "Reload" (Reload Command Palette extensions) so it discovers the new provider.'
-Write-Host '  3. Type "MSI" to see "MSI Oxide EC" and the "MSI EC: ..." quick commands.'
+Write-Host '  3. Type "Oxide" to see "Oxide EC" and the "Oxide EC: ..." quick commands.'
 Write-Host ''
 Write-Host "Self-test the pipe without Command Palette:"
 Write-Host "  & '$exe' --self-test-pipe"

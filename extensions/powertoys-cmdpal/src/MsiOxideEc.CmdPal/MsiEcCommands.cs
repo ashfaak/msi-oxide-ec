@@ -264,7 +264,7 @@ public static class EcCatalog
             _ => A("Reload config", Request.ReloadConfig())),
     ];
 
-    /// <summary>Keys of the actions exposed directly as top-level "MSI EC: …" commands.</summary>
+    /// <summary>Keys of the actions exposed directly as top-level "Oxide EC: …" commands.</summary>
     public static IReadOnlyList<string> TopLevelKeys { get; } =
     [
         "AutoMode",
@@ -284,7 +284,7 @@ public static class EcCatalog
 
     public static string PageItemId(string key) => IdPrefix + "Page." + key;
 
-    public static string TopLevelTitle(EcActionDefinition d) => "MSI EC: " + d.Title;
+    public static string TopLevelTitle(EcActionDefinition d) => "Oxide EC: " + d.Title;
 
     private static EcActionDefinition ChargeLimit(byte pct, string subtitle) =>
         new($"ChargeLimit{pct}", $"Charge Limit {pct}%", subtitle, SectionBattery, GlyphBattery,
