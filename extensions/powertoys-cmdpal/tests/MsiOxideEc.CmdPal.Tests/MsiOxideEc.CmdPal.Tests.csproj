@@ -20,6 +20,7 @@
     <Compile Include="..\..\src\MsiOxideEc.CmdPal\ProtocolModels.cs" Link="Linked\ProtocolModels.cs" />
     <Compile Include="..\..\src\MsiOxideEc.CmdPal\MsiEcPipeClient.cs" Link="Linked\MsiEcPipeClient.cs" />
     <Compile Include="..\..\src\MsiOxideEc.CmdPal\StatusFormatter.cs" Link="Linked\StatusFormatter.cs" />
+    <Compile Include="..\..\src\MsiOxideEc.CmdPal\EcCatalog.cs" Link="Linked\EcCatalog.cs" />
   </ItemGroup>
 
   <ItemGroup>

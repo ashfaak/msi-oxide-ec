@@ -44,7 +44,7 @@ public sealed partial class MsiOxideEcPage : ListPage
         Name = "Open";
         Title = "Oxide EC";
         Icon = new IconInfo(EcCatalog.GlyphApp);
-        PlaceholderText = "Search Oxide EC actions (mode, budget, charge, backlight…)";
+        PlaceholderText = "Search Oxide EC actions (fan, noise, profile, charge, backlight…)";
         ShowDetails = true;
 
         _definitions = [.. EcCatalog.All];
@@ -125,7 +125,7 @@ public sealed partial class MsiOxideEcPage : ListPage
             Subtitle = StatusFormatter.PolicyLine(status) + " · Enter to refresh",
             Section = "Status",
             Icon = new IconInfo(EcCatalog.GlyphInfo),
-            Tags = [new Tag(status.AutoModeEnabled && status.ActiveOverrideRemainingSecs is null ? "Auto" : "Override")],
+            Tags = [new Tag(StatusFormatter.IsOverrideActive(status) ? "Override" : "Auto")],
             Details = new Details
             {
                 Title = "Oxide EC status",
@@ -140,6 +140,7 @@ public sealed partial class MsiOxideEcPage : ListPage
         {
             var current = status is not null && _definitions[i].IsCurrent?.Invoke(status) == true;
             _actionItems[i].Tags = current ? [new Tag("Current")] : [];
+            _actionItems[i].Subtitle = _definitions[i].SubtitleFor(status);
         }
     }
 }

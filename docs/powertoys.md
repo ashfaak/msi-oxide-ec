@@ -4,7 +4,7 @@
 
 1. **Command Palette (CmdPal) extension**: a searchable "Oxide EC" page with a live status
    line, plus direct `Oxide EC: …` commands you can type or bind to hotkeys. Every action shows
-   the daemon's **verified EC read-back** in a toast.
+   a short toast confirming the **EC read-back**.
 2. **Keyboard Manager shortcuts**: global hotkeys that run the zero-admin `msi-ec.exe` CLI in
    a hidden window. No UAC prompt and no extension needed.
 
@@ -19,41 +19,53 @@ Source: [`extensions/powertoys-cmdpal/`](../extensions/powertoys-cmdpal/)
 
 ### What you get
 
-Top-level commands (type `MSI` after opening Command Palette with `Win + Alt + Space`):
+Top-level commands (type `Oxide` after opening Command Palette with `Win + Alt + Space`).
+There are 7: the page plus 6 quick commands.
 
 | Command | Daemon request |
 |---|---|
-| **Oxide EC** (page; subtitle shows `CPU °C · RPM · Shift · Budget · Charge %`, or `Daemon not running`) | `get_status` |
-| `Oxide EC: Auto-Mode` | `set_auto_mode` |
-| `Oxide EC: Budget Quiet` | `set_noise_budget` `quiet` (daemon default duration) |
-| `Oxide EC: Budget Balanced` | `set_noise_budget` `balanced` (daemon default duration) |
-| `Oxide EC: Budget Uncapped (30m)` | `set_noise_budget` `uncapped`, `{"for_secs":1800}` |
-| `Oxide EC: Cooler Boost Toggle` | `get_status`, then `set_cooler_boost` with the opposite state |
-| `Oxide EC: Charge Limit 60%` / `78%` / `100%` | `set_charge_limit` |
-| `Oxide EC: Top-Up Battery Once (100% -> 60%)` | `start_top_up` `revert_pct: 60` |
+| **Oxide EC** (page; subtitle shows `CPU 61 °C · 3120 RPM · Profile Balanced · Noise Quiet · Battery 87% (limit 60%)`, or `Daemon not running`) | `get_status` |
+| `Oxide EC: Auto Fan & Power` | `set_auto_mode` (clears fan and profile overrides; charge limit, backlight and keys are left alone) |
+| `Oxide EC: Quiet` | `set_noise_budget` `quiet` (daemon default duration) |
+| `Oxide EC: Balanced` | `set_noise_budget` `balanced` (daemon default duration) |
+| `Oxide EC: Uncapped · 30 min` | `set_noise_budget` `uncapped`, `{"for_secs":1800}` |
+| `Oxide EC: Cooler Boost` | `get_status`, then `set_cooler_boost` with the opposite state |
+| `Oxide EC: Charge to 100% Once` | `start_top_up` with no `revert_pct`: the daemon goes back to whatever charge limit was set before |
 
 Inside the **Oxide EC** page:
 
-* **Status**: live telemetry and policy. The details pane shows firmware, fan mode, battery
-  rate, charge limit and top-up, backlight and Win/Fn swap. Press `Enter` (or use the
-  context menu on any item) to refresh.
-* **Mode & Budget**: Auto-Mode, Quiet, Balanced, Uncapped 30m, Uncapped until idle, Silent,
-  High Performance 30m, Max Battery.
-* **Cooling**: Cooler Boost Toggle.
-* **Battery Charge Limit**: 60 %, 78 %, 100 %, Top-Up Once, Cancel Top-Up.
-* **Keyboard**: Backlight Off / Low / Medium / High, Win/Fn Key Swap Toggle.
-* **Maintenance**: Verify All EC Registers (`verify_state`, read-only), Reload Config.
+* **Status**: live telemetry and policy (`Auto Fan & Power · …` or `Override active (12m left) · …`).
+  The details pane shows firmware, fan mode, battery rate, charge limit and top-up, backlight
+  and Win/Fn swap. Press `Enter` (or use the context menu on any item) to refresh.
+* **Fan & Noise**: Auto Fan & Power, Quiet, Balanced, Uncapped · 30 min, Uncapped until idle,
+  Cooler Boost. The *noise budget* items cap fan noise and let the automatic policy pick
+  everything else.
+* **Force a Profile**: Force Silent profile, Force High Performance · 30 min, Force Max Battery
+  profile. These are manual overrides that bypass the automatic policy (safety limits still apply).
+* **Battery Charge Limit**: Charge Limit 60% / 78% / 100%, Charge to 100% Once, Cancel Top-Up.
+* **Keyboard**: Keyboard Backlight Off / Low / Medium / High, Swap Win/Fn Keys.
+* **Maintenance**: Check EC State (`verify_state`, read-only), Reload Config.
 
-Items that match the current EC state are tagged **Current**.
+Items that match the current EC state are tagged **Current**. Some subtitles show live state:
+Cooler Boost reads `On now · …` / `Off now · …`, Swap Win/Fn Keys reads `Swapped now · …` /
+`Normal now · …`, and Auto Fan & Power reads `Override active · …` while an override is in effect.
 
-Every command shows a toast, for example:
+Every command shows a short toast, for example:
 
 ```
-✓ Charge limit 78%: verified by EC read-back (1 register) · 0xD7: 0xBC → 0xCE ✓
-⚠ Verify EC registers: NOT verified (1 of 25 registers differ) · … · 1 register(s) differ from expected state
-✗ Top-Up once (→ 60%) failed (cannot run right now): laptop is on battery
-✗ Auto-Mode: The msi-oxide-ec daemon is not running (nothing is listening on \\.\pipe\msi-oxide-ec) …
+✓ Quiet · EC confirmed
+✓ Already Charge limit 60% · EC confirmed
+✓ Silent profile · requested Silent but safety policy holds Balanced (cpu hot)
+⚠ Cooler Boost on not confirmed: 0x98 read 0x02, expected 0x82 · run Check EC State
+✓ EC matches config (25 registers)
+⚠ EC mismatch (1 of 25): 0xD7 read 0x3C, expected 0xBC
+✓ Config reloaded
+✗ Charge to 100% once failed (cannot run right now): top-up needs AC power (it ends as soon as AC is unplugged)
+✗ Auto Fan & Power: The msi-oxide-ec daemon is not running (nothing is listening on \\.\pipe\msi-oxide-ec) …
 ```
+
+The full receipt (every register with before → expected values, retries, and the daemon's note)
+goes to the Command Palette extension log instead of the toast.
 
 Page actions keep the palette open so you can chain them. Top-level `Oxide EC: …` commands
 dismiss the palette and still show the toast.
@@ -82,7 +94,7 @@ The script:
 4. runs `Add-AppxPackage -Register` on that `AppxManifest.xml`.
 
 Then open Command Palette (`Win + Alt + Space`), run **Reload** (reloads Command Palette
-extensions), and type `MSI`.
+extensions), and type `Oxide`.
 
 Re-run `register-dev.ps1` after any code change. It stops the old extension process first,
 because Command Palette keeps it running.
@@ -104,12 +116,13 @@ Command Palette can bind any top-level command to a global hotkey or an alias:
 2. Go to **Extensions → Oxide EC**. Every top-level command is listed there: the page and
    each `Oxide EC: …` quick command.
 3. Select a command and set a **Hotkey** (for example `Win + Ctrl + Q` for
-   **Oxide EC: Budget Quiet**) and/or an **Alias**. Aliases such as `ec` → **Oxide EC** or
-   `quiet` → **Oxide EC: Budget Quiet** let you jump straight to a command by typing the alias.
+   **Oxide EC: Quiet**) and/or an **Alias**. Aliases such as `ec` → **Oxide EC** or
+   `quiet` → **Oxide EC: Quiet** let you jump straight to a command by typing the alias.
 
 The command IDs are stable (`MsiOxideEc.AutoMode`, `MsiOxideEc.BudgetQuiet`,
-`MsiOxideEc.ChargeLimit60`, …, and `MsiOxideEc.Page` for the page), so bindings survive rebuilds
-and re-registration.
+`MsiOxideEc.TopUpOnce`, …, and `MsiOxideEc.Page` for the page). They did not change when the
+titles were renamed, so bindings survive rebuilds, re-registration and updates. The charge-limit
+presets (60 / 78 / 100 %) are now only on the page.
 
 ### Troubleshooting
 
@@ -163,7 +176,8 @@ dotnet build extensions\powertoys-cmdpal\MsiOxideEc.CmdPal.sln -c Release -r win
 
 The tests cover the wire JSON of every request and response (using the same vectors as
 `crates/msi-ec-protocol`), strict enum and duration parsing, pipe-name validation, the
-access-mask constants, 64 KiB framing, subtitle and receipt formatting. They also run a real
+access-mask constants, 64 KiB framing, subtitle formatting, short toasts versus detailed log
+receipts, and the command catalog (stable keys, sections, top-level list, live subtitles). They also run a real
 Named Pipe round-trip through the restricted `CreateFileW` handle, with timeout and disconnect
 cases.
 

@@ -8,10 +8,10 @@ public class StatusFormatterTests
         Assert.IsType<StatusResponse>(ProtocolJson.DecodeResponse(ProtocolJsonTests.SampleStatusJson)).Status;
 
     [Fact]
-    public void Subtitle_shows_cpu_rpm_shift_budget_and_charge()
+    public void Subtitle_labels_profile_noise_and_battery()
     {
         Assert.Equal(
-            "CPU 61 °C · 3120 RPM · Balanced · Balanced budget · Charge 87% (limit 60%)",
+            "CPU 61 °C · 3120 RPM · Profile Balanced · Noise Balanced · Battery 87% (limit 60%)",
             StatusFormatter.Subtitle(Sample()));
     }
 
@@ -23,7 +23,7 @@ public class StatusFormatterTests
             NoiseBudget = NoiseBudget.Quiet,
             Telemetry = Sample().Telemetry with { ShiftMode = ShiftMode.HighPerformance, ChargeLimitPct = null, CpuTempC = 95, FanRpm = 5200, BatteryPct = 100 },
         };
-        Assert.Equal("CPU 95 °C · 5200 RPM · High Performance · Quiet budget · Charge 100%", StatusFormatter.Subtitle(s));
+        Assert.Equal("CPU 95 °C · 5200 RPM · Profile High Performance · Noise Quiet · Battery 100%", StatusFormatter.Subtitle(s));
     }
 
     [Fact]
@@ -69,8 +69,10 @@ public class StatusFormatterTests
     [Fact]
     public void Policy_line_shows_override_time_left()
     {
-        Assert.Equal("Manual override (2m left) · idle, quiet budget", StatusFormatter.PolicyLine(Sample()));
-        Assert.Equal("Auto-Mode · idle, quiet budget", StatusFormatter.PolicyLine(Sample() with { ActiveOverrideRemainingSecs = null }));
+        Assert.Equal("Override active (2m left) · idle, quiet budget", StatusFormatter.PolicyLine(Sample()));
+        Assert.Equal("Auto Fan & Power · idle, quiet budget", StatusFormatter.PolicyLine(Sample() with { ActiveOverrideRemainingSecs = null }));
+        Assert.True(StatusFormatter.IsOverrideActive(Sample()));
+        Assert.False(StatusFormatter.IsOverrideActive(Sample() with { ActiveOverrideRemainingSecs = null }));
     }
 
     [Fact]
@@ -84,7 +86,7 @@ public class StatusFormatterTests
     }
 
     [Fact]
-    public void Verified_receipt_lists_registers()
+    public void Verified_log_receipt_lists_registers()
     {
         var r = new VerificationReceipt
         {
@@ -102,7 +104,7 @@ public class StatusFormatterTests
     }
 
     [Fact]
-    public void Unverified_receipt_is_flagged_with_actual_value_and_note()
+    public void Unverified_log_receipt_is_flagged_with_actual_value_and_note()
     {
         var r = new VerificationReceipt
         {
@@ -120,25 +122,131 @@ public class StatusFormatterTests
         Assert.EndsWith("1 register(s) differ from expected state", text);
     }
 
+    private static RegisterVerification Op(byte reg, byte before, byte expected, byte actual, byte retries = 0) =>
+        new() { Reg = reg, Before = before, Expected = expected, Actual = actual, Retries = retries };
+
+    [Fact]
+    public void Applied_toast_is_short_and_says_ec_confirmed()
+    {
+        var r = new VerificationReceipt
+        {
+            Verified = true,
+            Operations = [Op(0xD7, 0xBC, 0xCE, 0xCE), Op(0xD2, 0xC1, 0xC1, 0xC1)],
+            Note = "charge limit set to 78%",
+        };
+        var (toast, log, ok) = StatusFormatter.Describe("Charge limit 78%", new AppliedResponse(r));
+        Assert.True(ok);
+        Assert.Equal("✓ Charge limit 78% · EC confirmed", toast);
+
+        // The log keeps every register op and the daemon note.
+        Assert.Equal("✓ Charge limit 78%: verified by EC read-back (2 registers) · 0xD7: 0xBC → 0xCE ✓ · 0xD2: 0xC1 → 0xC1 ✓ · charge limit set to 78%", log);
+    }
+
+    [Fact]
+    public void Applied_toast_says_already_when_nothing_changed()
+    {
+        var unchanged = new VerificationReceipt
+        {
+            Verified = true,
+            Operations = [Op(0xD2, 0xC1, 0xC1, 0xC1, retries: 1)],
+            Note = "wrote 1 register(s), audited 0 more",
+        };
+        Assert.Equal("✓ Already Quiet · EC confirmed", StatusFormatter.Describe("Quiet", new AppliedResponse(unchanged)).Toast);
+        Assert.Contains("(1 retry)", StatusFormatter.Describe("Quiet", new AppliedResponse(unchanged)).Log);
+
+        var empty = new VerificationReceipt { Verified = true, Operations = [], Note = "no top-up was active" };
+        Assert.Equal("✓ Already Cancel Top-Up · EC confirmed", StatusFormatter.AppliedToast("Cancel Top-Up", empty));
+        Assert.Equal("✓ Cancel Top-Up: no register change needed · no top-up was active", StatusFormatter.Receipt("Cancel Top-Up", empty));
+    }
+
+    [Theory]
+    [InlineData("wrote 2 register(s), audited 23 more; requested Silent but safety policy holds Balanced (cpu hot)",
+        "✓ Silent profile · requested Silent but safety policy holds Balanced (cpu hot)")]
+    [InlineData("wrote 3 register(s), audited 22 more; effective budget is Balanced",
+        "✓ Quiet · effective budget is Balanced")]
+    [InlineData("wrote 1 register(s), audited 0 more; cooler boost held on by thermal safety (critical temp)",
+        "✓ Quiet · cooler boost held on by thermal safety (critical temp)")]
+    public void Applied_toast_passes_safety_note_through(string note, string expected)
+    {
+        var action = expected.Contains("Silent", StringComparison.Ordinal) ? "Silent profile" : "Quiet";
+        var r = new VerificationReceipt { Verified = true, Operations = [Op(0xD2, 0xC0, 0xC1, 0xC1)], Note = note };
+        Assert.Equal(expected, StatusFormatter.Describe(action, new AppliedResponse(r)).Toast);
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("wrote 5 register(s), audited 20 more")]
+    [InlineData("charge limit set to 60%; top-up cancelled (would have reverted to 60%)")]
+    [InlineData("keyboard backlight set to level 2")]
+    [InlineData("Win/Fn keys swapped")]
+    [InlineData("top-up started: charge limit 100%; auto-reverts to 60% when the battery reaches 98% or AC is unplugged")]
+    public void Routine_notes_are_not_safety_notes(string? note) => Assert.Null(StatusFormatter.SafetyNote(note));
+
+    [Fact]
+    public void Unconfirmed_applied_toast_shows_first_mismatch()
+    {
+        var r = new VerificationReceipt
+        {
+            Verified = false,
+            Operations = [Op(0xD2, 0xC0, 0xC1, 0xC1), Op(0x98, 0x02, 0x82, 0x02, retries: 1), Op(0xF4, 0x00, 0x0D, 0x00)],
+            Note = "wrote 3 register(s), audited 0 more; 2 register(s) differ from expected state",
+        };
+        var (toast, log, ok) = StatusFormatter.Describe("Cooler Boost on", new AppliedResponse(r));
+        Assert.False(ok);
+        Assert.Equal("⚠ Cooler Boost on not confirmed: 0x98 read 0x02, expected 0x82 (+1 more) · run Check EC State", toast);
+        Assert.StartsWith("⚠ Cooler Boost on: NOT verified (2 of 3 registers differ)", log);
+        Assert.Contains("0x98: 0x02 → 0x82 ✗ read 0x02 (1 retry)", log);
+        Assert.EndsWith("2 register(s) differ from expected state", log);
+
+        var single = r with { Operations = [Op(0x98, 0x02, 0x82, 0x02)] };
+        Assert.Equal("⚠ Quiet not confirmed: 0x98 read 0x02, expected 0x82 · run Check EC State", StatusFormatter.AppliedToast("Quiet", single));
+    }
+
+    [Fact]
+    public void Check_ec_state_toast_pass_and_mismatch()
+    {
+        var pass = new VerificationReceipt { Verified = true, Operations = [Op(0xD2, 0xC1, 0xC1, 0xC1), Op(0xD7, 0xBC, 0xBC, 0xBC)] };
+        var (toast, log, ok) = StatusFormatter.Describe("Check EC State", new VerifiedResponse(pass));
+        Assert.True(ok);
+        Assert.Equal("✓ EC matches config (2 registers)", toast);
+        Assert.StartsWith("✓ Check EC State: verified by EC read-back (2 registers) · 0xD2", log);
+
+        var fail = new VerificationReceipt
+        {
+            Verified = false,
+            Operations = [Op(0xD2, 0xC1, 0xC1, 0xC1), Op(0x98, 0x82, 0x82, 0x02), Op(0xD7, 0xBC, 0xBC, 0x3C), Op(0xF4, 0x0D, 0x0D, 0x0D)],
+            Note = "2 register(s) differ from expected state",
+        };
+        var mismatch = StatusFormatter.Describe("Check EC State", new VerifiedResponse(fail));
+        Assert.False(mismatch.Success);
+        Assert.Equal("⚠ EC mismatch (2 of 4): 0x98 read 0x02, expected 0x82 (+1 more)", mismatch.Toast);
+        Assert.Contains("0xD7: 0xBC → 0xBC ✗ read 0x3C", mismatch.Log);
+    }
+
     [Fact]
     public void Describe_maps_every_response_kind()
     {
-        Assert.Equal((("✓ Ping: daemon v0.1.0"), true), StatusFormatter.Describe("Ping", new PongResponse("0.1.0")));
-        Assert.True(StatusFormatter.Describe("Reload config", new ConfigReloadedResponse("reloaded x")).Success);
-        Assert.Equal("✓ Reload config: configuration reloaded", StatusFormatter.Describe("Reload config", new ConfigReloadedResponse(null)).Text);
+        Assert.Equal(("✓ Ping: daemon v0.1.0", "✓ Ping: daemon v0.1.0", true), StatusFormatter.Describe("Ping", new PongResponse("0.1.0")));
 
-        var (text, ok) = StatusFormatter.Describe("Charge limit 40%", new ErrorResponse(new ProtocolError { Code = ErrorCodes.InvalidArgument, Message = "40 is outside 50..=100" }));
+        var reload = StatusFormatter.Describe("Reload Config", new ConfigReloadedResponse("reloaded C:\\ProgramData\\msi-oxide-ec\\config.toml"));
+        Assert.True(reload.Success);
+        Assert.Equal("✓ Config reloaded", reload.Toast);
+        Assert.Equal("✓ Reload Config: reloaded C:\\ProgramData\\msi-oxide-ec\\config.toml", reload.Log);
+        Assert.Equal("✓ Reload Config: configuration reloaded", StatusFormatter.Describe("Reload Config", new ConfigReloadedResponse(null)).Log);
+
+        var (toast, log, ok) = StatusFormatter.Describe("Charge limit 40%", new ErrorResponse(new ProtocolError { Code = ErrorCodes.InvalidArgument, Message = "40 is outside 50..=100" }));
         Assert.False(ok);
-        Assert.Equal("✗ Charge limit 40% failed (value out of range for this board): 40 is outside 50..=100", text);
+        Assert.Equal("✗ Charge limit 40% failed (value out of range for this board): 40 is outside 50..=100", toast);
+        Assert.Equal(toast, log);
 
         var unknown = StatusFormatter.Describe("X", new ErrorResponse(new ProtocolError { Code = "brand_new_code", Message = "m" }));
-        Assert.Equal("✗ X failed (brand_new_code): m", unknown.Text);
+        Assert.Equal("✗ X failed (brand_new_code): m", unknown.Toast);
     }
 
     [Fact]
     public void Client_errors_are_friendly()
     {
-        var text = StatusFormatter.Error("Auto-Mode", MsiEcClientException.NotRunning(ProtocolConstants.PipeName));
-        Assert.StartsWith("✗ Auto-Mode: The msi-oxide-ec daemon is not running", text);
+        var text = StatusFormatter.Error("Auto Fan & Power", MsiEcClientException.NotRunning(ProtocolConstants.PipeName));
+        Assert.StartsWith("✗ Auto Fan & Power: The msi-oxide-ec daemon is not running", text);
     }
 }

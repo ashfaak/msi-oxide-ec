@@ -39,13 +39,13 @@ public static class StatusFormatter
 
     /// <summary>
     /// One-line live summary used as the top-level subtitle:
-    /// <c>CPU 61 °C · 3120 RPM · Balanced · Quiet budget · Charge 87%</c>.
+    /// <c>CPU 61 °C · 3120 RPM · Profile Balanced · Noise Quiet · Battery 87% (limit 60%)</c>.
     /// </summary>
     public static string Subtitle(StatusSnapshot s)
     {
         var t = s.Telemetry;
         var sb = new StringBuilder();
-        sb.Append(Inv, $"CPU {t.CpuTempC} °C · {t.FanRpm} RPM · {ShiftName(t.ShiftMode)} · {BudgetName(s.NoiseBudget)} budget · Charge {t.BatteryPct}%");
+        sb.Append(Inv, $"CPU {t.CpuTempC} °C · {t.FanRpm} RPM · Profile {ShiftName(t.ShiftMode)} · Noise {BudgetName(s.NoiseBudget)} · Battery {t.BatteryPct}%");
         if (t.ChargeLimitPct is byte limit)
         {
             sb.Append(Inv, $" (limit {limit}%)");
@@ -63,17 +63,21 @@ public static class StatusFormatter
         _ => "Daemon unreachable",
     };
 
-    /// <summary>Policy line: <c>Auto-Mode · idle, quiet budget</c> or <c>Manual override (12m left) · …</c>.</summary>
+    /// <summary>True when a manual fan/profile override is in effect (i.e. not fully automatic).</summary>
+    public static bool IsOverrideActive(StatusSnapshot s) =>
+        !s.AutoModeEnabled || s.ActiveOverrideRemainingSecs is not null;
+
+    /// <summary>Policy line: <c>Auto Fan &amp; Power · idle, quiet budget</c> or <c>Override active (12m left) · …</c>.</summary>
     public static string PolicyLine(StatusSnapshot s)
     {
         string head;
         if (s.ActiveOverrideRemainingSecs is ulong secs)
         {
-            head = $"Manual override ({FormatDuration(secs)} left)";
+            head = $"Override active ({FormatDuration(secs)} left)";
         }
         else
         {
-            head = s.AutoModeEnabled ? "Auto-Mode" : "Manual override";
+            head = s.AutoModeEnabled ? "Auto Fan & Power" : "Override active";
         }
 
         return string.IsNullOrWhiteSpace(s.Reason) ? head : $"{head} · {s.Reason}";
@@ -87,7 +91,7 @@ public static class StatusFormatter
         sb.AppendLine(Inv, $"Firmware: {t.Firmware}");
         sb.AppendLine(Inv, $"CPU: {t.CpuTempC} °C, {t.CpuUtilPct:0.#}% load");
         sb.AppendLine(Inv, $"Fan: {t.FanRpm} RPM ({t.FanPct}%), mode {t.FanMode.ToString().ToLowerInvariant()}, Cooler Boost {(t.CoolerBoost ? "ON" : "off")}");
-        sb.AppendLine(Inv, $"Shift mode: {ShiftName(t.ShiftMode)} · Noise budget: {BudgetName(s.NoiseBudget)}");
+        sb.AppendLine(Inv, $"Profile: {ShiftName(t.ShiftMode)} · Noise budget: {BudgetName(s.NoiseBudget)}");
         sb.AppendLine(Inv, $"Policy: {PolicyLine(s)}");
         sb.AppendLine(Inv, $"Battery: {t.BatteryPct}% {(t.AcOnline ? "on AC" : "on battery")}, {FormatRate(t.ChargeRateMw)}");
         sb.AppendLine(Inv, $"Charge limit: {(t.ChargeLimitPct is byte l ? $"{l}%" : "n/a")}{(s.TopUpActive ? $" · top-up active (reverts to {(s.TopUpRevertPct is byte r ? $"{r}%" : "previous limit")})" : string.Empty)}");
@@ -155,7 +159,76 @@ public static class StatusFormatter
         return s;
     }
 
-    /// <summary>Toast text for an <c>applied</c>/<c>verified</c> receipt.</summary>
+    /// <summary>
+    /// Daemon note segments that explain a safety-policy decision overriding the
+    /// request (e.g. <c>requested Silent but safety policy holds Balanced (…)</c>,
+    /// <c>effective budget is Balanced</c>, <c>cooler boost held on by thermal safety (…)</c>).
+    /// Routine notes ("wrote N register(s)…", "charge limit set to…") are ignored.
+    /// </summary>
+    public static string? SafetyNote(string? note)
+    {
+        if (string.IsNullOrWhiteSpace(note))
+        {
+            return null;
+        }
+
+        var safety = note.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            .Where(seg => seg.Contains("safety", StringComparison.OrdinalIgnoreCase)
+                || seg.StartsWith("effective budget is", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        return safety.Count == 0 ? null : string.Join(" · ", safety);
+    }
+
+    /// <summary><c>0x98 read 0x02, expected 0x82 (+2 more)</c> for the first mismatched register.</summary>
+    private static string MismatchSummary(IReadOnlyList<RegisterVerification> bad)
+    {
+        var first = bad[0];
+        var s = string.Create(Inv, $"0x{first.Reg:X2} read 0x{first.Actual:X2}, expected 0x{first.Expected:X2}");
+        if (bad.Count > 1)
+        {
+            s += string.Create(Inv, $" (+{bad.Count - 1} more)");
+        }
+
+        return s;
+    }
+
+    /// <summary>Short user-facing toast for an <c>applied</c> receipt.</summary>
+    public static string AppliedToast(string action, VerificationReceipt r)
+    {
+        if (!r.Verified)
+        {
+            var bad = r.Operations.Where(o => !o.IsOk).ToList();
+            return bad.Count == 0
+                ? $"⚠ {action} not confirmed · run Check EC State"
+                : $"⚠ {action} not confirmed: {MismatchSummary(bad)} · run Check EC State";
+        }
+
+        if (SafetyNote(r.Note) is { } safety)
+        {
+            return $"✓ {action} · {safety}";
+        }
+
+        return r.Operations.All(o => o.Before == o.Expected)
+            ? $"✓ Already {action} · EC confirmed"
+            : $"✓ {action} · EC confirmed";
+    }
+
+    /// <summary>Short user-facing toast for a <c>verify_state</c> receipt.</summary>
+    public static string VerifyToast(VerificationReceipt r)
+    {
+        var n = r.Operations.Count;
+        if (r.Verified)
+        {
+            return string.Create(Inv, $"✓ EC matches config ({n} register{(n == 1 ? string.Empty : "s")})");
+        }
+
+        var bad = r.Operations.Where(o => !o.IsOk).ToList();
+        return bad.Count == 0
+            ? string.Create(Inv, $"⚠ EC mismatch ({n} registers)")
+            : string.Create(Inv, $"⚠ EC mismatch ({bad.Count} of {n}): {MismatchSummary(bad)}");
+    }
+
+    /// <summary>Detailed log text for an <c>applied</c>/<c>verified</c> receipt (every register op + daemon note).</summary>
     public static string Receipt(string action, VerificationReceipt r)
     {
         var n = r.Operations.Count;
@@ -213,16 +286,30 @@ public static class StatusFormatter
         _ => $"✗ {action} failed: {e.Message}",
     };
 
-    /// <summary>Summarises any response for a toast; returns (text, success).</summary>
-    public static (string Text, bool Success) Describe(string action, Response response) => response switch
+    /// <summary>
+    /// Summarises any response: a short <c>Toast</c> for the user, a detailed
+    /// <c>Log</c> line (register ops, retries, daemon note) and the success flag.
+    /// </summary>
+    public static (string Toast, string Log, bool Success) Describe(string action, Response response)
     {
-        AppliedResponse a => (Receipt(action, a.Receipt), a.Receipt.Verified),
-        VerifiedResponse v => (Receipt(action, v.Receipt), v.Receipt.Verified),
-        ConfigReloadedResponse c => ($"✓ {action}: {c.Note ?? "configuration reloaded"}", true),
-        PongResponse p => ($"✓ {action}: daemon v{p.Version}", true),
-        StatusResponse s => ($"✓ {Subtitle(s.Status)}", true),
-        HintAcceptedResponse => ($"✓ {action}: hint accepted", true),
-        ErrorResponse e => (Error(action, e.Error), false),
-        _ => ($"? {action}: unexpected response {response.GetType().Name}", false),
-    };
+        switch (response)
+        {
+            case AppliedResponse a:
+                return (AppliedToast(action, a.Receipt), Receipt(action, a.Receipt), a.Receipt.Verified);
+            case VerifiedResponse v:
+                return (VerifyToast(v.Receipt), Receipt(action, v.Receipt), v.Receipt.Verified);
+            case ConfigReloadedResponse c:
+                return ("✓ Config reloaded", $"✓ {action}: {c.Note ?? "configuration reloaded"}", true);
+            default:
+                var (text, ok) = response switch
+                {
+                    PongResponse p => ($"✓ {action}: daemon v{p.Version}", true),
+                    StatusResponse s => ($"✓ {Subtitle(s.Status)}", true),
+                    HintAcceptedResponse => ($"✓ {action}: hint accepted", true),
+                    ErrorResponse e => (Error(action, e.Error), false),
+                    _ => ($"? {action}: unexpected response {response.GetType().Name}", false),
+                };
+                return (text, text, ok);
+        }
+    }
 }
