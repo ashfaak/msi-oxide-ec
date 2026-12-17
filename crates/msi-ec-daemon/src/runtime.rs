@@ -715,6 +715,37 @@ impl<B: EcBackend> Shared<B> {
         Response::Applied(r)
     }
 
+    fn apply_config(&self, new_cfg: DaemonConfig, verb: &str) -> Response {
+        let path = self.config_path.display().to_string();
+        let mut st = self.lock_state();
+        let was_os_power = st.engine.config().os_power_hints_enabled;
+        let now_os_power = new_cfg.os_power_hints_enabled;
+        let changed = st.engine.config() != &new_cfg;
+        st.engine.update_config(new_cfg);
+        if was_os_power && !now_os_power {
+            if let Err(e) = st.os_power.restore() {
+                warn!("{verb}: os_power restore failed: {e}");
+            }
+        }
+        let mut note = format!("{verb} {path}{}", if changed { "" } else { " (no changes)" });
+        if st.in_standby {
+            note.push_str("; standby: applies when the display wakes");
+        } else {
+            match self.tick_locked(&mut st) {
+                Ok((r, _)) => note.push_str(&format!(
+                    "; applied immediately ({} register write(s))",
+                    r.operations.len()
+                )),
+                Err(e) => {
+                    warn!("policy tick after {verb} failed (will retry): {e}");
+                    note.push_str(&format!("; immediate policy tick failed, will retry: {e}"));
+                }
+            }
+        }
+        info!("{note}");
+        Response::ConfigReloaded { note: Some(note) }
+    }
+
     fn reload_config(&self) -> Response {
         let path = self.config_path.display().to_string();
         info!(%path, "IPC: reload_config");
@@ -730,33 +761,48 @@ impl<B: EcBackend> Shared<B> {
                 );
             }
         };
-        let mut st = self.lock_state();
-        let was_os_power = st.engine.config().os_power_hints_enabled;
-        let now_os_power = new_cfg.os_power_hints_enabled;
-        let changed = st.engine.config() != &new_cfg;
-        st.engine.update_config(new_cfg);
-        if was_os_power && !now_os_power {
-            if let Err(e) = st.os_power.restore() {
-                warn!("reload_config: os_power restore failed: {e}");
+        self.apply_config(new_cfg, "reloaded")
+    }
+
+    fn save_config(&self, toml_str: &str) -> Response {
+        let path = self.config_path.display().to_string();
+        info!(%path, "IPC: save_config");
+        let parsed = DaemonConfig::from_toml_str(toml_str)
+            .and_then(|c| c.validate(self.controller.board()).map(|()| c));
+        let new_cfg = match parsed {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(%path, "save_config rejected; disk and running config unchanged: {e}");
+                return Response::error(
+                    error_codes::INVALID_CONFIG,
+                    format!("{e} (config unchanged)"),
+                );
+            }
+        };
+        let body = match new_cfg.to_toml_string() {
+            Ok(b) => b,
+            Err(e) => {
+                return Response::error(
+                    error_codes::INTERNAL,
+                    format!("failed to serialize config: {e}"),
+                );
+            }
+        };
+        if let Some(dir) = self.config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Err(e) = std::fs::create_dir_all(dir) {
+                return Response::error(
+                    error_codes::INTERNAL,
+                    format!("failed to create {}: {e}", dir.display()),
+                );
             }
         }
-        let mut note = format!("reloaded {path}{}", if changed { "" } else { " (no changes)" });
-        if st.in_standby {
-            note.push_str("; standby: applies when the display wakes");
-        } else {
-            match self.tick_locked(&mut st) {
-                Ok((r, _)) => note.push_str(&format!(
-                    "; applied immediately ({} register write(s))",
-                    r.operations.len()
-                )),
-                Err(e) => {
-                    warn!("policy tick after reload failed (will retry): {e}");
-                    note.push_str(&format!("; immediate policy tick failed, will retry: {e}"));
-                }
-            }
+        if let Err(e) = std::fs::write(&self.config_path, body) {
+            return Response::error(
+                error_codes::INTERNAL,
+                format!("failed to write {path}: {e}"),
+            );
         }
-        info!("{note}");
-        Response::ConfigReloaded { note: Some(note) }
+        self.apply_config(new_cfg, "saved")
     }
 
     fn set_charge_limit(&self, percent: u8) -> Response {
@@ -980,6 +1026,7 @@ impl<B: EcBackend> Shared<B> {
                 Response::HintAccepted
             }
             Request::ReloadConfig => self.reload_config(),
+            Request::SaveConfig { toml } => self.save_config(&toml),
             Request::SetChargeLimit { percent } => self.set_charge_limit(percent),
             Request::StartTopUp {
                 target_pct,
@@ -1890,6 +1937,43 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert_eq!(error_code(rt.handle_request(Request::ReloadConfig)), error_codes::INVALID_CONFIG);
+    }
+
+    #[test]
+    fn save_config_validates_writes_and_applies() {
+        let sensors = SharedSensors::default();
+        let (rt, path) = start_with_sensors("save-cfg", sensors, None);
+
+        // Invalid TOML is rejected and does not touch disk or running config.
+        let before_disk = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            error_code(rt.handle_request(Request::SaveConfig {
+                toml: "bogus_key = true\n".into(),
+            })),
+            error_codes::INVALID_CONFIG
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before_disk);
+        assert!(!rt.shared.lock_state().engine.config().os_power_hints_enabled);
+
+        // Valid TOML persists canonically to disk and updates live config.
+        let cfg = DaemonConfig {
+            os_power_hints_enabled: true,
+            quiet_max_rpm: 2600,
+            ..Default::default()
+        };
+        let toml = cfg.to_toml_string().unwrap();
+        let Response::ConfigReloaded { note } = rt.handle_request(Request::SaveConfig { toml }) else {
+            panic!()
+        };
+        assert!(note.unwrap().contains("saved "), "expected saved note");
+        {
+            let st = rt.shared.lock_state();
+            assert!(st.engine.config().os_power_hints_enabled);
+            assert_eq!(st.engine.config().quiet_max_rpm, 2600);
+        }
+        let disk_cfg = DaemonConfig::from_path(&path).unwrap();
+        assert!(disk_cfg.os_power_hints_enabled);
+        assert_eq!(disk_cfg.quiet_max_rpm, 2600);
     }
 
     #[test]

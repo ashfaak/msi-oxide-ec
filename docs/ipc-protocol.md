@@ -177,6 +177,7 @@ Clients should treat unknown codes as generic errors.
 | `verify_state`       | `{"type":"verify_state"}`                                               | `verified`       |
 | `push_context_hint`  | `{"type":"push_context_hint","source":"session-agent","budget_override":"quiet","ttl_secs":900}` | `hint_accepted` |
 | `reload_config`      | `{"type":"reload_config"}`                                              | `config_reloaded` |
+| `save_config`        | `{"type":"save_config","toml":"..."}`                                   | `config_reloaded` |
 | `set_charge_limit`   | `{"type":"set_charge_limit","percent":80}`                              | `applied`        |
 | `start_top_up`       | `{"type":"start_top_up","target_pct":75,"revert_pct":60}` (`target_pct`, `revert_pct` optional) | `applied`        |
 | `cancel_top_up`      | `{"type":"cancel_top_up"}`                                              | `applied`        |

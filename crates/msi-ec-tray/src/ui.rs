@@ -1224,15 +1224,16 @@ impl TrayApp {
             Err(e) => return format!("TOML serialization failed: {e}"),
         };
 
-        let target = PathBuf::from(DAEMON_CONFIG_PATH);
-        match std::fs::write(&target, &body) {
-            Ok(()) => {
-                let pipe = self.shared.lock().unwrap().pipe_name.clone();
-                match pipe_client::call_ok(&pipe, &Request::ReloadConfig) {
-                    Ok(_) => format!("Saved {} and reloaded daemon.", target.display()),
-                    Err(e) => format!("Saved {}, but daemon reload failed: {e}", target.display()),
+        let pipe = self.shared.lock().unwrap().pipe_name.clone();
+        match pipe_client::call_ok(&pipe, &Request::SaveConfig { toml: body.clone() }) {
+            Ok(Response::ConfigReloaded { note }) => {
+                if let Some(n) = note {
+                    format!("Saved config.toml and applied live ({n}).")
+                } else {
+                    "Saved config.toml and applied live.".to_owned()
                 }
             }
+            Ok(other) => format!("Unexpected daemon response: {other:?}"),
             Err(e) => {
                 let draft = std::env::var_os("LOCALAPPDATA")
                     .map(PathBuf::from)
@@ -1243,13 +1244,12 @@ impl TrayApp {
                     }
                     if std::fs::write(&draft_path, &body).is_ok() {
                         return format!(
-                            "No write access to {} ({e}). Wrote draft to {}. Copy it elevated and run `msi-ec reload`.",
-                            target.display(),
+                            "Daemon save failed ({e}). Wrote draft to {}.",
                             draft_path.display()
                         );
                     }
                 }
-                format!("Failed to write {}: {e}", target.display())
+                format!("Daemon save failed: {e}")
             }
         }
     }

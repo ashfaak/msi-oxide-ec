@@ -328,6 +328,8 @@ pub enum Request {
     PushContextHint(ContextHint),
     /// Re-read and validate `config.toml`; apply it atomically on success.
     ReloadConfig,
+    /// Validate, canonically re-serialize, write `config.toml`, and apply it atomically.
+    SaveConfig { toml: String },
     /// Persistently set the battery charge limit (cancels any top-up).
     SetChargeLimit { percent: u8 },
     /// Charge to `target_pct` (default `100%`) once, then restore `revert_pct`
@@ -693,6 +695,9 @@ mod tests {
                 ttl_secs: 30,
             }),
             Request::ReloadConfig,
+            Request::SaveConfig {
+                toml: "default_noise_budget = \"quiet\"\n".into(),
+            },
             Request::SetChargeLimit { percent: 60 },
             Request::StartTopUp {
                 target_pct: None,
@@ -842,6 +847,12 @@ mod tests {
                 json!({"type": "push_context_hint", "source": "agent", "budget_override": null, "ttl_secs": 5}),
             ),
             (Request::ReloadConfig, json!({"type": "reload_config"})),
+            (
+                Request::SaveConfig {
+                    toml: "default_noise_budget = \"quiet\"\n".into(),
+                },
+                json!({"type": "save_config", "toml": "default_noise_budget = \"quiet\"\n"}),
+            ),
             (
                 Request::SetChargeLimit { percent: 80 },
                 json!({"type": "set_charge_limit", "percent": 80}),
