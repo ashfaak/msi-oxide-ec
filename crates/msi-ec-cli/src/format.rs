@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 
 use msi_ec_protocol::{
-    FanMode, NoiseBudget, PresenceState, ShiftMode, StatusSnapshot, VerificationReceipt,
+    BoardCapabilities, FanMode, NoiseBudget, PresenceState, ShiftMode, StatusSnapshot,
+    VerificationReceipt,
 };
 
 use crate::duration::format_duration;
@@ -129,7 +130,10 @@ fn override_line(s: &StatusSnapshot) -> String {
 pub fn receipt_summary(r: &VerificationReceipt) -> String {
     let total = r.operations.len();
     if r.verified {
-        format!("VERIFIED ({total} register{})", if total == 1 { "" } else { "s" })
+        format!(
+            "VERIFIED ({total} register{})",
+            if total == 1 { "" } else { "s" }
+        )
     } else {
         let bad = r.operations.iter().filter(|o| !o.is_ok()).count();
         format!("UNVERIFIED ({bad} of {total} mismatched)")
@@ -141,9 +145,16 @@ pub fn render_status(s: &StatusSnapshot) -> String {
     let t = &s.telemetry;
     let mut out = String::new();
     let _ = writeln!(out, "msi-oxide-ec status");
+    if let Some(w) = &s.state_warning {
+        row(&mut out, "WARNING", w);
+    }
     row(&mut out, "Firmware", &t.firmware);
     row(&mut out, "CPU Temp", format!("{} °C", t.cpu_temp_c));
-    row(&mut out, "Fan", format!("{}%  ({} RPM)", t.fan_pct, t.fan_rpm));
+    row(
+        &mut out,
+        "Fan",
+        format!("{}%  ({} RPM)", t.fan_pct, t.fan_rpm),
+    );
     row(&mut out, "Shift", shift_name(t.shift_mode));
     row(&mut out, "Fan Mode", fan_mode_name(t.fan_mode));
     row(&mut out, "Cooler Boost", on_off(t.cooler_boost));
@@ -151,21 +162,34 @@ pub fn render_status(s: &StatusSnapshot) -> String {
     row(
         &mut out,
         "Kbd Backlight",
-        t.keyboard_backlight.map_or_else(|| "n/a".into(), kbd_level_name),
+        t.keyboard_backlight
+            .map_or_else(|| "n/a".into(), kbd_level_name),
     );
     row(&mut out, "Win/Fn Swap", t.fn_swapped.map_or("n/a", on_off));
     row(&mut out, "Power", power_line(s));
     row(&mut out, "CPU Util", format!("{:.1}%", t.cpu_util_pct));
     row(&mut out, "Presence", presence_name(s.presence));
     row(&mut out, "Budget", budget_name(s.noise_budget));
-    row(&mut out, "Blend t", format!("{:.2}  {}", s.blend_t, blend_bar(s.blend_t, 20)));
+    row(
+        &mut out,
+        "Blend t",
+        format!("{:.2}  {}", s.blend_t, blend_bar(s.blend_t, 20)),
+    );
     row(
         &mut out,
         "Control",
-        if s.auto_mode_enabled { "Auto-Mode" } else { "Manual override" },
+        if s.auto_mode_enabled {
+            "Auto-Mode"
+        } else {
+            "Manual override"
+        },
     );
     row(&mut out, "Override", override_line(s));
-    row(&mut out, "Reason", if s.reason.is_empty() { "-" } else { &s.reason });
+    row(
+        &mut out,
+        "Reason",
+        if s.reason.is_empty() { "-" } else { &s.reason },
+    );
     let last = match &s.last_receipt {
         None => "none yet".to_owned(),
         Some(r) => match &r.note {
@@ -174,6 +198,52 @@ pub fn render_status(s: &StatusSnapshot) -> String {
         },
     };
     row(&mut out, "Last Receipt", last);
+    out
+}
+
+fn yes_no(b: bool) -> &'static str {
+    if b {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// Aligned board-capabilities table for `capabilities`.
+pub fn render_capabilities(c: &BoardCapabilities) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "msi-oxide-ec board capabilities");
+    row(&mut out, "Board", format!("{} ({})", c.board_id, c.model));
+    row(&mut out, "Firmware", &c.firmware);
+    row(
+        &mut out,
+        "Fans",
+        format!("{}  (speed {}..{})", c.fan_count, c.min_speed, c.max_speed),
+    );
+    row(
+        &mut out,
+        "GPU Fan",
+        match (c.has_gpu_fan, c.gpu_curve_writable) {
+            (false, _) => "no",
+            (true, false) => "yes (curve read-only)",
+            (true, true) => "yes (curve writable)",
+        },
+    );
+    row(
+        &mut out,
+        "Charge Limit",
+        c.charge_limit_range
+            .map_or_else(|| "unsupported".into(), |(lo, hi)| format!("{lo}-{hi}%")),
+    );
+    row(
+        &mut out,
+        "Kbd Backlight",
+        c.keyboard_backlight_max
+            .map_or_else(|| "unsupported".into(), |m| format!("levels 0..{m}")),
+    );
+    row(&mut out, "Win/Fn Swap", yes_no(c.has_fn_swap));
+    row(&mut out, "Webcam", yes_no(c.has_webcam));
+    row(&mut out, "USB Share", yes_no(c.has_usb_share));
     out
 }
 
@@ -268,10 +338,13 @@ mod tests {
             blend_t: 0.5,
             active_override_remaining_secs: Some(5_400),
             reason: "manual override".into(),
-            last_receipt: Some(VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1)])),
+            last_receipt: Some(VerificationReceipt::from_operations(vec![op(
+                0xD2, 0xC1, 0xC1,
+            )])),
             top_up_active: true,
             top_up_revert_pct: Some(60),
             top_up_target_pct: Some(100),
+            state_warning: None,
         }
     }
 
@@ -320,13 +393,67 @@ mod tests {
         s.telemetry.charge_rate_mw = 0;
         let out = render_status(&s);
         assert!(out.contains("Control       Auto-Mode"), "{out}");
-        assert!(out.contains("Override      none (Auto-Mode in control)"), "{out}");
+        assert!(
+            out.contains("Override      none (Auto-Mode in control)"),
+            "{out}"
+        );
         assert!(out.contains("Last Receipt  none yet"), "{out}");
         assert!(out.contains("Reason        -"), "{out}");
         assert!(out.contains("AC  |  battery 87%  |  idle 0 W"), "{out}");
 
         s.auto_mode_enabled = false;
         assert!(render_status(&s).contains("no timer"));
+    }
+
+    #[test]
+    fn status_state_warning_row() {
+        let mut s = status();
+        assert!(!render_status(&s).contains("WARNING"));
+        s.state_warning = Some("Persisted top-up state ignored".into());
+        let out = render_status(&s);
+        let second = out.lines().nth(1).unwrap();
+        assert_eq!(
+            second, "  WARNING       Persisted top-up state ignored",
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn capabilities_table() {
+        let mut c = BoardCapabilities {
+            board_id: "MS-14C4".into(),
+            model: "Prestige 14".into(),
+            firmware: "14C4EMS1.116".into(),
+            fan_count: 1,
+            min_speed: 0,
+            max_speed: 150,
+            has_gpu_fan: false,
+            gpu_curve_writable: false,
+            charge_limit_range: Some((50, 100)),
+            keyboard_backlight_max: Some(3),
+            has_fn_swap: true,
+            has_webcam: false,
+            has_usb_share: false,
+        };
+        let out = render_capabilities(&c);
+        for needle in [
+            "Board         MS-14C4 (Prestige 14)",
+            "Fans          1  (speed 0..150)",
+            "GPU Fan       no",
+            "Charge Limit  50-100%",
+            "Kbd Backlight levels 0..3",
+            "Win/Fn Swap   yes",
+            "Webcam        no",
+        ] {
+            assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
+        }
+        c.charge_limit_range = None;
+        c.keyboard_backlight_max = None;
+        c.has_gpu_fan = true;
+        let out = render_capabilities(&c);
+        assert!(out.contains("Charge Limit  unsupported"), "{out}");
+        assert!(out.contains("Kbd Backlight unsupported"), "{out}");
+        assert!(out.contains("GPU Fan       yes (curve read-only)"), "{out}");
     }
 
     #[test]
@@ -355,10 +482,17 @@ mod tests {
 
     #[test]
     fn receipts() {
-        let ok = VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1), op(0x98, 0x80, 0x80)]);
+        let ok =
+            VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1), op(0x98, 0x80, 0x80)]);
         let out = render_receipt("Shift mode -> Silent", &ok);
-        assert!(out.starts_with("Shift mode -> Silent: VERIFIED (2 registers)"), "{out}");
-        assert!(out.contains("0xD2  0xC0    0xC1      0xC1    0        ok"), "{out}");
+        assert!(
+            out.starts_with("Shift mode -> Silent: VERIFIED (2 registers)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("0xD2  0xC0    0xC1      0xC1    0        ok"),
+            "{out}"
+        );
 
         let bad = VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC0), op(0x98, 1, 1)])
             .with_note("write dropped");
@@ -373,13 +507,18 @@ mod tests {
 
     #[test]
     fn verify_table() {
-        let r = VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1), op(0xD4, 0x0D, 0x8D)]);
+        let r =
+            VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1), op(0xD4, 0x0D, 0x8D)]);
         let out = render_verify(&r);
         assert!(out.contains("UNVERIFIED (1 of 2 mismatched)"), "{out}");
         assert!(out.contains("Register  Expected  Actual  Status"), "{out}");
         assert!(out.contains("0xD2      0xC1      0xC1    ok"), "{out}");
-        assert!(out.contains("0xD4      0x0D      0x8D    MISMATCH"), "{out}");
-        assert!(render_verify(&VerificationReceipt::from_operations(vec![])).contains("VERIFIED (0 registers)"));
+        assert!(
+            out.contains("0xD4      0x0D      0x8D    MISMATCH"),
+            "{out}"
+        );
+        assert!(render_verify(&VerificationReceipt::from_operations(vec![]))
+            .contains("VERIFIED (0 registers)"));
     }
 
     #[test]

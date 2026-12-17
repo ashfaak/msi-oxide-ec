@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve};
 use msi_ec_protocol::{
-    ContextHint, FanCurveSpec, NoiseBudget, OverrideDuration, Request, Response, ShiftMode,
-    StatusSnapshot,
+    BoardCapabilities, ContextHint, FanCurveSpec, NoiseBudget, OverrideDuration, Request, Response,
+    ShiftMode, StatusSnapshot, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::icon::{build_tray_icon, TrayVisualState};
@@ -129,7 +129,9 @@ impl OverrideChoice {
 
     pub fn tooltip(self) -> &'static str {
         match self {
-            OverrideChoice::Mins30 => "Hold this manual profile for 30 minutes, then return to Auto.",
+            OverrideChoice::Mins30 => {
+                "Hold this manual profile for 30 minutes, then return to Auto."
+            }
             OverrideChoice::Hour1 => "Hold this manual profile for 1 hour, then return to Auto.",
             OverrideChoice::UntilIdle => {
                 "Hold until CPU load settles below low-load threshold, then return to Auto."
@@ -161,6 +163,37 @@ pub fn perf_mode_label(mode: ShiftMode) -> &'static str {
         ShiftMode::Silent => "Silent",
         ShiftMode::Balanced => "Balanced",
         ShiftMode::HighPerformance => "Performance",
+    }
+}
+
+/// Charge-limit range (%) to offer. Unknown capabilities (not fetched yet, or
+/// a pre-v2 daemon) fall back to the legacy `50..=100`.
+pub fn charge_limit_range(caps: Option<&BoardCapabilities>) -> Option<(u8, u8)> {
+    caps.map_or(Some((50, 100)), |c| c.charge_limit_range)
+}
+
+/// Highest keyboard backlight level; legacy default `3` when unknown.
+pub fn keyboard_backlight_max(caps: Option<&BoardCapabilities>) -> Option<u8> {
+    caps.map_or(Some(3), |c| c.keyboard_backlight_max)
+}
+
+/// Whether the Win/Fn swap toggle applies; assumed supported when unknown.
+pub fn fn_swap_supported(caps: Option<&BoardCapabilities>) -> bool {
+    caps.is_none_or(|c| c.has_fn_swap)
+}
+
+/// One-line note when the daemon's wire protocol differs from this tray's.
+pub fn protocol_mismatch_note(daemon: Option<u32>) -> Option<String> {
+    match daemon? {
+        v if v < WIRE_PROTOCOL_VERSION => Some(format!(
+            "The Oxide EC service is older than this app (protocol v{v}, app v{WIRE_PROTOCOL_VERSION}). \
+             Update the service; some controls use default ranges."
+        )),
+        v if v > WIRE_PROTOCOL_VERSION => Some(format!(
+            "The Oxide EC service is newer than this app (protocol v{v}, app v{WIRE_PROTOCOL_VERSION}). \
+             Update the tray app for full support."
+        )),
+        _ => None,
     }
 }
 
@@ -204,6 +237,11 @@ pub struct SharedState {
     pub quitting: bool,
     pub hwnd: Option<isize>,
     pub egui_ctx: Option<egui::Context>,
+    /// Board feature set from `get_capabilities`; `None` until fetched, while
+    /// disconnected, or when the daemon predates protocol v2.
+    pub capabilities: Option<BoardCapabilities>,
+    /// Wire protocol version reported by the daemon's `pong`.
+    pub daemon_protocol_version: Option<u32>,
 }
 
 impl SharedState {
@@ -220,6 +258,8 @@ impl SharedState {
             quitting: false,
             hwnd: None,
             egui_ctx: None,
+            capabilities: None,
+            daemon_protocol_version: None,
         }
     }
 
@@ -567,7 +607,12 @@ impl TrayApp {
         }
     }
 
-    fn draw_header(&mut self, ui: &mut egui::Ui, p: &ThemePalette, status: Option<&StatusSnapshot>) {
+    fn draw_header(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        status: Option<&StatusSnapshot>,
+    ) {
         ui.horizontal(|ui| {
             let (emblem_rect, _) =
                 ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
@@ -648,11 +693,13 @@ impl TrayApp {
                     .inner_margin(egui::Margin::symmetric(12, 8))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(&t.text)
-                                    .size(12.0)
-                                    .color(if t.is_error { COL_BOOST } else { p.text_primary }),
-                            );
+                            ui.label(egui::RichText::new(&t.text).size(12.0).color(
+                                if t.is_error {
+                                    COL_BOOST
+                                } else {
+                                    p.text_primary
+                                },
+                            ));
                             if ui.small_button("×").clicked() {
                                 self.toast = None;
                             }
@@ -662,14 +709,19 @@ impl TrayApp {
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let (status, last_err, active_hint) = {
+        let (status, last_err, active_hint, caps, daemon_proto) = {
             let g = self.shared.lock().unwrap();
             (
                 g.latest_status.clone(),
                 g.last_error.clone(),
                 g.last_hint.clone(),
+                g.capabilities.clone(),
+                g.daemon_protocol_version,
             )
         };
+        let charge_range = charge_limit_range(caps.as_ref());
+        let kbd_max = keyboard_backlight_max(caps.as_ref());
+        let fn_swap_ok = fn_swap_supported(caps.as_ref());
 
         let Some(st) = status else {
             card_frame(p).show(ui, |ui| {
@@ -680,12 +732,9 @@ impl TrayApp {
                 );
                 ui.add_space(4.0);
                 ui.label(
-                    egui::RichText::new(
-                        last_err.unwrap_or_else(|| {
-                            "Start the msi-oxide-ec Windows service, or click Retry below."
-                                .to_owned()
-                        }),
-                    )
+                    egui::RichText::new(last_err.unwrap_or_else(|| {
+                        "Start the msi-oxide-ec Windows service, or click Retry below.".to_owned()
+                    }))
                     .size(12.0)
                     .color(p.text_muted),
                 );
@@ -705,8 +754,32 @@ impl TrayApp {
                 self.charge_limit_synced = true;
             }
         }
+        if let Some((lo, hi)) = charge_range {
+            self.charge_limit_input = self.charge_limit_input.clamp(lo, hi);
+            self.top_up_target_input = self.top_up_target_input.clamp(lo, hi);
+        }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // 0. Daemon warnings (degraded state, protocol mismatch).
+            let banners: Vec<(String, egui::Color32)> = st
+                .state_warning
+                .iter()
+                .map(|w| (format!("⚠ {w}"), COL_UNCAPPED))
+                .chain(protocol_mismatch_note(daemon_proto).map(|n| (n, p.text_muted)))
+                .collect();
+            for (text, col) in banners {
+                egui::Frame::new()
+                    .fill(p.well)
+                    .stroke(egui::Stroke::new(1.0_f32, col))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(egui::RichText::new(text).size(12.0).color(col));
+                    });
+                ui.add_space(8.0);
+            }
+
             // 1. 2-column CPU & Fan telemetry row.
             ui.columns(2, |cols| {
                 card_frame(p).show(&mut cols[0], |ui| {
@@ -956,6 +1029,16 @@ impl TrayApp {
                 });
 
                 ui.add_space(6.0);
+                let Some((charge_lo, charge_hi)) = charge_range else {
+                    ui.label(
+                        egui::RichText::new(
+                            "Charge limit control isn't supported on this board.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    return;
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("Charge cap:")
@@ -966,7 +1049,10 @@ impl TrayApp {
                         "Stops charging at this percentage to extend battery lifespan (persists in EC across reboots).",
                     );
 
-                    for preset in [60u8, 80, 100] {
+                    for preset in [60u8, 80, 100]
+                        .into_iter()
+                        .filter(|pct| (charge_lo..=charge_hi).contains(pct))
+                    {
                         let active = st.telemetry.charge_limit_pct == Some(preset);
                         if ui
                             .add(egui::Button::new(format!("{preset}%")).selected(active))
@@ -984,10 +1070,12 @@ impl TrayApp {
                     let drag = ui
                         .add(
                             egui::DragValue::new(&mut self.charge_limit_input)
-                                .range(50..=100)
+                                .range(charge_lo..=charge_hi)
                                 .suffix("%"),
                         )
-                        .on_hover_text("Custom charge limit (50–100%). Click Apply to write to EC.");
+                        .on_hover_text(format!(
+                            "Custom charge limit ({charge_lo}–{charge_hi}%). Click Apply to write to EC."
+                        ));
                     if drag.changed() {
                         self.charge_limit_dirty = true;
                     }
@@ -1028,7 +1116,7 @@ impl TrayApp {
                     } else {
                         ui.add(
                             egui::DragValue::new(&mut self.top_up_target_input)
-                                .range(50..=100)
+                                .range(charge_lo..=charge_hi)
                                 .suffix("%"),
                         )
                         .on_hover_text("Target percentage to charge to once (default 100%).");
@@ -1053,27 +1141,47 @@ impl TrayApp {
 
             // 4. Device Controls Card.
             card_frame(p).show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
+                if kbd_max.is_none() && !fn_swap_ok {
                     ui.label(
-                        egui::RichText::new("Keyboard Backlight:")
+                        egui::RichText::new("No device controls are supported on this board.")
                             .size(12.0)
                             .color(p.text_muted),
-                    )
-                    .on_hover_text("Set EC keyboard backlight brightness (register 0xD3).");
-                    for (level, label) in [(0u8, "Off"), (1, "Low"), (2, "Med"), (3, "High")] {
-                        let active = st.telemetry.keyboard_backlight == Some(level);
-                        if ui
-                            .add(egui::Button::new(label).selected(active))
-                            .clicked()
-                        {
-                            self.send_command(
-                                Request::SetKeyboardBacklight { level },
-                                &format!("Keyboard {label}"),
-                            );
+                    );
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if let Some(max) = kbd_max {
+                        ui.label(
+                            egui::RichText::new("Keyboard Backlight:")
+                                .size(12.0)
+                                .color(p.text_muted),
+                        )
+                        .on_hover_text("Set EC keyboard backlight brightness.");
+                        for level in 0..=max {
+                            let label = match (max, level) {
+                                (_, 0) => "Off".to_owned(),
+                                (3, 1) => "Low".to_owned(),
+                                (3, 2) => "Med".to_owned(),
+                                (3, 3) => "High".to_owned(),
+                                (_, n) => n.to_string(),
+                            };
+                            let active = st.telemetry.keyboard_backlight == Some(level);
+                            if ui
+                                .add(egui::Button::new(&label).selected(active))
+                                .clicked()
+                            {
+                                self.send_command(
+                                    Request::SetKeyboardBacklight { level },
+                                    &format!("Keyboard {label}"),
+                                );
+                            }
                         }
+                        ui.add_space(16.0);
                     }
 
-                    ui.add_space(16.0);
+                    if !fn_swap_ok {
+                        return;
+                    }
                     let mut swapped = st.telemetry.fn_swapped.unwrap_or(false);
                     if ui
                         .checkbox(&mut swapped, "Swap Win & Fn keys")
@@ -1109,9 +1217,10 @@ impl TrayApp {
                         self.daemon_cfg = self.saved_daemon_cfg.clone();
                         self.show_toast("Discarded unsaved edits.", false);
                     }
-                    let save_btn =
-                        egui::Button::new(egui::RichText::new("Save & Reload").color(egui::Color32::WHITE))
-                            .fill(egui::Color32::from_rgb(30, 96, 160));
+                    let save_btn = egui::Button::new(
+                        egui::RichText::new("Save & Reload").color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(30, 96, 160));
                     if ui.add(save_btn).clicked() {
                         let (msg, ok) = self.save_and_reload_config(board);
                         self.show_toast(msg, !ok);
@@ -1433,7 +1542,7 @@ impl TrayApp {
         let mut out = Vec::new();
 
         match pipe_client::call_ok(&pipe, &Request::Ping) {
-            Ok(Response::Pong { version }) => {
+            Ok(Response::Pong { version, .. }) => {
                 out.push((true, format!("[PASS] pipe_ping: protocol v{version}")));
             }
             Ok(other) => out.push((false, format!("[FAIL] pipe_ping: {other:?}"))),
@@ -2169,10 +2278,7 @@ fn draw_curve_plot(
     let to_screen = |temp: f32, speed: f32| -> egui::Pos2 {
         let x_norm = ((temp - 30.0) / 70.0).clamp(0.0, 1.0);
         let y_norm = (speed / max_speed.max(1) as f32).clamp(0.0, 1.0);
-        egui::pos2(
-            plot_left + x_norm * plot_w,
-            plot_bottom - y_norm * plot_h,
-        )
+        egui::pos2(plot_left + x_norm * plot_w, plot_bottom - y_norm * plot_h)
     };
 
     for temp in [30u8, 40, 50, 60, 70, 80, 90, 100] {
@@ -2300,12 +2406,16 @@ mod tests {
             top_up_active: false,
             top_up_revert_pct: None,
             top_up_target_pct: None,
+            state_warning: None,
         }
     }
 
     #[test]
     fn slider_stop_maps_budgets_and_auto_as_last() {
-        assert_eq!(profile_slider_stop(&sample_status(false, NoiseBudget::Quiet)), 0);
+        assert_eq!(
+            profile_slider_stop(&sample_status(false, NoiseBudget::Quiet)),
+            0
+        );
         assert_eq!(
             profile_slider_stop(&sample_status(false, NoiseBudget::Balanced)),
             1
@@ -2314,7 +2424,10 @@ mod tests {
             profile_slider_stop(&sample_status(false, NoiseBudget::Uncapped)),
             2
         );
-        assert_eq!(profile_slider_stop(&sample_status(true, NoiseBudget::Quiet)), 3);
+        assert_eq!(
+            profile_slider_stop(&sample_status(true, NoiseBudget::Quiet)),
+            3
+        );
         assert_eq!(
             profile_slider_stop(&sample_status(true, NoiseBudget::Uncapped)),
             3
@@ -2348,5 +2461,51 @@ mod tests {
         assert_eq!(format_watts(-9_200), "-9.2 W");
         assert_eq!(perf_mode_label(ShiftMode::MaxBattery), "Battery Saver");
         assert_eq!(perf_mode_label(ShiftMode::HighPerformance), "Performance");
+    }
+
+    fn caps(charge: Option<(u8, u8)>, kbd: Option<u8>, fn_swap: bool) -> BoardCapabilities {
+        BoardCapabilities {
+            board_id: "MS-TEST".to_owned(),
+            model: "Test".to_owned(),
+            firmware: "TESTEMS1.000".to_owned(),
+            fan_count: 1,
+            min_speed: 0,
+            max_speed: 150,
+            has_gpu_fan: false,
+            gpu_curve_writable: false,
+            charge_limit_range: charge,
+            keyboard_backlight_max: kbd,
+            has_fn_swap: fn_swap,
+            has_webcam: false,
+            has_usb_share: false,
+        }
+    }
+
+    #[test]
+    fn capability_gates_default_to_legacy_when_unknown() {
+        assert_eq!(charge_limit_range(None), Some((50, 100)));
+        assert_eq!(keyboard_backlight_max(None), Some(3));
+        assert!(fn_swap_supported(None));
+
+        let c = caps(Some((40, 80)), Some(2), false);
+        assert_eq!(charge_limit_range(Some(&c)), Some((40, 80)));
+        assert_eq!(keyboard_backlight_max(Some(&c)), Some(2));
+        assert!(!fn_swap_supported(Some(&c)));
+
+        let bare = caps(None, None, false);
+        assert_eq!(charge_limit_range(Some(&bare)), None);
+        assert_eq!(keyboard_backlight_max(Some(&bare)), None);
+    }
+
+    #[test]
+    fn protocol_mismatch_note_only_on_mismatch() {
+        assert_eq!(protocol_mismatch_note(None), None);
+        assert_eq!(protocol_mismatch_note(Some(WIRE_PROTOCOL_VERSION)), None);
+        assert!(protocol_mismatch_note(Some(WIRE_PROTOCOL_VERSION - 1))
+            .unwrap()
+            .contains("older"));
+        assert!(protocol_mismatch_note(Some(WIRE_PROTOCOL_VERSION + 1))
+            .unwrap()
+            .contains("newer"));
     }
 }

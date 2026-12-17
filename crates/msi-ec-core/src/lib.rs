@@ -34,9 +34,12 @@ pub use board::{
 };
 pub use config::{blend_curves, DaemonConfig};
 pub use controller::{ControllerConfig, EcController, ExpectedState, GpuFanTelemetry};
-pub use probe::{run_probe_readonly, run_probe_with_write_check, FanBankProbe, ProbeReport, SmbiosInfo, WriteCheck};
 pub use curve::FanCurve;
 pub use error::{EcError, Result};
+pub use probe::{
+    run_probe_readonly, run_probe_with_write_check, FanBankProbe, ProbeReport, SmbiosInfo,
+    WriteCheck,
+};
 pub use tune::{build_sweep_curve, compute_calibration, CalibrationResult, RpmSample};
 #[cfg(windows)]
 pub use wmi_backend::MsiAcpiBackend;

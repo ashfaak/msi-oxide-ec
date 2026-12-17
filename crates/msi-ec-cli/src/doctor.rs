@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use msi_ec_core::{BoardProfile, DaemonConfig};
-use msi_ec_protocol::{PresenceState, Request, Response, StatusSnapshot};
+use msi_ec_protocol::{PresenceState, Request, Response, StatusSnapshot, WIRE_PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{connect, ClientError, DEFAULT_BUSY_TIMEOUT};
@@ -96,7 +96,10 @@ pub fn render_markdown(report: &DoctorReport) -> String {
     let mut md = String::new();
     md.push_str("# msi-oxide-ec Diagnostic Report\n\n");
     md.push_str(&format!("- **Overall:** `{}`\n", report.overall.tag()));
-    md.push_str(&format!("- **Timestamp (Unix):** `{}`\n", report.generated_unix));
+    md.push_str(&format!(
+        "- **Timestamp (Unix):** `{}`\n",
+        report.generated_unix
+    ));
     md.push_str(&format!("- **Pipe:** `{}`\n\n", report.pipe));
     md.push_str("## Checks\n\n| Check | Status | Detail |\n|---|---|---|\n");
     for c in &report.checks {
@@ -127,8 +130,7 @@ fn check_pipe_sddl(pipe: &str) -> DoctorCheck {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GENERIC_WRITE};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
-        SECURITY_SQOS_PRESENT,
+        CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
 
     let wide = HSTRING::from(pipe);
@@ -247,12 +249,7 @@ fn check_windows_service() -> DoctorCheck {
     }
 }
 
-pub fn run_doctor(
-    stdout: &mut dyn Write,
-    json: bool,
-    pipe: &str,
-    bundle: Option<&Path>,
-) -> u8 {
+pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option<&Path>) -> u8 {
     let mut checks = Vec::new();
     let t0 = Instant::now();
     let mut client = match connect(pipe, DEFAULT_BUSY_TIMEOUT) {
@@ -277,14 +274,29 @@ pub fn run_doctor(
 
     // 1. Ping
     match client.call(&Request::Ping) {
-        Ok(Response::Pong { version }) => checks.push(DoctorCheck {
-            name: "pipe_ping".into(),
-            status: CheckStatus::Pass,
-            detail: format!(
-                "pong protocol v{version} in {:.1}ms",
-                t0.elapsed().as_secs_f64() * 1000.0
-            ),
-        }),
+        Ok(Response::Pong {
+            version,
+            protocol_version,
+        }) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let mismatch = protocol_version != WIRE_PROTOCOL_VERSION;
+            checks.push(DoctorCheck {
+                name: "pipe_ping".into(),
+                status: if mismatch {
+                    CheckStatus::Warn
+                } else {
+                    CheckStatus::Pass
+                },
+                detail: if mismatch {
+                    format!(
+                        "pong daemon v{version} wire protocol v{protocol_version} \
+                         (client v{WIRE_PROTOCOL_VERSION}) in {ms:.1}ms"
+                    )
+                } else {
+                    format!("pong daemon v{version} wire protocol v{protocol_version} in {ms:.1}ms")
+                },
+            });
+        }
         Ok(other) => checks.push(DoctorCheck {
             name: "pipe_ping".into(),
             status: CheckStatus::Fail,
@@ -393,6 +405,13 @@ pub fn run_doctor(
                     st.presence
                 ),
             });
+            if let Some(w) = &st.state_warning {
+                checks.push(DoctorCheck {
+                    name: "daemon_state".into(),
+                    status: CheckStatus::Warn,
+                    detail: w.clone(),
+                });
+            }
             status_snapshot = Some(st);
         }
         Ok(other) => checks.push(DoctorCheck {
@@ -442,7 +461,11 @@ pub fn run_doctor(
             let _ = std::fs::create_dir_all(parent);
         }
         if let Err(e) = std::fs::write(bundle_path, content) {
-            let _ = writeln!(stdout, "failed to write bundle {}: {e}", bundle_path.display());
+            let _ = writeln!(
+                stdout,
+                "failed to write bundle {}: {e}",
+                bundle_path.display()
+            );
             return EXIT_FAILURE;
         }
     }
@@ -453,10 +476,20 @@ pub fn run_doctor(
     } else {
         let _ = writeln!(stdout, "msi-oxide-ec doctor: {}", report.overall.tag());
         for c in &report.checks {
-            let _ = writeln!(stdout, "  [{:<4}] {:<16} {}", c.status.tag(), c.name, c.detail);
+            let _ = writeln!(
+                stdout,
+                "  [{:<4}] {:<16} {}",
+                c.status.tag(),
+                c.name,
+                c.detail
+            );
         }
         if let Some(bundle_path) = bundle {
-            let _ = writeln!(stdout, "Diagnostic bundle written to {}", bundle_path.display());
+            let _ = writeln!(
+                stdout,
+                "Diagnostic bundle written to {}",
+                bundle_path.display()
+            );
         }
     }
 

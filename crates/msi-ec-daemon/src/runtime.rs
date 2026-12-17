@@ -21,20 +21,23 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use msi_ec_core::{
-    run_probe_readonly, AutoModeEngine, BoardProfile, BoardRegistry, ControllerConfig, DaemonConfig,
-    EcBackend, EcController, EcError, ExpectedState, FanCurve, MockEcBackend, PolicyDecision,
-    SmbiosInfo, SystemSignals,
+    run_probe_readonly, AutoModeEngine, BoardProfile, BoardRegistry, ControllerConfig,
+    DaemonConfig, EcBackend, EcController, EcError, ExpectedState, FanCurve, MockEcBackend,
+    PolicyDecision, SmbiosInfo, SystemSignals,
 };
 use msi_ec_protocol::{
-    error_codes, FanCurveSpec, FanMode, NoiseBudget, OverrideDuration, OverrideSpec, PresenceState,
-    RegisterVerification, Request, Response, ShiftMode, StatusSnapshot, VerificationReceipt,
-    PIPE_NAME,
+    error_codes, BoardCapabilities, FanCurveSpec, FanMode, NoiseBudget, OverrideDuration,
+    OverrideSpec, PresenceState, RegisterVerification, Request, Response, ShiftMode,
+    StatusSnapshot, VerificationReceipt, PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
 use crate::os_power::{NoopOsPowerActuator, OsPowerActuator, WindowsOsPowerActuator};
 use crate::pipe::{PipeServer, RequestHandler};
 use crate::presence::PresenceTracker;
+use crate::state_store::{
+    self, PersistedState, PersistedTopUp, DEFAULT_TOP_UP_UNPLUG_DEBOUNCE, STATE_SCHEMA_VERSION,
+};
 use crate::telemetry::{OsSample, OsSensors};
 use crate::wmi_events::MsiEventWatcher;
 
@@ -86,6 +89,12 @@ pub fn default_log_dir() -> PathBuf {
     data_dir().join("logs")
 }
 
+/// `%ProgramData%\msi-oxide-ec\state\state.json`: crash-safe daemon state
+/// (active top-up). Its folder is locked to `SYSTEM` + `Administrators`.
+pub fn default_state_path() -> PathBuf {
+    data_dir().join("state").join("state.json")
+}
+
 /// `%ProgramData%\msi-oxide-ec\boards`: user board profiles (`*.toml`),
 /// searched before the embedded ones.
 pub fn default_boards_dir() -> PathBuf {
@@ -120,7 +129,10 @@ pub fn resolve_board(boards_dir: Option<&Path>, fw: &str) -> Result<BoardProfile
 
 /// Loads and validates the config at `path`. If the file does not exist, a
 /// commented default is written there first (parent directories created).
-pub fn load_or_create_config(path: &Path, board: &BoardProfile) -> Result<DaemonConfig, DaemonError> {
+pub fn load_or_create_config(
+    path: &Path,
+    board: &BoardProfile,
+) -> Result<DaemonConfig, DaemonError> {
     let cfg_err = |source: EcError| DaemonError::Config {
         path: path.to_owned(),
         source: Box::new(source),
@@ -190,6 +202,11 @@ pub struct RuntimeOptions {
     pub watch_msi_events: bool,
     /// SMBIOS identity for `probe_hardware`; `None` reads WMI on first use.
     pub smbios: Option<SmbiosInfo>,
+    /// Crash-safe `state.json` for an active top-up; `None` keeps top-ups
+    /// in memory only.
+    pub state_path: Option<PathBuf>,
+    /// How long AC must stay offline before an active top-up is ended.
+    pub top_up_unplug_debounce: Duration,
 }
 
 impl Default for RuntimeOptions {
@@ -202,14 +219,21 @@ impl Default for RuntimeOptions {
             boards_dir: Some(default_boards_dir()),
             watch_msi_events: true,
             smbios: None,
+            state_path: Some(default_state_path()),
+            top_up_unplug_debounce: DEFAULT_TOP_UP_UNPLUG_DEBOUNCE,
         }
     }
 }
 
 impl RuntimeOptions {
     /// Hermetic options for tests and `--mock`: embedded boards only, no
-    /// WMI event subscription, fixed SMBIOS identity, no write pacing.
-    pub fn hermetic(pipe_name: impl Into<String>, config_path: PathBuf, tick_interval: Duration) -> Self {
+    /// WMI event subscription, fixed SMBIOS identity, no write pacing, no
+    /// persisted state, no unplug debounce.
+    pub fn hermetic(
+        pipe_name: impl Into<String>,
+        config_path: PathBuf,
+        tick_interval: Duration,
+    ) -> Self {
         Self {
             pipe_name: pipe_name.into(),
             config_path,
@@ -222,6 +246,8 @@ impl RuntimeOptions {
                 model: "Prestige 14Evo A11M".into(),
                 board_id: "MS-14C4".into(),
             }),
+            state_path: None,
+            top_up_unplug_debounce: Duration::ZERO,
         }
     }
 }
@@ -262,6 +288,12 @@ struct State {
     top_up_revert_pct: Option<u8>,
     /// Target charge limit (%) for an active top-up.
     top_up_target_pct: Option<u8>,
+    /// Wall-clock start of the active top-up (as persisted).
+    top_up_started_at_unix: Option<u64>,
+    /// When AC was first seen offline during an active top-up (debounce).
+    top_up_ac_offline_since: Option<Instant>,
+    /// Problem with the persisted state, surfaced in `get_status`.
+    state_warning: Option<String>,
     /// An `MSI_Event` fired: on the next tick, adopt hardware-key changes
     /// (Cooler Boost, keyboard backlight, Win/Fn swap) instead of undoing them.
     hotkey_pending: bool,
@@ -275,8 +307,14 @@ struct State {
 
 struct Shared<B: EcBackend> {
     controller: EcController<B>,
+    firmware: String,
     /// Source for `reload_config`.
     config_path: PathBuf,
+    /// Crash-safe top-up state (`None`: in-memory only).
+    state_path: Option<PathBuf>,
+    /// Lock the state folder's DACL on save (production path only).
+    lock_state_acl: bool,
+    top_up_unplug_debounce: Duration,
     /// SMBIOS identity for `probe_hardware` (lazily read from WMI).
     smbios: Mutex<Option<SmbiosInfo>>,
     state: Mutex<State>,
@@ -312,13 +350,20 @@ fn merge_receipts(written: VerificationReceipt, audit: VerificationReceipt) -> V
     let regs: HashSet<u8> = written.operations.iter().map(|o| o.reg).collect();
     let n_written = written.operations.len();
     let mut ops = written.operations;
-    ops.extend(audit.operations.into_iter().filter(|o| !regs.contains(&o.reg)));
+    ops.extend(
+        audit
+            .operations
+            .into_iter()
+            .filter(|o| !regs.contains(&o.reg)),
+    );
     let n_audited = ops.len() - n_written;
     let r = VerificationReceipt::from_operations(ops);
     let mismatched = r.operations.iter().filter(|o| !o.is_ok()).count();
     let mut note = format!("wrote {n_written} register(s), audited {n_audited} more");
     if mismatched > 0 {
-        note.push_str(&format!("; {mismatched} register(s) differ from expected state"));
+        note.push_str(&format!(
+            "; {mismatched} register(s) differ from expected state"
+        ));
     }
     r.with_note(note)
 }
@@ -328,7 +373,10 @@ fn append_note(r: VerificationReceipt, extra: &str) -> VerificationReceipt {
         Some(n) if !n.is_empty() => format!("{n}; {extra}"),
         _ => extra.to_owned(),
     };
-    VerificationReceipt { note: Some(note), ..r }
+    VerificationReceipt {
+        note: Some(note),
+        ..r
+    }
 }
 
 fn merge_override(
@@ -406,11 +454,14 @@ impl<B: EcBackend> Shared<B> {
     }
 
     /// Ends an active top-up once the battery reached `top_up_complete_pct`
-    /// or AC is gone, restoring the revert limit. A failed write keeps the
-    /// top-up active so the next tick retries.
+    /// or AC has been gone for `top_up_unplug_debounce`, restoring the revert
+    /// limit. A failed write keeps the top-up active so the next tick retries.
     fn check_top_up_locked(&self, st: &mut State, os: OsSample) {
         if !st.top_up_active {
             return;
+        }
+        if os.ac_online {
+            st.top_up_ac_offline_since = None;
         }
         let target = st.top_up_target_pct.unwrap_or(100);
         let complete = if target >= 100 {
@@ -419,6 +470,10 @@ impl<B: EcBackend> Shared<B> {
             target
         };
         let why = if !os.ac_online {
+            let since = *st.top_up_ac_offline_since.get_or_insert_with(Instant::now);
+            if since.elapsed() < self.top_up_unplug_debounce {
+                return;
+            }
             "AC unplugged".to_owned()
         } else if os.battery_pct >= complete {
             format!("battery reached {}% (>= {complete}%)", os.battery_pct)
@@ -438,20 +493,159 @@ impl<B: EcBackend> Shared<B> {
             .unwrap_or_else(|| Self::fallback_revert_pct(st));
         match self.controller.set_charge_limit(revert) {
             Ok(v) => {
-                st.top_up_active = false;
-                st.top_up_revert_pct = None;
-                st.top_up_target_pct = None;
+                self.clear_top_up_locked(st);
                 st.expected.charge_limit_pct = Some(revert);
                 let note = format!("top-up finished ({why}): charge limit restored to {revert}%");
                 info!("{note}");
-                st.last_receipt = Some(VerificationReceipt::from_operations(vec![v]).with_note(note));
+                st.last_receipt =
+                    Some(VerificationReceipt::from_operations(vec![v]).with_note(note));
             }
-            Err(e) => warn!("top-up finished ({why}) but restoring {revert}% failed (will retry): {e}"),
+            Err(e) => {
+                warn!("top-up finished ({why}) but restoring {revert}% failed (will retry): {e}")
+            }
         }
     }
 
     fn fallback_revert_pct(st: &State) -> u8 {
-        st.engine.config().default_charge_limit_pct.unwrap_or(DEFAULT_TOP_UP_REVERT_PCT)
+        st.engine
+            .config()
+            .default_charge_limit_pct
+            .unwrap_or(DEFAULT_TOP_UP_REVERT_PCT)
+    }
+
+    /// When a pending AC-offline debounce expires (the standby ticker must
+    /// wake for it even though it otherwise sleeps until an event).
+    fn top_up_debounce_deadline(&self, st: &State) -> Option<Instant> {
+        st.top_up_ac_offline_since
+            .filter(|_| st.top_up_active)
+            .map(|since| since + self.top_up_unplug_debounce)
+    }
+
+    /// The active top-up as it is (or would be) persisted.
+    fn current_top_up(st: &State) -> Option<PersistedTopUp> {
+        if !st.top_up_active {
+            return None;
+        }
+        Some(PersistedTopUp {
+            target_pct: st.top_up_target_pct?,
+            revert_pct: st.top_up_revert_pct?,
+            started_at_unix: st.top_up_started_at_unix?,
+        })
+    }
+
+    /// Writes (`Some`) or deletes (`None`) the persisted top-up. A no-op
+    /// without a state path.
+    fn persist_top_up(&self, top_up: Option<PersistedTopUp>) -> Result<(), String> {
+        let Some(path) = self.state_path.as_deref() else {
+            return Ok(());
+        };
+        match top_up {
+            Some(t) => state_store::save(
+                path,
+                &PersistedState {
+                    schema_version: STATE_SCHEMA_VERSION,
+                    board_id: self.controller.board().board_id.clone(),
+                    top_up: Some(t),
+                },
+                self.lock_state_acl,
+            ),
+            None => {
+                state_store::remove(path);
+                Ok(())
+            }
+        }
+    }
+
+    /// Forgets the top-up in memory and on disk (the persisted state is now
+    /// known-good, so any earlier state warning is resolved too). Callers
+    /// own the EC write and `expected.charge_limit_pct`.
+    fn clear_top_up_locked(&self, st: &mut State) {
+        st.top_up_active = false;
+        st.top_up_revert_pct = None;
+        st.top_up_target_pct = None;
+        st.top_up_started_at_unix = None;
+        st.top_up_ac_offline_since = None;
+        st.state_warning = None;
+        let _ = self.persist_top_up(None);
+    }
+
+    /// Startup: resumes a top-up persisted by a previous run.
+    ///
+    /// The EC is only touched when it still holds the persisted target (so
+    /// the raised limit is provably ours); otherwise the state is dropped and
+    /// the user's cap is left alone. Unreadable state is reported via
+    /// `state_warning` and kept on disk for inspection.
+    fn recover_top_up_locked(&self, st: &mut State) {
+        let Some(path) = self.state_path.as_deref() else {
+            return;
+        };
+        let untrusted = |st: &mut State, why: String| {
+            warn!("{why}; EC charge limit left untouched");
+            st.state_warning = Some(format!(
+                "Persisted top-up state ignored: {why}. The charge limit was left unchanged."
+            ));
+        };
+        let persisted = match state_store::load(path) {
+            Ok(None) => return,
+            Ok(Some(s)) => s,
+            Err(e) => return untrusted(st, e),
+        };
+        let board = self.controller.board();
+        if persisted.board_id != board.board_id {
+            warn!(
+                persisted = %persisted.board_id,
+                running = %board.board_id,
+                "persisted state is for another board; discarding it (EC untouched)"
+            );
+            state_store::remove(path);
+            return;
+        }
+        let (Some(top_up), Some(cl)) = (persisted.top_up, board.charge_limit) else {
+            state_store::remove(path);
+            return;
+        };
+        let target = top_up.target_pct.clamp(cl.min_pct, cl.max_pct);
+        let revert = top_up.revert_pct.clamp(cl.min_pct, cl.max_pct);
+        if target <= revert {
+            return untrusted(
+                st,
+                format!("{}: target {target}% <= revert {revert}%", path.display()),
+            );
+        }
+        match self.controller.read_charge_limit() {
+            Ok(Some(cur)) if cur == target => {}
+            Ok(cur) => {
+                info!(
+                    ec = ?cur,
+                    target,
+                    "persisted top-up not resumed: EC no longer holds its target (EC untouched)"
+                );
+                state_store::remove(path);
+                return;
+            }
+            Err(e) => return untrusted(st, format!("cannot read the EC charge limit: {e}")),
+        }
+        if let Some(why) = top_up.expiry_reason(state_store::now_unix_secs()) {
+            match self.controller.set_charge_limit(revert) {
+                Ok(_) => {
+                    info!("persisted top-up expired ({why}): charge limit restored to {revert}%");
+                    st.expected.charge_limit_pct = Some(revert);
+                    state_store::remove(path);
+                }
+                // State kept: the next start retries the revert.
+                Err(e) => untrusted(
+                    st,
+                    format!("expired top-up ({why}) but restoring {revert}% failed: {e}"),
+                ),
+            }
+            return;
+        }
+        st.top_up_active = true;
+        st.top_up_target_pct = Some(target);
+        st.top_up_revert_pct = Some(revert);
+        st.top_up_started_at_unix = Some(top_up.started_at_unix);
+        st.expected.charge_limit_pct = Some(target);
+        info!(target, revert, "resumed persisted top-up");
     }
 
     /// After an `MSI_Event`, treats EC changes to the hotkey-owned settings
@@ -497,7 +691,11 @@ impl<B: EcBackend> Shared<B> {
         if let Some(want) = st.expected.keyboard_backlight {
             match self.controller.read_keyboard_backlight() {
                 Ok(Some(level)) if level != want => {
-                    info!(from = want, to = level, "keyboard backlight changed by hardware key: adopted");
+                    info!(
+                        from = want,
+                        to = level,
+                        "keyboard backlight changed by hardware key: adopted"
+                    );
                     st.expected.keyboard_backlight = Some(level);
                 }
                 Ok(_) => {}
@@ -550,7 +748,10 @@ impl<B: EcBackend> Shared<B> {
 
     /// One policy step: sample, decide, write what changed (or drifted),
     /// record the intended state. Returns the write receipt and decision.
-    fn tick_locked(&self, st: &mut State) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
+    fn tick_locked(
+        &self,
+        st: &mut State,
+    ) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
         let os = st.sensors.sample();
         st.last_os = os;
         self.check_top_up_locked(st, os);
@@ -689,14 +890,19 @@ impl<B: EcBackend> Shared<B> {
     fn status(&self) -> Result<StatusSnapshot, EcError> {
         let st = self.lock_state();
         let os = st.last_os;
-        let telemetry =
-            self.controller
-                .read_telemetry_ec(os.ac_online, os.battery_pct, os.charge_rate_mw, os.cpu_util_pct)?;
+        let telemetry = self.controller.read_telemetry_ec(
+            os.ac_online,
+            os.battery_pct,
+            os.charge_rate_mw,
+            os.cpu_util_pct,
+        )?;
         let d = st.last_decision.as_ref();
         Ok(StatusSnapshot {
             telemetry,
             auto_mode_enabled: st.engine.active_override().is_none(),
-            noise_budget: d.map_or(st.engine.config().default_noise_budget, |d| d.effective_budget),
+            noise_budget: d.map_or(st.engine.config().default_noise_budget, |d| {
+                d.effective_budget
+            }),
             presence: st.presence.state(),
             blend_t: st.engine.blend_t(),
             active_override_remaining_secs: d.and_then(|d| d.override_remaining_secs),
@@ -705,11 +911,17 @@ impl<B: EcBackend> Shared<B> {
             top_up_active: st.top_up_active,
             top_up_revert_pct: st.top_up_revert_pct.filter(|_| st.top_up_active),
             top_up_target_pct: st.top_up_target_pct.filter(|_| st.top_up_active),
+            state_warning: st.state_warning.clone(),
         })
     }
 
     /// Records a single verified preference write as the last receipt.
-    fn preference_applied(&self, st: &mut State, v: RegisterVerification, note: String) -> Response {
+    fn preference_applied(
+        &self,
+        st: &mut State,
+        v: RegisterVerification,
+        note: String,
+    ) -> Response {
         let r = VerificationReceipt::from_operations(vec![v]).with_note(note);
         st.last_receipt = Some(r.clone());
         Response::Applied(r)
@@ -727,7 +939,10 @@ impl<B: EcBackend> Shared<B> {
                 warn!("{verb}: os_power restore failed: {e}");
             }
         }
-        let mut note = format!("{verb} {path}{}", if changed { "" } else { " (no changes)" });
+        let mut note = format!(
+            "{verb} {path}{}",
+            if changed { "" } else { " (no changes)" }
+        );
         if st.in_standby {
             note.push_str("; standby: applies when the display wakes");
         } else {
@@ -788,7 +1003,11 @@ impl<B: EcBackend> Shared<B> {
                 );
             }
         };
-        if let Some(dir) = self.config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        if let Some(dir) = self
+            .config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
             if let Err(e) = std::fs::create_dir_all(dir) {
                 return Response::error(
                     error_codes::INTERNAL,
@@ -811,13 +1030,12 @@ impl<B: EcBackend> Shared<B> {
         match self.controller.set_charge_limit(percent) {
             Ok(v) => {
                 let mut note = format!("charge limit set to {percent}%");
-                if std::mem::take(&mut st.top_up_active) {
+                if st.top_up_active {
                     if let Some(r) = st.top_up_revert_pct {
                         note.push_str(&format!("; top-up cancelled (would have reverted to {r}%)"));
                     }
                 }
-                st.top_up_revert_pct = None;
-                st.top_up_target_pct = None;
+                self.clear_top_up_locked(&mut st);
                 st.expected.charge_limit_pct = Some(percent);
                 self.preference_applied(&mut st, v, note)
             }
@@ -890,11 +1108,30 @@ impl<B: EcBackend> Shared<B> {
                 "top-up target {target}% must be greater than revert limit {revert}%"
             )));
         }
+        // Write-ahead: persist before raising the limit, so a crash can never
+        // leave a raised limit that no restarted daemon knows to revert.
+        let previous = Self::current_top_up(&st);
+        let started_at_unix = state_store::now_unix_secs();
+        let next = PersistedTopUp {
+            target_pct: target,
+            revert_pct: revert,
+            started_at_unix,
+        };
+        if let Err(e) = self.persist_top_up(Some(next)) {
+            warn!("start_top_up: {e}; charge limit unchanged");
+            return Response::error(
+                error_codes::INTERNAL,
+                format!("cannot persist top-up state ({e}); charge limit unchanged"),
+            );
+        }
+        st.state_warning = None;
         match self.controller.set_charge_limit(target) {
             Ok(v) => {
                 st.top_up_active = true;
                 st.top_up_revert_pct = Some(revert);
                 st.top_up_target_pct = Some(target);
+                st.top_up_started_at_unix = Some(started_at_unix);
+                st.top_up_ac_offline_since = None;
                 st.expected.charge_limit_pct = Some(target);
                 let note = format!(
                     "top-up started: charge limit {target}%; auto-reverts to {revert}% \
@@ -905,6 +1142,11 @@ impl<B: EcBackend> Shared<B> {
             }
             Err(e) => {
                 warn!("start_top_up failed: {e}");
+                // Roll back to whatever was persisted before (nothing, or the
+                // still-running earlier top-up).
+                if let Err(re) = self.persist_top_up(previous) {
+                    warn!("start_top_up: rolling back persisted state failed: {re}");
+                }
                 ec_error_response(&e)
             }
         }
@@ -923,9 +1165,7 @@ impl<B: EcBackend> Shared<B> {
             .unwrap_or_else(|| Self::fallback_revert_pct(&st));
         match self.controller.set_charge_limit(revert) {
             Ok(v) => {
-                st.top_up_active = false;
-                st.top_up_revert_pct = None;
-                st.top_up_target_pct = None;
+                self.clear_top_up_locked(&mut st);
                 st.expected.charge_limit_pct = Some(revert);
                 self.preference_applied(
                     &mut st,
@@ -941,17 +1181,18 @@ impl<B: EcBackend> Shared<B> {
     }
 
     fn handle(&self, req: Request) -> Response {
-        let applied = |r: Result<(VerificationReceipt, PolicyDecision), EcError>,
-                       check: &dyn Fn(&PolicyDecision) -> Option<String>| match r {
-            Ok((receipt, d)) => Response::Applied(match check(&d) {
-                Some(n) => append_note(receipt, &n),
-                None => receipt,
-            }),
-            Err(e) => {
-                warn!("request failed: {e}");
-                ec_error_response(&e)
-            }
-        };
+        let applied =
+            |r: Result<(VerificationReceipt, PolicyDecision), EcError>,
+             check: &dyn Fn(&PolicyDecision) -> Option<String>| match r {
+                Ok((receipt, d)) => Response::Applied(match check(&d) {
+                    Some(n) => append_note(receipt, &n),
+                    None => receipt,
+                }),
+                Err(e) => {
+                    warn!("request failed: {e}");
+                    ec_error_response(&e)
+                }
+            };
         match req {
             Request::Ping => Response::pong(),
             Request::GetStatus => match self.status() {
@@ -966,7 +1207,10 @@ impl<B: EcBackend> Shared<B> {
                         st.force_reapply = true;
                     }
                 }
-                applied(self.apply_now(Audit::Full, |e, _| e.clear_override()), &|_| None)
+                applied(
+                    self.apply_now(Audit::Full, |e, _| e.clear_override()),
+                    &|_| None,
+                )
             }
             Request::SetShiftMode { mode, duration } => {
                 let duration = duration.unwrap_or(DEFAULT_OVERRIDE_DURATION);
@@ -1039,7 +1283,11 @@ impl<B: EcBackend> Shared<B> {
                 match self.controller.set_keyboard_backlight(level) {
                     Ok(v) => {
                         st.expected.keyboard_backlight = Some(level);
-                        self.preference_applied(&mut st, v, format!("keyboard backlight set to level {level}"))
+                        self.preference_applied(
+                            &mut st,
+                            v,
+                            format!("keyboard backlight set to level {level}"),
+                        )
                     }
                     Err(e) => {
                         warn!("set_keyboard_backlight failed: {e}");
@@ -1053,7 +1301,11 @@ impl<B: EcBackend> Shared<B> {
                 match self.controller.set_fn_swap(swapped) {
                     Ok(v) => {
                         st.expected.fn_swapped = Some(swapped);
-                        let note = if swapped { "Win/Fn keys swapped" } else { "Win/Fn keys normal" };
+                        let note = if swapped {
+                            "Win/Fn keys swapped"
+                        } else {
+                            "Win/Fn keys normal"
+                        };
                         self.preference_applied(&mut st, v, note.into())
                     }
                     Err(e) => {
@@ -1064,6 +1316,24 @@ impl<B: EcBackend> Shared<B> {
             }
             Request::ProbeHardware => self.probe_hardware(),
             Request::PreviewCurve { curve, ttl_secs } => self.preview_curve(curve, ttl_secs),
+            Request::GetCapabilities => {
+                let b = self.controller.board();
+                Response::Capabilities(BoardCapabilities {
+                    board_id: b.board_id.clone(),
+                    model: b.model.clone(),
+                    firmware: self.firmware.clone(),
+                    fan_count: b.fan_count,
+                    min_speed: b.min_speed,
+                    max_speed: b.max_speed,
+                    has_gpu_fan: b.gpu_fan.is_some(),
+                    gpu_curve_writable: b.gpu_fan.is_some(),
+                    charge_limit_range: b.charge_limit.map(|c| (c.min_pct, c.max_pct)),
+                    keyboard_backlight_max: b.keyboard_backlight.map(|k| k.max_level),
+                    has_fn_swap: b.fn_swap.is_some(),
+                    has_webcam: b.webcam.is_some(),
+                    has_usb_share: b.usb_share.is_some(),
+                })
+            }
         }
     }
 
@@ -1128,7 +1398,22 @@ impl<B: EcBackend> Shared<B> {
                     break;
                 }
                 if st.in_standby {
-                    st = self.wake.wait(st).unwrap_or_else(|p| p.into_inner());
+                    // Asleep until an event, unless a top-up's unplug
+                    // debounce is pending: then wake when it expires (paced
+                    // by `next`, so a failing revert write cannot spin).
+                    st = match self.top_up_debounce_deadline(&st).map(|d| d.max(next)) {
+                        Some(deadline) => {
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            self.wake
+                                .wait_timeout(st, deadline - now)
+                                .unwrap_or_else(|p| p.into_inner())
+                                .0
+                        }
+                        None => self.wake.wait(st).unwrap_or_else(|p| p.into_inner()),
+                    };
                     continue;
                 }
                 let now = Instant::now();
@@ -1152,8 +1437,9 @@ impl<B: EcBackend> Shared<B> {
                     let os = st.sensors.sample();
                     st.last_os = os;
                     st.presence.set_ac_online(os.ac_online);
-                    // AC unplugged while asleep still ends a top-up: a
-                    // forgotten 100% limit is exactly what it must avoid.
+                    // AC unplugged while asleep still ends a top-up (after
+                    // the debounce): a forgotten 100% limit is exactly what
+                    // it must avoid.
                     self.check_top_up_locked(&mut st, os);
                     let shift = if os.ac_online {
                         ShiftMode::Silent
@@ -1217,7 +1503,13 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
     ///    is a [`EcError::FirmwareMismatch`].
     /// 2. Cooler Boost off.
     /// 3. `safe_fallback_curve` applied (verified).
-    pub fn start(backend: B, sensors: Box<dyn OsSensors>, opts: RuntimeOptions) -> Result<Self, DaemonError> {
+    /// 4. A top-up persisted in `opts.state_path` is resumed, expired or
+    ///    discarded (see `recover_top_up_locked`).
+    pub fn start(
+        backend: B,
+        sensors: Box<dyn OsSensors>,
+        opts: RuntimeOptions,
+    ) -> Result<Self, DaemonError> {
         let fw = backend.read_firmware_version()?;
         let board = resolve_board(opts.boards_dir.as_deref(), &fw)?;
         let config = load_or_create_config(&opts.config_path, &board)?;
@@ -1227,12 +1519,20 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         info!(firmware = %fw, board = %controller.board().board_id, "EC firmware verified");
         controller.set_cooler_boost(false)?;
         let safe = controller.apply_fan_curve(&config.safe_fallback_curve)?;
-        info!(writes = safe.operations.len(), "startup: cooler boost off, safe fallback curve applied");
+        info!(
+            writes = safe.operations.len(),
+            "startup: cooler boost off, safe fallback curve applied"
+        );
 
         let default_budget: NoiseBudget = config.default_noise_budget;
+        let lock_state_acl = opts.state_path.as_deref() == Some(default_state_path().as_path());
         let shared = Arc::new(Shared {
             controller,
+            firmware: fw,
             config_path: opts.config_path.clone(),
+            state_path: opts.state_path.clone(),
+            lock_state_acl,
+            top_up_unplug_debounce: opts.top_up_unplug_debounce,
             smbios: Mutex::new(opts.smbios.clone()),
             state: Mutex::new(State {
                 engine: AutoModeEngine::new(config.clone()),
@@ -1254,6 +1554,9 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 top_up_active: false,
                 top_up_revert_pct: None,
                 top_up_target_pct: None,
+                top_up_started_at_unix: None,
+                top_up_ac_offline_since: None,
+                state_warning: None,
                 hotkey_pending: false,
                 preview_curve: None,
                 os_power: if cfg!(test) {
@@ -1269,11 +1572,16 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             tick_interval: opts.tick_interval,
         });
 
-        // First policy decision synchronously, so status is populated at once.
+        // Resume a persisted top-up, then make the first policy decision
+        // synchronously so status is populated at once (that tick also
+        // starts the unplug debounce if AC is already offline).
         {
             let mut st = shared.lock_state();
+            shared.recover_top_up_locked(&mut st);
             match shared.tick_locked(&mut st) {
-                Ok((_, d)) => info!(budget = ?default_budget, shift = ?d.shift_mode, "Auto-Mode engaged"),
+                Ok((_, d)) => {
+                    info!(budget = ?default_budget, shift = ?d.shift_mode, "Auto-Mode engaged")
+                }
                 Err(e) => warn!("initial policy tick failed (will retry): {e}"),
             }
         }
@@ -1396,6 +1704,46 @@ impl<B: EcBackend + 'static> Drop for DaemonRuntime<B> {
     }
 }
 
+/// Reverts any persisted top-up for the detected board, removes `state.json`,
+/// disables Cooler Boost, and restores firmware `FanMode::Auto`. Used by
+/// `msi-ec-daemon reset-ec` before uninstallation.
+pub fn reset_ec_with_backend<B: EcBackend>(
+    backend: B,
+    boards_dir: Option<&Path>,
+    state_path: Option<&Path>,
+    controller_cfg: ControllerConfig,
+) -> Result<(), EcError> {
+    let fw = backend.read_firmware_version()?;
+    let board = resolve_board(boards_dir, &fw)?;
+    let controller = EcController::with_config(backend, board.clone(), controller_cfg);
+    if let Some(sp) = state_path {
+        match state_store::load(sp) {
+            Ok(Some(ps)) if ps.board_id == board.board_id => {
+                if let (Some(tu), Some(cl)) = (ps.top_up, board.charge_limit) {
+                    let revert = tu.revert_pct.clamp(cl.min_pct, cl.max_pct);
+                    controller.set_charge_limit(revert)?;
+                    info!(revert, "reset-ec: restored persisted top-up charge limit");
+                }
+            }
+            Ok(Some(ps)) => {
+                warn!(
+                    persisted = %ps.board_id,
+                    board = %board.board_id,
+                    "reset-ec: persisted state belongs to another board; leaving charge limit untouched"
+                );
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!("reset-ec: persisted state unreadable ({e}); leaving charge limit untouched");
+            }
+        }
+        state_store::remove(sp);
+    }
+    controller.set_cooler_boost(false)?;
+    controller.set_fan_mode(FanMode::Auto)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1429,7 +1777,10 @@ mod tests {
         // Re-load the written file.
         assert_eq!(load_or_create_config(&p, &board).unwrap(), c);
         std::fs::write(&p, "slew_up_per_min = 0.0\n").unwrap();
-        assert!(matches!(load_or_create_config(&p, &board), Err(DaemonError::Config { .. })));
+        assert!(matches!(
+            load_or_create_config(&p, &board),
+            Err(DaemonError::Config { .. })
+        ));
         std::fs::write(&p, "nonsense_key = 1\n").unwrap();
         assert!(load_or_create_config(&p, &board).is_err());
     }
@@ -1444,7 +1795,10 @@ mod tests {
             Duration::from_secs(3600),
         );
         let r = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts);
-        assert!(matches!(r, Err(DaemonError::Ec(EcError::FirmwareMismatch { .. }))));
+        assert!(matches!(
+            r,
+            Err(DaemonError::Ec(EcError::FirmwareMismatch { .. }))
+        ));
     }
 
     #[test]
@@ -1457,13 +1811,18 @@ mod tests {
             temp_config("seq"),
             Duration::from_secs(3600),
         );
-        let mut rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(FixedSensors::default()), opts).unwrap();
+        let mut rt =
+            DaemonRuntime::start(Arc::clone(&mock), Box::new(FixedSensors::default()), opts)
+                .unwrap();
         // Cooler boost off first (RMW preserved bit 1), then the safe curve.
         let log = mock.write_log();
         assert_eq!(log[0], (b.cooler_boost_reg, 0x02));
         assert_eq!(log[1], (b.fan_mode_reg, b.fan_modes.advanced));
         assert_eq!(log[2].0, b.up_threshold_regs[0]);
-        assert_eq!(log[2].1, DaemonConfig::default().safe_fallback_curve.up_thresholds[0]);
+        assert_eq!(
+            log[2].1,
+            DaemonConfig::default().safe_fallback_curve.up_thresholds[0]
+        );
         assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Advanced);
 
         rt.shutdown();
@@ -1485,10 +1844,18 @@ mod tests {
             panic!()
         };
         assert!(r.verified, "{r:?}");
-        assert!(r.operations.iter().any(|o| o.reg == b.shift_mode_reg && o.expected == b.shift_modes.silent));
-        assert_eq!(rt.controller().read_shift_mode().unwrap(), ShiftMode::Silent);
+        assert!(r
+            .operations
+            .iter()
+            .any(|o| o.reg == b.shift_mode_reg && o.expected == b.shift_modes.silent));
+        assert_eq!(
+            rt.controller().read_shift_mode().unwrap(),
+            ShiftMode::Silent
+        );
 
-        let Response::Status(s) = rt.handle_request(Request::GetStatus) else { panic!() };
+        let Response::Status(s) = rt.handle_request(Request::GetStatus) else {
+            panic!()
+        };
         assert!(!s.auto_mode_enabled);
         assert_eq!(s.telemetry.shift_mode, ShiftMode::Silent);
 
@@ -1500,7 +1867,9 @@ mod tests {
             panic!()
         };
         assert!(r.verified);
-        let Response::Status(s) = rt.handle_request(Request::GetStatus) else { panic!() };
+        let Response::Status(s) = rt.handle_request(Request::GetStatus) else {
+            panic!()
+        };
         assert_eq!(s.noise_budget, NoiseBudget::Quiet);
         assert_eq!(s.telemetry.shift_mode, ShiftMode::Silent);
         assert!(s.active_override_remaining_secs.is_some());
@@ -1514,21 +1883,31 @@ mod tests {
         assert!(r.verified);
         assert!(rt.controller().read_cooler_boost().unwrap());
 
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert!(v.verified, "{v:?}");
 
         // Tamper with the EC: verify_state reports it without writing.
         let writes = rt.controller().backend().write_log().len();
-        rt.controller().backend().poke(b.shift_mode_reg, b.shift_modes.high_performance);
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        rt.controller()
+            .backend()
+            .poke(b.shift_mode_reg, b.shift_modes.high_performance);
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert!(!v.verified);
         assert_eq!(rt.controller().backend().write_log().len(), writes);
 
         // Auto mode clears the override and corrects the drift.
-        let Response::Applied(r) = rt.handle_request(Request::SetAutoMode) else { panic!() };
+        let Response::Applied(r) = rt.handle_request(Request::SetAutoMode) else {
+            panic!()
+        };
         assert!(r.verified, "{r:?}");
         assert!(!rt.controller().read_cooler_boost().unwrap());
-        let Response::Status(s) = rt.handle_request(Request::GetStatus) else { panic!() };
+        let Response::Status(s) = rt.handle_request(Request::GetStatus) else {
+            panic!()
+        };
         assert!(s.auto_mode_enabled);
         assert_eq!(s.telemetry.shift_mode, ShiftMode::Balanced);
 
@@ -1555,7 +1934,9 @@ mod tests {
         assert_eq!(e.code, error_codes::BACKEND);
         // A sticky bit defeats read-back verification.
         let b = BoardProfile::ms_14c4();
-        rt.controller().backend().set_sticky_bits(b.shift_mode_reg, 0xFF, b.shift_modes.balanced);
+        rt.controller()
+            .backend()
+            .set_sticky_bits(b.shift_mode_reg, 0xFF, b.shift_modes.balanced);
         let Response::Error(e) = rt.handle_request(Request::SetShiftMode {
             mode: ShiftMode::HighPerformance,
             duration: None,
@@ -1570,14 +1951,20 @@ mod tests {
         let rt = start("resume", seeded_mock_backend());
         let b = BoardProfile::ms_14c4();
         // Firmware reset the EC during S0ix.
-        rt.controller().backend().poke(b.fan_mode_reg, b.fan_modes.auto);
+        rt.controller()
+            .backend()
+            .poke(b.fan_mode_reg, b.fan_modes.auto);
         rt.controller().backend().clear_write_log();
         rt.notify(PresenceEvent::DisplayOn(false));
         rt.notify(PresenceEvent::DisplayOn(true));
         // Run the pending tick synchronously via an IPC command.
-        let Response::Applied(_) = rt.handle_request(Request::SetAutoMode) else { panic!() };
+        let Response::Applied(_) = rt.handle_request(Request::SetAutoMode) else {
+            panic!()
+        };
         let log = rt.controller().backend().write_log();
-        assert!(log.iter().any(|&(r, v)| r == b.fan_mode_reg && v == b.fan_modes.advanced));
+        assert!(log
+            .iter()
+            .any(|&(r, v)| r == b.fan_mode_reg && v == b.fan_modes.advanced));
         assert!(log.iter().any(|&(r, _)| r == b.shift_mode_reg));
         assert!(log.iter().any(|&(r, _)| r == b.cooler_boost_reg));
     }
@@ -1614,7 +2001,8 @@ mod tests {
             path.clone(),
             Duration::from_secs(3600),
         );
-        let rt = DaemonRuntime::start(Arc::new(seeded_mock_backend()), Box::new(sensors), opts).unwrap();
+        let rt =
+            DaemonRuntime::start(Arc::new(seeded_mock_backend()), Box::new(sensors), opts).unwrap();
         (rt, path)
     }
 
@@ -1659,33 +2047,71 @@ mod tests {
 
         let r = applied(rt.handle_request(Request::SetChargeLimit { percent: 80 }));
         assert!(r.verified);
-        assert_eq!(r.operations, vec![RegisterVerification { reg: 0xD7, before: 0xBC, expected: 0xD0, actual: 0xD0, retries: 0 }]);
+        assert_eq!(
+            r.operations,
+            vec![RegisterVerification {
+                reg: 0xD7,
+                before: 0xBC,
+                expected: 0xD0,
+                actual: 0xD0,
+                retries: 0
+            }]
+        );
         let r = applied(rt.handle_request(Request::SetKeyboardBacklight { level: 2 }));
         assert_eq!((r.operations[0].reg, r.operations[0].actual), (0xD3, 0x82));
         m.poke(0xE8, 0x03);
         let r = applied(rt.handle_request(Request::SetFnSwap { swapped: true }));
-        assert_eq!((r.operations[0].reg, r.operations[0].expected), (0xE8, 0x13));
+        assert_eq!(
+            (r.operations[0].reg, r.operations[0].expected),
+            (0xE8, 0x13)
+        );
         let s = status_of(&rt);
         assert_eq!(
-            (s.telemetry.charge_limit_pct, s.telemetry.keyboard_backlight, s.telemetry.fn_swapped),
+            (
+                s.telemetry.charge_limit_pct,
+                s.telemetry.keyboard_backlight,
+                s.telemetry.fn_swapped
+            ),
             (Some(80), Some(2), Some(true))
         );
-        assert_eq!(s.last_receipt.unwrap().note.as_deref(), Some("Win/Fn keys swapped"));
+        assert_eq!(
+            s.last_receipt.unwrap().note.as_deref(),
+            Some("Win/Fn keys swapped")
+        );
 
         // Out-of-range values never reach the EC.
         let writes = m.write_log().len();
-        assert_eq!(error_code(rt.handle_request(Request::SetChargeLimit { percent: 40 })), error_codes::INVALID_ARGUMENT);
-        assert_eq!(error_code(rt.handle_request(Request::SetKeyboardBacklight { level: 4 })), error_codes::INVALID_ARGUMENT);
+        assert_eq!(
+            error_code(rt.handle_request(Request::SetChargeLimit { percent: 40 })),
+            error_codes::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            error_code(rt.handle_request(Request::SetKeyboardBacklight { level: 4 })),
+            error_codes::INVALID_ARGUMENT
+        );
         assert_eq!(m.write_log().len(), writes);
 
         // verify_state audits the tracked preferences.
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert!(v.verified, "{v:?}");
-        assert!([0xD7, 0xD3, 0xE8].iter().all(|r| v.operations.iter().any(|o| o.reg == *r)));
+        assert!([0xD7, 0xD3, 0xE8]
+            .iter()
+            .all(|r| v.operations.iter().any(|o| o.reg == *r)));
         m.poke(0xD3, 0x80);
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert!(!v.verified);
-        assert_eq!(v.operations.iter().filter(|o| !o.is_ok()).map(|o| o.reg).collect::<Vec<_>>(), vec![0xD3]);
+        assert_eq!(
+            v.operations
+                .iter()
+                .filter(|o| !o.is_ok())
+                .map(|o| o.reg)
+                .collect::<Vec<_>>(),
+            vec![0xD3]
+        );
         m.poke(0xD3, 0x82);
 
         // Policy ticks, standby handover and shutdown never touch them.
@@ -1696,12 +2122,22 @@ mod tests {
             let mut st = rt.shared.lock_state();
             rt.shared.enter_standby_locked(&mut st);
             assert!(st.in_standby);
-            assert_eq!(st.expected.charge_limit_pct, Some(80), "standby keeps tracking");
+            assert_eq!(
+                st.expected.charge_limit_pct,
+                Some(80),
+                "standby keeps tracking"
+            );
         }
         rt.shutdown();
         let touched: Vec<u8> = m.write_log().iter().map(|(r, _)| *r).collect();
-        assert!(!touched.iter().any(|r| [0xD7, 0xD3, 0xE8].contains(r)), "{touched:x?}");
-        assert_eq!((m.peek(0xD7), m.peek(0xD3), m.peek(0xE8)), (0xD0, 0x82, 0x13));
+        assert!(
+            !touched.iter().any(|r| [0xD7, 0xD3, 0xE8].contains(r)),
+            "{touched:x?}"
+        );
+        assert_eq!(
+            (m.peek(0xD7), m.peek(0xD3), m.peek(0xE8)),
+            (0xD0, 0x82, 0x13)
+        );
     }
 
     #[test]
@@ -1721,7 +2157,10 @@ mod tests {
         assert!(r.verified);
         assert_eq!(r.operations[0].expected, 0x80 + 100);
         let note = r.note.unwrap();
-        assert!(note.contains("auto-reverts to 60%") && note.contains("99%"), "{note}");
+        assert!(
+            note.contains("auto-reverts to 60%") && note.contains("99%"),
+            "{note}"
+        );
         let s = status_of(&rt);
         assert!(s.top_up_active);
         assert_eq!(s.top_up_revert_pct, Some(60));
@@ -1744,17 +2183,31 @@ mod tests {
         assert!(!s.top_up_active);
         assert_eq!(s.top_up_revert_pct, None);
         assert_eq!(s.telemetry.charge_limit_pct, Some(60));
-        assert!(s.last_receipt.unwrap().note.unwrap().contains("battery reached 99%"));
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        assert!(s
+            .last_receipt
+            .unwrap()
+            .note
+            .unwrap()
+            .contains("battery reached 99%"));
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert!(v.verified);
-        assert!(v.operations.iter().any(|o| o.reg == 0xD7 && o.expected == 0x80 + 60));
+        assert!(v
+            .operations
+            .iter()
+            .any(|o| o.reg == 0xD7 && o.expected == 0x80 + 60));
     }
 
     #[test]
     fn top_up_reverts_on_ac_unplug_and_can_be_cancelled() {
         let sensors = SharedSensors::default();
         sensors.set(|o| o.battery_pct = 50);
-        let (rt, _) = start_with_sensors("topup-unplug", sensors.clone(), Some("default_charge_limit_pct = 70\n"));
+        let (rt, _) = start_with_sensors(
+            "topup-unplug",
+            sensors.clone(),
+            Some("default_charge_limit_pct = 70\n"),
+        );
         let m = Arc::clone(rt.controller().backend());
 
         // Explicit revert target.
@@ -1830,7 +2283,10 @@ mod tests {
         {
             let mut st = rt.shared.lock_state();
             rt.shared.enter_standby_locked(&mut st);
-            assert!(st.top_up_active, "handover itself leaves the top-up running");
+            assert!(
+                st.top_up_active,
+                "handover itself leaves the top-up running"
+            );
             sensors.set(|o| o.ac_online = false);
             let os = st.sensors.sample();
             rt.shared.check_top_up_locked(&mut st, os);
@@ -1902,41 +2358,274 @@ mod tests {
         assert!(!status_of(&rt).top_up_active);
     }
 
+    fn temp_state(tag: &str) -> PathBuf {
+        let p = temp_config(tag).with_file_name("state").join("state.json");
+        let _ = std::fs::remove_file(&p);
+        p
+    }
+
+    /// Like `start_with_sensors`, but on a caller-owned EC and with top-ups
+    /// persisted to `state_path` (so a test can "restart" the daemon).
+    fn start_persistent(
+        tag: &str,
+        sensors: &SharedSensors,
+        mock: &Arc<MockEcBackend>,
+        state_path: &Path,
+        debounce: Duration,
+    ) -> DaemonRuntime<Arc<MockEcBackend>> {
+        let config = temp_config(tag);
+        let _ = std::fs::remove_file(&config);
+        let mut opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-{tag}-{}", std::process::id()),
+            config,
+            Duration::from_secs(3600),
+        );
+        opts.state_path = Some(state_path.to_owned());
+        opts.top_up_unplug_debounce = debounce;
+        DaemonRuntime::start(Arc::clone(mock), Box::new(sensors.clone()), opts).unwrap()
+    }
+
+    fn persisted(board: &str, target_pct: u8, revert_pct: u8, started_at: u64) -> PersistedState {
+        PersistedState {
+            schema_version: STATE_SCHEMA_VERSION,
+            board_id: board.into(),
+            top_up: Some(PersistedTopUp {
+                target_pct,
+                revert_pct,
+                started_at_unix: started_at,
+            }),
+        }
+    }
+
+    #[test]
+    fn top_up_is_written_ahead_and_resumed_after_restart() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| o.battery_pct = 50);
+        let mock = Arc::new(seeded_mock_backend());
+        let path = temp_state("persist");
+
+        let rt = start_persistent("persist", &sensors, &mock, &path, Duration::ZERO);
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: Some(90),
+            revert_pct: Some(70),
+        }));
+        let saved = state_store::load(&path).unwrap().unwrap();
+        assert_eq!(saved.board_id, "MS-14C4");
+        let t = saved.top_up.unwrap();
+        assert_eq!((t.target_pct, t.revert_pct), (90, 70));
+        drop(rt); // daemon restart
+
+        let rt = start_persistent("persist", &sensors, &mock, &path, Duration::ZERO);
+        let s = status_of(&rt);
+        assert!(s.top_up_active);
+        assert_eq!(
+            (s.top_up_target_pct, s.top_up_revert_pct),
+            (Some(90), Some(70))
+        );
+        assert_eq!(s.state_warning, None);
+
+        // Completion reverts the limit and deletes the state.
+        sensors.set(|o| o.battery_pct = 90);
+        tick(&rt);
+        assert_eq!(mock.peek(0xD7), 0x80 + 70);
+        assert!(!status_of(&rt).top_up_active);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn failed_ec_write_rolls_back_persisted_state() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| o.battery_pct = 50);
+        let mock = Arc::new(seeded_mock_backend());
+        let path = temp_state("rollback");
+        let rt = start_persistent("rollback", &sensors, &mock, &path, Duration::ZERO);
+        let top_up = |target| {
+            rt.handle_request(Request::StartTopUp {
+                target_pct: Some(target),
+                revert_pct: Some(70),
+            })
+        };
+
+        // No earlier top-up: the write-ahead file is removed again.
+        mock.fail_next_writes(100);
+        error_code(top_up(90));
+        mock.fail_next_writes(0);
+        assert!(!path.exists());
+        assert_eq!(mock.peek(0xD7), 0x80 + 60);
+
+        // Re-trigger of a running top-up: the earlier state is restored.
+        applied(top_up(90));
+        let before = state_store::load(&path).unwrap();
+        mock.fail_next_writes(100);
+        error_code(top_up(95));
+        mock.fail_next_writes(0);
+        assert_eq!(state_store::load(&path).unwrap(), before);
+        assert_eq!(status_of(&rt).top_up_target_pct, Some(90));
+    }
+
+    #[test]
+    fn startup_recovery_never_trusts_foreign_stale_or_corrupt_state() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| o.battery_pct = 50);
+        let mock = Arc::new(seeded_mock_backend());
+        let path = temp_state("recover");
+        let now = state_store::now_unix_secs();
+        let save = |s: PersistedState| state_store::save(&path, &s, false).unwrap();
+        let boot = || {
+            let rt = start_persistent("recover", &sensors, &mock, &path, Duration::ZERO);
+            status_of(&rt)
+        };
+
+        // Another board: discarded, EC untouched.
+        mock.poke(0xD7, 0x80 + 100);
+        save(persisted("MS-OTHER", 100, 60, now));
+        assert!(!boot().top_up_active);
+        assert!(!path.exists());
+        assert_eq!(mock.peek(0xD7), 0x80 + 100);
+
+        // EC no longer holds the target (e.g. crash between write-ahead and
+        // EC write, or another tool changed it): discarded, EC untouched.
+        save(persisted("MS-14C4", 90, 60, now));
+        assert!(!boot().top_up_active);
+        assert!(!path.exists());
+        assert_eq!(mock.peek(0xD7), 0x80 + 100);
+
+        // Older than 24 h, or from the future: expired, revert restored.
+        for started in [now - state_store::TOP_UP_MAX_AGE_SECS - 10, now + 3600] {
+            mock.poke(0xD7, 0x80 + 100);
+            save(persisted("MS-14C4", 100, 60, started));
+            assert!(!boot().top_up_active);
+            assert!(!path.exists());
+            assert_eq!(mock.peek(0xD7), 0x80 + 60);
+        }
+
+        // Corrupt: warning surfaced, file kept, EC untouched.
+        mock.poke(0xD7, 0x80 + 100);
+        std::fs::write(&path, "{ not json").unwrap();
+        let s = boot();
+        assert!(!s.top_up_active);
+        assert!(s
+            .state_warning
+            .unwrap()
+            .contains("Persisted top-up state ignored"));
+        assert!(path.exists());
+        assert_eq!(mock.peek(0xD7), 0x80 + 100);
+
+        // A new top-up replaces the bad file and clears the warning.
+        let rt = start_persistent("recover", &sensors, &mock, &path, Duration::ZERO);
+        mock.poke(0xD7, 0x80 + 60);
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: Some(60),
+        }));
+        assert_eq!(status_of(&rt).state_warning, None);
+        assert!(state_store::load(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn unplug_debounce_ignores_brief_ac_loss() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| o.battery_pct = 50);
+        let mock = Arc::new(seeded_mock_backend());
+        let path = temp_state("debounce");
+        let rt = start_persistent(
+            "debounce",
+            &sensors,
+            &mock,
+            &path,
+            Duration::from_millis(400),
+        );
+        applied(rt.handle_request(Request::StartTopUp {
+            target_pct: None,
+            revert_pct: Some(70),
+        }));
+        let set_ac = |on: bool| {
+            sensors.set(|o| o.ac_online = on);
+            tick(&rt);
+        };
+
+        set_ac(false);
+        thread::sleep(Duration::from_millis(250));
+        set_ac(true); // replug resets the debounce
+        set_ac(false);
+        thread::sleep(Duration::from_millis(250));
+        set_ac(false);
+        assert!(
+            status_of(&rt).top_up_active,
+            "AC was only off for ~250 ms at a time"
+        );
+
+        thread::sleep(Duration::from_millis(250));
+        set_ac(false);
+        assert!(!status_of(&rt).top_up_active);
+        assert_eq!(mock.peek(0xD7), 0x80 + 70);
+        assert!(!path.exists());
+    }
+
     #[test]
     fn reload_config_applies_atomically_or_rolls_back() {
         let sensors = SharedSensors::default();
         let (rt, path) = start_with_sensors("reload", sensors, None);
         // Override survives a reload.
-        applied(rt.handle_request(Request::SetShiftMode { mode: ShiftMode::Silent, duration: None }));
+        applied(rt.handle_request(Request::SetShiftMode {
+            mode: ShiftMode::Silent,
+            duration: None,
+        }));
 
-        std::fs::write(&path, "default_noise_budget = \"quiet\"\ntop_up_complete_pct = 90\n").unwrap();
-        let Response::ConfigReloaded { note } = rt.handle_request(Request::ReloadConfig) else { panic!() };
+        std::fs::write(
+            &path,
+            "default_noise_budget = \"quiet\"\ntop_up_complete_pct = 90\n",
+        )
+        .unwrap();
+        let Response::ConfigReloaded { note } = rt.handle_request(Request::ReloadConfig) else {
+            panic!()
+        };
         let note = note.unwrap();
-        assert!(note.contains("reloaded") && !note.contains("no changes"), "{note}");
+        assert!(
+            note.contains("reloaded") && !note.contains("no changes"),
+            "{note}"
+        );
         {
             let st = rt.shared.lock_state();
             assert_eq!(st.engine.config().default_noise_budget, NoiseBudget::Quiet);
             assert_eq!(st.engine.config().top_up_complete_pct, 90);
-            assert_eq!(st.engine.active_override().unwrap().mode, Some(ShiftMode::Silent));
+            assert_eq!(
+                st.engine.active_override().unwrap().mode,
+                Some(ShiftMode::Silent)
+            );
         }
         let s = status_of(&rt);
         assert_eq!(s.telemetry.shift_mode, ShiftMode::Silent);
 
         // Same file again: no changes.
-        let Response::ConfigReloaded { note } = rt.handle_request(Request::ReloadConfig) else { panic!() };
+        let Response::ConfigReloaded { note } = rt.handle_request(Request::ReloadConfig) else {
+            panic!()
+        };
         assert!(note.unwrap().contains("no changes"));
 
         // Broken TOML, invalid values, unknown keys, missing file: rejected,
         // running config untouched.
-        for bad in ["default_noise_budget = ", "slew_up_per_min = 0.0\n", "bogus_key = 1\n", "top_up_complete_pct = 0\n"] {
+        for bad in [
+            "default_noise_budget = ",
+            "slew_up_per_min = 0.0\n",
+            "bogus_key = 1\n",
+            "top_up_complete_pct = 0\n",
+        ] {
             std::fs::write(&path, bad).unwrap();
-            assert_eq!(error_code(rt.handle_request(Request::ReloadConfig)), error_codes::INVALID_CONFIG, "{bad:?}");
+            assert_eq!(
+                error_code(rt.handle_request(Request::ReloadConfig)),
+                error_codes::INVALID_CONFIG,
+                "{bad:?}"
+            );
             let st = rt.shared.lock_state();
             assert_eq!(st.engine.config().default_noise_budget, NoiseBudget::Quiet);
             assert_eq!(st.engine.config().top_up_complete_pct, 90);
         }
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(error_code(rt.handle_request(Request::ReloadConfig)), error_codes::INVALID_CONFIG);
+        assert_eq!(
+            error_code(rt.handle_request(Request::ReloadConfig)),
+            error_codes::INVALID_CONFIG
+        );
     }
 
     #[test]
@@ -1953,7 +2642,13 @@ mod tests {
             error_codes::INVALID_CONFIG
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before_disk);
-        assert!(!rt.shared.lock_state().engine.config().os_power_hints_enabled);
+        assert!(
+            !rt.shared
+                .lock_state()
+                .engine
+                .config()
+                .os_power_hints_enabled
+        );
 
         // Valid TOML persists canonically to disk and updates live config.
         let cfg = DaemonConfig {
@@ -1962,7 +2657,8 @@ mod tests {
             ..Default::default()
         };
         let toml = cfg.to_toml_string().unwrap();
-        let Response::ConfigReloaded { note } = rt.handle_request(Request::SaveConfig { toml }) else {
+        let Response::ConfigReloaded { note } = rt.handle_request(Request::SaveConfig { toml })
+        else {
             panic!()
         };
         assert!(note.unwrap().contains("saved "), "expected saved note");
@@ -1984,16 +2680,28 @@ mod tests {
         assert!(status_of(&rt).auto_mode_enabled);
 
         // Without an MSI_Event, a changed bit is drift and gets corrected.
-        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) | b.cooler_boost_mask);
+        m.poke(
+            b.cooler_boost_reg,
+            m.peek(b.cooler_boost_reg) | b.cooler_boost_mask,
+        );
         tick(&rt);
-        assert!(!rt.controller().read_cooler_boost().unwrap(), "drift corrected");
+        assert!(
+            !rt.controller().read_cooler_boost().unwrap(),
+            "drift corrected"
+        );
 
         // Hardware key ON + MSI_Event: adopted as a 300 s override, no write.
-        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) | b.cooler_boost_mask);
+        m.poke(
+            b.cooler_boost_reg,
+            m.peek(b.cooler_boost_reg) | b.cooler_boost_mask,
+        );
         m.clear_write_log();
         rt.notify_hardware_hotkey_event();
         tick(&rt);
-        assert!(rt.controller().read_cooler_boost().unwrap(), "hardware key press kept");
+        assert!(
+            rt.controller().read_cooler_boost().unwrap(),
+            "hardware key press kept"
+        );
         assert!(
             !m.write_log().iter().any(|(r, _)| *r == b.cooler_boost_reg),
             "{:x?}",
@@ -2009,11 +2717,16 @@ mod tests {
         let s = status_of(&rt);
         assert!(!s.auto_mode_enabled);
         assert!(s.active_override_remaining_secs.unwrap() <= 300);
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert!(v.verified, "{v:?}");
 
         // Hardware key OFF + MSI_Event: the Cooler Boost override is cleared.
-        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask);
+        m.poke(
+            b.cooler_boost_reg,
+            m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask,
+        );
         rt.notify_hardware_hotkey_event();
         tick(&rt);
         assert!(!rt.controller().read_cooler_boost().unwrap());
@@ -2021,9 +2734,18 @@ mod tests {
         assert!(status_of(&rt).auto_mode_enabled);
 
         // OFF while a shift override is active keeps the shift override.
-        applied(rt.handle_request(Request::SetShiftMode { mode: ShiftMode::Silent, duration: None }));
-        applied(rt.handle_request(Request::SetCoolerBoost { enabled: true, duration: None }));
-        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask);
+        applied(rt.handle_request(Request::SetShiftMode {
+            mode: ShiftMode::Silent,
+            duration: None,
+        }));
+        applied(rt.handle_request(Request::SetCoolerBoost {
+            enabled: true,
+            duration: None,
+        }));
+        m.poke(
+            b.cooler_boost_reg,
+            m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask,
+        );
         rt.notify_hardware_hotkey_event();
         tick(&rt);
         assert!(!rt.controller().read_cooler_boost().unwrap());
@@ -2037,18 +2759,27 @@ mod tests {
         let (rt, _) = start_with_sensors("hotkey-ipc", SharedSensors::default(), None);
         let m = Arc::clone(rt.controller().backend());
         let b = BoardProfile::ms_14c4();
-        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) | b.cooler_boost_mask);
+        m.poke(
+            b.cooler_boost_reg,
+            m.peek(b.cooler_boost_reg) | b.cooler_boost_mask,
+        );
         {
             // Event pending but the ticker has not run yet.
             let mut st = rt.shared.lock_state();
             st.hotkey_pending = true;
         }
         // An unrelated IPC request must not revert the key press.
-        applied(rt.handle_request(Request::SetShiftMode { mode: ShiftMode::Silent, duration: None }));
+        applied(rt.handle_request(Request::SetShiftMode {
+            mode: ShiftMode::Silent,
+            duration: None,
+        }));
         assert!(rt.controller().read_cooler_boost().unwrap());
         let st = rt.shared.lock_state();
         let o = st.engine.active_override().unwrap();
-        assert_eq!((o.mode, o.cooler_boost), (Some(ShiftMode::Silent), Some(true)));
+        assert_eq!(
+            (o.mode, o.cooler_boost),
+            (Some(ShiftMode::Silent), Some(true))
+        );
     }
 
     #[test]
@@ -2062,13 +2793,17 @@ mod tests {
         m.poke(0xD3, 0x80 + 1);
         m.poke(0xE8, 0x10);
         tick(&rt);
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert_eq!(v.operations.iter().filter(|o| !o.is_ok()).count(), 2);
 
         m.clear_write_log();
         rt.notify_hardware_hotkey_event();
         tick(&rt);
-        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
+            panic!()
+        };
         assert!(v.verified, "{v:?}");
         {
             let st = rt.shared.lock_state();
@@ -2098,7 +2833,10 @@ mod tests {
         // The ticker thread processes the wake while the display is off.
         let deadline = Instant::now() + Duration::from_secs(5);
         while rt.shared.lock_state().hotkey_pending || !rt.shared.lock_state().in_standby {
-            assert!(Instant::now() < deadline, "ticker did not process the event");
+            assert!(
+                Instant::now() < deadline,
+                "ticker did not process the event"
+            );
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -2109,8 +2847,13 @@ mod tests {
         let m = Arc::clone(rt.controller().backend());
         let snap = m.snapshot();
         m.clear_write_log();
-        let Response::ProbeReport { draft_toml, markdown, firmware, board_id, fan_count } =
-            rt.handle_request(Request::ProbeHardware)
+        let Response::ProbeReport {
+            draft_toml,
+            markdown,
+            firmware,
+            board_id,
+            fan_count,
+        } = rt.handle_request(Request::ProbeHardware)
         else {
             panic!()
         };
@@ -2132,24 +2875,41 @@ mod tests {
             fan_count,
         })
         .unwrap();
-        assert!(line.len() < msi_ec_protocol::MAX_LINE_BYTES / 2, "{}", line.len());
+        assert!(
+            line.len() < msi_ec_protocol::MAX_LINE_BYTES / 2,
+            "{}",
+            line.len()
+        );
     }
 
     #[test]
     fn board_registry_selects_external_profiles() {
-        let dir = std::env::temp_dir().join(format!("msi-oxide-ec-rt-boards-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("msi-oxide-ec-rt-boards-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let toml = msi_ec_core::board::MS_14C4_TOML
             .replace("MS-14C4", "MS-TEST")
             .replace("14C4EMS1.", "TESTEMS1.");
         std::fs::write(dir.join("ms-test.toml"), toml).unwrap();
-        assert_eq!(resolve_board(Some(&dir), "TESTEMS1.100").unwrap().board_id, "MS-TEST");
-        assert_eq!(resolve_board(Some(&dir), "14C4EMS1.116").unwrap().board_id, "MS-14C4");
-        assert_eq!(resolve_board(None, "14C4EMS1.116").unwrap().board_id, "MS-14C4");
+        assert_eq!(
+            resolve_board(Some(&dir), "TESTEMS1.100").unwrap().board_id,
+            "MS-TEST"
+        );
+        assert_eq!(
+            resolve_board(Some(&dir), "14C4EMS1.116").unwrap().board_id,
+            "MS-14C4"
+        );
+        assert_eq!(
+            resolve_board(None, "14C4EMS1.116").unwrap().board_id,
+            "MS-14C4"
+        );
         match resolve_board(Some(&dir), "16V5EMS1.107") {
             Err(EcError::FirmwareMismatch { expected, .. }) => {
-                assert!(expected.contains(&"TESTEMS1.".to_string()) && expected.contains(&"14C4EMS1.".to_string()))
+                assert!(
+                    expected.contains(&"TESTEMS1.".to_string())
+                        && expected.contains(&"14C4EMS1.".to_string())
+                )
             }
             other => panic!("{other:?}"),
         }
@@ -2158,7 +2918,10 @@ mod tests {
         let mock = seeded_mock_backend();
         mock.set_firmware("TESTEMS1.100");
         let mut opts = RuntimeOptions::hermetic(
-            format!(r"\\.\pipe\msi-oxide-ec-unit-extboard-{}", std::process::id()),
+            format!(
+                r"\\.\pipe\msi-oxide-ec-unit-extboard-{}",
+                std::process::id()
+            ),
             temp_config("extboard"),
             Duration::from_secs(3600),
         );
@@ -2186,7 +2949,10 @@ mod tests {
         rt.notify(PresenceEvent::DisplayOn(false));
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Auto);
-        assert_eq!(rt.controller().read_shift_mode().unwrap(), ShiftMode::Silent);
+        assert_eq!(
+            rt.controller().read_shift_mode().unwrap(),
+            ShiftMode::Silent
+        );
         assert!(!rt.controller().read_cooler_boost().unwrap());
 
         // Verify no EC writes happen while asleep over multiple tick intervals.
@@ -2221,7 +2987,10 @@ mod tests {
             down_deltas: [4, 4, 4, 4, 4, 3],
             speeds: [0, 30, 30, 30, 30, 100, 130],
         };
-        let Response::Error(e) = rt.handle_request(Request::PreviewCurve { curve: bad, ttl_secs: 5 }) else {
+        let Response::Error(e) = rt.handle_request(Request::PreviewCurve {
+            curve: bad,
+            ttl_secs: 5,
+        }) else {
             panic!("expected invalid curve error");
         };
         assert_eq!(e.code, error_codes::INVALID_ARGUMENT);
@@ -2252,5 +3021,65 @@ mod tests {
         rt.controller().backend().poke(b.cpu_temp_reg, 91);
         std::thread::sleep(Duration::from_millis(80));
         assert_ne!(rt.controller().read_fan_curve().unwrap(), preview);
+    }
+
+    #[test]
+    fn get_capabilities_reports_ms_14c4_features() {
+        let rt = start("caps", seeded_mock_backend());
+        let Response::Capabilities(caps) = rt.handle_request(Request::GetCapabilities) else {
+            panic!("expected Capabilities response");
+        };
+        assert_eq!(caps.board_id, "MS-14C4");
+        assert_eq!(caps.fan_count, 1);
+        assert!(!caps.has_gpu_fan);
+        assert_eq!(caps.charge_limit_range, Some((50, 100)));
+        assert_eq!(caps.keyboard_backlight_max, Some(3));
+        assert!(caps.has_fn_swap);
+        assert!(!caps.has_webcam);
+        assert!(!caps.has_usb_share);
+    }
+
+    #[test]
+    fn reset_ec_reverts_persisted_top_up_removes_state_and_sets_fan_auto() {
+        let b = BoardProfile::ms_14c4();
+        let mock = Arc::new(seeded_mock_backend());
+        mock.poke(
+            b.charge_limit.unwrap().reg,
+            b.charge_limit.unwrap().encode(100),
+        );
+        mock.poke(b.cooler_boost_reg, b.cooler_boost_mask);
+        mock.poke(b.fan_mode_reg, b.fan_modes.encode(FanMode::Advanced));
+
+        let sp = temp_config("reset-ec").with_file_name("state.json");
+        state_store::save(
+            &sp,
+            &PersistedState {
+                schema_version: STATE_SCHEMA_VERSION,
+                board_id: b.board_id.clone(),
+                top_up: Some(PersistedTopUp {
+                    target_pct: 100,
+                    revert_pct: 60,
+                    started_at_unix: state_store::now_unix_secs(),
+                }),
+            },
+            false,
+        )
+        .unwrap();
+
+        reset_ec_with_backend(
+            Arc::clone(&mock),
+            None,
+            Some(&sp),
+            ControllerConfig::IMMEDIATE,
+        )
+        .unwrap();
+
+        let cl_raw = mock.read_byte(b.charge_limit.unwrap().reg).unwrap();
+        assert_eq!(b.charge_limit.unwrap().decode(cl_raw), Some(60));
+        let cb_raw = mock.read_byte(b.cooler_boost_reg).unwrap();
+        assert_eq!(cb_raw & b.cooler_boost_mask, 0);
+        let fm_raw = mock.read_byte(b.fan_mode_reg).unwrap();
+        assert_eq!(b.fan_modes.decode(fm_raw), Some(FanMode::Auto));
+        assert!(!sp.exists());
     }
 }

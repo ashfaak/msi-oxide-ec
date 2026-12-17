@@ -57,7 +57,10 @@ impl fmt::Display for ClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ClientError::InvalidPipeName(p) => {
-                write!(f, "invalid pipe name '{p}': it must start with {PIPE_PREFIX}")
+                write!(
+                    f,
+                    "invalid pipe name '{p}': it must start with {PIPE_PREFIX}"
+                )
             }
             ClientError::NotRunning(p) => write!(
                 f,
@@ -233,7 +236,11 @@ pub fn connect(pipe: &str, busy_timeout: Duration) -> Result<PipeClient, ClientE
             Err(e) if is(&e, ERROR_ACCESS_DENIED) => {
                 return Err(ClientError::AccessDenied(pipe.to_owned()))
             }
-            Err(e) => return Err(ClientError::Io(io::Error::from_raw_os_error(e.code().0 & 0xFFFF))),
+            Err(e) => {
+                return Err(ClientError::Io(io::Error::from_raw_os_error(
+                    e.code().0 & 0xFFFF,
+                )))
+            }
         }
     }
 }
@@ -250,7 +257,7 @@ pub fn connect(pipe: &str, _busy_timeout: Duration) -> Result<PipeClient, Client
 #[cfg(test)]
 mod tests {
     use super::*;
-    use msi_ec_protocol::{error_codes, PROTOCOL_VERSION};
+    use msi_ec_protocol::error_codes;
     use std::io::Cursor;
 
     /// In-memory duplex: reads from `input`, records writes.
@@ -289,7 +296,7 @@ mod tests {
 
     #[test]
     fn exchange_writes_one_line_and_reads_one_response() {
-        let mut s = Fake::new(format!("{{\"type\":\"pong\",\"version\":\"{PROTOCOL_VERSION}\"}}\n"));
+        let mut s = Fake::new(msi_ec_protocol::encode_line(&Response::pong()).unwrap());
         let r = exchange(&mut s, &Request::Ping).unwrap();
         assert_eq!(r, Response::pong());
         assert_eq!(s.written, b"{\"type\":\"ping\"}\n");
@@ -305,7 +312,10 @@ mod tests {
 
     #[test]
     fn exchange_eof_is_disconnected() {
-        assert!(matches!(exchange(&mut Fake::new(""), &Request::Ping), Err(ClientError::Disconnected)));
+        assert!(matches!(
+            exchange(&mut Fake::new(""), &Request::Ping),
+            Err(ClientError::Disconnected)
+        ));
         // Partial line then EOF.
         assert!(matches!(
             exchange(&mut Fake::new("{\"type\":"), &Request::Ping),
@@ -317,7 +327,10 @@ mod tests {
     fn exchange_enforces_max_line_bytes() {
         let mut big = vec![b'x'; MAX_LINE_BYTES + 1];
         big.push(b'\n');
-        assert!(matches!(exchange(&mut Fake::new(big), &Request::Ping), Err(ClientError::ResponseTooLong)));
+        assert!(matches!(
+            exchange(&mut Fake::new(big), &Request::Ping),
+            Err(ClientError::ResponseTooLong)
+        ));
         // Unterminated, also over the limit: must stop reading, not buffer forever.
         let endless = vec![b'x'; MAX_LINE_BYTES * 3];
         assert!(matches!(
@@ -347,7 +360,10 @@ mod tests {
             "\\\\.\\pipe\\a\0b",
         ] {
             assert!(
-                matches!(validate_pipe_name(bad), Err(ClientError::InvalidPipeName(_))),
+                matches!(
+                    validate_pipe_name(bad),
+                    Err(ClientError::InvalidPipeName(_))
+                ),
                 "{bad:?}"
             );
         }
@@ -363,14 +379,23 @@ mod tests {
         assert!(ad.to_lowercase().contains("access denied"), "{ad}");
         let busy = ClientError::Busy("p".into(), Duration::from_secs(2)).to_string();
         assert!(busy.contains("2.0s"), "{busy}");
-        assert_eq!(ClientError::NotRunning(String::new()).code(), "daemon_not_running");
+        assert_eq!(
+            ClientError::NotRunning(String::new()).code(),
+            "daemon_not_running"
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn connect_to_missing_pipe_is_not_running() {
-        let name = format!(r"\\.\pipe\msi-oxide-ec-cli-unit-missing-{}", std::process::id());
+        let name = format!(
+            r"\\.\pipe\msi-oxide-ec-cli-unit-missing-{}",
+            std::process::id()
+        );
         let e = connect(&name, Duration::from_millis(100)).unwrap_err();
-        assert!(matches!(e, ClientError::NotRunning(ref p) if *p == name), "{e:?}");
+        assert!(
+            matches!(e, ClientError::NotRunning(ref p) if *p == name),
+            "{e:?}"
+        );
     }
 }

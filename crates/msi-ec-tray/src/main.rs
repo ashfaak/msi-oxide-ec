@@ -7,6 +7,7 @@ mod icon;
 mod pipe_client;
 mod rules;
 mod sensors;
+mod single_instance;
 mod startup;
 mod ui;
 
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use clap::Parser;
-use msi_ec_protocol::{NoiseBudget, Request, Response, PIPE_NAME};
+use msi_ec_protocol::{BoardCapabilities, NoiseBudget, Request, Response, PIPE_NAME};
 use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
 
@@ -24,7 +25,10 @@ use crate::rules::evaluate_rules;
 use crate::ui::{SharedState, TrayApp, TrayHandles, TrayMenuIds};
 
 #[derive(Debug, Parser)]
-#[command(name = "msi-ec-tray", about = "System tray, GUI & ContextHint agent for msi-oxide-ec")]
+#[command(
+    name = "msi-ec-tray",
+    about = "System tray, GUI & ContextHint agent for msi-oxide-ec"
+)]
 struct Cli {
     /// Override the daemon Named Pipe path.
     #[arg(long, default_value = PIPE_NAME)]
@@ -99,9 +103,50 @@ fn run_headless_check(pipe: &str) -> ExitCode {
     }
 }
 
+/// First wire protocol version that implements `get_capabilities`.
+const CAPABILITIES_MIN_PROTOCOL: u32 = 2;
+
+/// Pings the daemon for its wire protocol version and, when supported,
+/// fetches its [`BoardCapabilities`]. Returns `None` on a transient pipe
+/// failure (retry on the next poll); `Some((version, None))` when the daemon
+/// is too old or the board reports no capabilities (don't retry until the
+/// next reconnect).
+fn fetch_daemon_info(pipe: &str) -> Option<(u32, Option<BoardCapabilities>)> {
+    let proto = match pipe_client::call_ok(pipe, &Request::Ping) {
+        Ok(Response::Pong {
+            protocol_version, ..
+        }) => protocol_version,
+        Ok(_) | Err(_) => return None,
+    };
+    if proto < CAPABILITIES_MIN_PROTOCOL {
+        tracing::info!(
+            "daemon speaks protocol v{proto} (< v{CAPABILITIES_MIN_PROTOCOL}); using legacy defaults"
+        );
+        return Some((proto, None));
+    }
+    match pipe_client::connect_and_call(
+        pipe,
+        pipe_client::DEFAULT_BUSY_TIMEOUT,
+        &Request::GetCapabilities,
+    ) {
+        Ok(Response::Capabilities(c)) => Some((proto, Some(c))),
+        Ok(other) => {
+            tracing::warn!("get_capabilities: unexpected response {other:?}");
+            Some((proto, None))
+        }
+        Err(e) => {
+            tracing::warn!("get_capabilities failed: {e}");
+            None
+        }
+    }
+}
+
 fn spawn_background_poller(shared: Arc<Mutex<SharedState>>) {
     std::thread::spawn(move || {
         let mut last_hint_sent = Instant::now() - Duration::from_secs(60);
+        // Set once capabilities were fetched (or found unsupported) for the
+        // current connection; reset when the daemon disconnects.
+        let mut caps_resolved = false;
         loop {
             let (pipe, rules, quitting) = {
                 let g = shared.lock().unwrap();
@@ -113,15 +158,29 @@ fn spawn_background_poller(shared: Arc<Mutex<SharedState>>) {
 
             let egui_ctx = match pipe_client::call_ok(&pipe, &Request::GetStatus) {
                 Ok(Response::Status(st)) => {
+                    let need_caps = !caps_resolved && shared.lock().unwrap().capabilities.is_none();
+                    let info = if need_caps {
+                        fetch_daemon_info(&pipe)
+                    } else {
+                        None
+                    };
                     let mut g = shared.lock().unwrap();
                     g.latest_status = Some(st);
                     g.last_error = None;
+                    if let Some((proto, caps)) = info {
+                        caps_resolved = true;
+                        g.daemon_protocol_version = Some(proto);
+                        g.capabilities = caps;
+                    }
                     g.egui_ctx.clone()
                 }
                 Ok(_) => shared.lock().unwrap().egui_ctx.clone(),
                 Err(e) => {
+                    caps_resolved = false;
                     let mut g = shared.lock().unwrap();
                     g.last_error = Some(e);
+                    g.capabilities = None;
+                    g.daemon_protocol_version = None;
                     g.egui_ctx.clone()
                 }
             };
@@ -339,8 +398,14 @@ fn main() -> ExitCode {
     }
 
     let start_minimized = cli.minimized && !cli.show;
+    let mut instance = match single_instance::acquire(!start_minimized) {
+        single_instance::InstanceGuard::Primary(g) => g,
+        single_instance::InstanceGuard::Secondary => return ExitCode::SUCCESS,
+    };
+
     let start_visible = !start_minimized;
     let shared = Arc::new(Mutex::new(SharedState::new(cli.pipe, start_visible)));
+    instance.spawn_show_listener(Arc::clone(&shared));
     spawn_background_poller(Arc::clone(&shared));
 
     let tray = match build_tray_handles() {
@@ -368,6 +433,8 @@ fn main() -> ExitCode {
         native_options,
         Box::new(move |cc| Ok(Box::new(TrayApp::new(cc, shared, tray, start_minimized)))),
     );
+    // Quit: wake and join the show-listener; the mutex is released on drop.
+    instance.signal_exit();
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -61,7 +61,15 @@ pub fn build_sweep_curve(duty_pct: u8) -> FanCurve {
     FanCurve {
         up_thresholds: [40, 50, 60, 70, SWEEP_BACKSTOP_TEMP_C, 90],
         down_deltas: [4, 4, 4, 4, 4, 3],
-        speeds: [d, d, d, d, d, SWEEP_BACKSTOP_SPEEDS[0], SWEEP_BACKSTOP_SPEEDS[1]],
+        speeds: [
+            d,
+            d,
+            d,
+            d,
+            d,
+            SWEEP_BACKSTOP_SPEEDS[0],
+            SWEEP_BACKSTOP_SPEEDS[1],
+        ],
     }
 }
 
@@ -218,7 +226,11 @@ mod tests {
     fn sweep(points: &[(u8, u16)]) -> Vec<RpmSample> {
         points
             .iter()
-            .map(|&(duty_pct, rpm)| RpmSample { duty_pct, rpm, temp_c: 50 })
+            .map(|&(duty_pct, rpm)| RpmSample {
+                duty_pct,
+                rpm,
+                temp_c: 50,
+            })
             .collect()
     }
 
@@ -261,12 +273,17 @@ mod tests {
         let base = DaemonConfig::default();
         let s = sweep(&[(70, 6100), (25, 2900), (55, 5200), (40, 4000)]);
         let r = compute_calibration(52, 2900, &s, &base);
-        assert_eq!(r.samples.iter().map(|s| s.duty_pct).collect::<Vec<_>>(), [25, 40, 55, 70]);
+        assert_eq!(
+            r.samples.iter().map(|s| s.duty_pct).collect::<Vec<_>>(),
+            [25, 40, 55, 70]
+        );
         // 38 % → 2900 + 1100 * 13/15 ≈ 3853 → 3850; 60 % → 5200 + 900/3 = 5500.
         assert_eq!(r.recommended_quiet_max_rpm, 3850);
         assert_eq!(r.recommended_balanced_max_rpm, 5500);
         assert!(r.recommended_quiet_max_rpm > base.quiet_max_rpm);
-        r.apply_to(&base).validate(&BoardProfile::ms_14c4()).unwrap();
+        r.apply_to(&base)
+            .validate(&BoardProfile::ms_14c4())
+            .unwrap();
     }
 
     #[test]
@@ -279,7 +296,10 @@ mod tests {
         }
         // A single sample clamps both ceilings to it.
         let r = compute_calibration(48, 0, &sweep(&[(55, 3000)]), &base);
-        assert_eq!((r.recommended_quiet_max_rpm, r.recommended_balanced_max_rpm), (3000, 3000));
+        assert_eq!(
+            (r.recommended_quiet_max_rpm, r.recommended_balanced_max_rpm),
+            (3000, 3000)
+        );
     }
 
     #[test]
@@ -302,24 +322,42 @@ mod tests {
                 c.validate_for_board(&board).unwrap();
             }
             // Thresholds above the low end are pushed up, never down.
-            assert!(r.recommended_quiet_anchor.up_thresholds[1] > r.recommended_quiet_anchor.up_thresholds[0]);
+            assert!(
+                r.recommended_quiet_anchor.up_thresholds[1]
+                    > r.recommended_quiet_anchor.up_thresholds[0]
+            );
             assert_eq!(r.recommended_quiet_anchor.speeds, base.quiet_anchor.speeds);
-            r.apply_to(&base).validate(&board).unwrap_or_else(|e| panic!("idle {idle}: {e}"));
+            r.apply_to(&base)
+                .validate(&board)
+                .unwrap_or_else(|e| panic!("idle {idle}: {e}"));
         }
         // Hot idle: 64 °C first threshold, the next ones repaired upward.
         let r = compute_calibration(70, 0, &[], &base);
-        assert_eq!(r.recommended_quiet_anchor.up_thresholds, [64, 65, 66, 73, 82, 90]);
-        assert_eq!(r.recommended_max_anchor.up_thresholds, [64, 65, 66, 71, 81, 90]);
+        assert_eq!(
+            r.recommended_quiet_anchor.up_thresholds,
+            [64, 65, 66, 73, 82, 90]
+        );
+        assert_eq!(
+            r.recommended_max_anchor.up_thresholds,
+            [64, 65, 66, 71, 81, 90]
+        );
     }
 
     #[test]
     fn toml_snippet_roundtrips_into_daemon_config() {
         let base = DaemonConfig::default();
         let s = sweep(&[(25, 1800), (40, 2600), (55, 3400), (70, 4400)]);
-        for r in [compute_calibration(47, 1200, &s, &base), compute_calibration(60, 0, &[], &base)] {
+        for r in [
+            compute_calibration(47, 1200, &s, &base),
+            compute_calibration(60, 0, &[], &base),
+        ] {
             let text = r.to_toml_snippet();
-            assert!(text.contains("[quiet_anchor]") && text.contains("[max_anchor]"), "{text}");
-            let parsed = DaemonConfig::from_toml_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+            assert!(
+                text.contains("[quiet_anchor]") && text.contains("[max_anchor]"),
+                "{text}"
+            );
+            let parsed =
+                DaemonConfig::from_toml_str(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
             assert_eq!(parsed.quiet_max_rpm, r.recommended_quiet_max_rpm);
             assert_eq!(parsed.balanced_max_rpm, r.recommended_balanced_max_rpm);
             assert_eq!(parsed.quiet_anchor, r.recommended_quiet_anchor);

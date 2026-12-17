@@ -13,7 +13,11 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
-#[command(name = "msi-ec-daemon", version, about = "msi-oxide-ec EC control daemon")]
+#[command(
+    name = "msi-ec-daemon",
+    version,
+    about = "msi-oxide-ec EC control daemon"
+)]
 struct Cli {
     /// Run interactively in the foreground instead of as a Windows Service.
     #[arg(long)]
@@ -37,6 +41,9 @@ enum Command {
     Install,
     /// Stop and delete the msi-oxide-ec Windows Service. Requires elevation.
     Uninstall,
+    /// Revert any persisted top-up, remove state.json, disable Cooler Boost,
+    /// and restore EC Auto fan mode. Requires elevation.
+    ResetEc,
     /// Probe this laptop's EC and print a Markdown hardware report plus a
     /// draft board profile. Read-only unless --verify-writes. Requires
     /// elevation (direct MSI_ACPI access); `msi-ec probe` asks the running
@@ -66,7 +73,9 @@ mod imp {
     use std::sync::mpsc;
     use std::sync::OnceLock;
 
-    use msi_ec_core::{run_probe_readonly, run_probe_with_write_check, ControllerConfig, EcBackend, MsiAcpiBackend};
+    use msi_ec_core::{
+        run_probe_readonly, run_probe_with_write_check, ControllerConfig, EcBackend, MsiAcpiBackend,
+    };
     use msi_ec_daemon::runtime::{self, seeded_mock_backend, DaemonRuntime, RuntimeOptions};
     use msi_ec_daemon::telemetry::{NativeSensors, OsSensors};
     use msi_ec_daemon::{logging, service, smbios};
@@ -98,6 +107,10 @@ mod imp {
             Some(Command::Uninstall) => {
                 logging::init_console_logging();
                 report(service::uninstall().map_err(|e| e.to_string()))
+            }
+            Some(Command::ResetEc) => {
+                logging::init_console_logging();
+                report(reset_ec())
             }
             Some(Command::Probe {
                 verify_writes,
@@ -138,9 +151,29 @@ mod imp {
         }
     }
 
-    fn probe(verify_writes: bool, out_toml: Option<PathBuf>, out_md: Option<PathBuf>) -> Result<(), String> {
-        let backend = MsiAcpiBackend::connect()
-            .map_err(|e| format!("cannot open MSI_ACPI backend: {e} (run from an elevated prompt)"))?;
+    fn reset_ec() -> Result<(), String> {
+        let backend = MsiAcpiBackend::connect().map_err(|e| {
+            format!("cannot open MSI_ACPI backend: {e} (run from an elevated prompt)")
+        })?;
+        runtime::reset_ec_with_backend(
+            backend,
+            Some(&runtime::default_boards_dir()),
+            Some(&runtime::default_state_path()),
+            ControllerConfig::HARDWARE,
+        )
+        .map_err(|e| format!("reset-ec failed: {e}"))?;
+        info!("EC reset to firmware Auto mode and persisted top-up state cleared");
+        Ok(())
+    }
+
+    fn probe(
+        verify_writes: bool,
+        out_toml: Option<PathBuf>,
+        out_md: Option<PathBuf>,
+    ) -> Result<(), String> {
+        let backend = MsiAcpiBackend::connect().map_err(|e| {
+            format!("cannot open MSI_ACPI backend: {e} (run from an elevated prompt)")
+        })?;
         let smbios = smbios::read_smbios();
         let report = if verify_writes {
             info!("probe: read + reversible write test on 0xD2 / 0x78");
@@ -156,7 +189,8 @@ mod imp {
             info!("draft board profile written to {}", p.display());
         }
         if let Some(p) = &out_md {
-            std::fs::write(p, &markdown).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+            std::fs::write(p, &markdown)
+                .map_err(|e| format!("cannot write {}: {e}", p.display()))?;
             info!("Markdown report written to {}", p.display());
         }
         print!("{markdown}");
@@ -168,7 +202,9 @@ mod imp {
             );
         }
         if report.write_checks.iter().any(|c| !c.restored()) {
-            return Err("a probe register did not read back its original value after restore".into());
+            return Err(
+                "a probe register did not read back its original value after restore".into(),
+            );
         }
         Ok(())
     }
@@ -187,7 +223,13 @@ mod imp {
             opts.controller_config = ControllerConfig::IMMEDIATE;
             // Real hotkeys must not be "adopted" into a fake EC.
             opts.watch_msi_events = false;
-            serve(seeded_mock_backend(), Box::new(NativeSensors::new(false)), opts)
+            // A fake top-up must never be resumed by the real daemon.
+            opts.state_path = None;
+            serve(
+                seeded_mock_backend(),
+                Box::new(NativeSensors::new(false)),
+                opts,
+            )
         } else {
             match MsiAcpiBackend::connect() {
                 Ok(b) => serve(b, Box::new(NativeSensors::new(true)), opts),
@@ -199,7 +241,11 @@ mod imp {
         }
     }
 
-    fn serve<B: EcBackend + 'static>(backend: B, sensors: Box<dyn OsSensors>, opts: RuntimeOptions) -> ExitCode {
+    fn serve<B: EcBackend + 'static>(
+        backend: B,
+        sensors: Box<dyn OsSensors>,
+        opts: RuntimeOptions,
+    ) -> ExitCode {
         let (tx, rx) = mpsc::sync_channel::<()>(1);
         let _ = CTRL_C.set(tx);
         // SAFETY: registers a plain extern "system" fn with static lifetime.
@@ -213,7 +259,10 @@ mod imp {
                 return ExitCode::FAILURE;
             }
         };
-        info!(pipe = rt.pipe_name().unwrap_or_default(), "running; press Ctrl-C to stop");
+        info!(
+            pipe = rt.pipe_name().unwrap_or_default(),
+            "running; press Ctrl-C to stop"
+        );
         let _ = rx.recv();
         info!("Ctrl-C received");
         rt.shutdown();

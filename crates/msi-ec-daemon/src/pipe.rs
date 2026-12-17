@@ -119,7 +119,8 @@ pub(crate) struct Event(OwnedHandle);
 impl Event {
     pub(crate) fn new(manual_reset: bool) -> io::Result<Self> {
         // SAFETY: plain object creation; no name, default security.
-        let h = unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }.map_err(win_err)?;
+        let h =
+            unsafe { CreateEventW(None, manual_reset, false, PCWSTR::null()) }.map_err(win_err)?;
         Ok(Event(OwnedHandle(h)))
     }
 
@@ -137,10 +138,10 @@ impl Event {
 
 /// Self-relative security descriptor allocated by
 /// `ConvertStringSecurityDescriptorToSecurityDescriptorW`; `LocalFree` on drop.
-struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+pub(crate) struct SecurityDescriptor(pub(crate) PSECURITY_DESCRIPTOR);
 
 impl SecurityDescriptor {
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
         let mut sd = PSECURITY_DESCRIPTOR::default();
         let wide = HSTRING::from(sddl);
         // SAFETY: valid NUL-terminated string; `sd` receives a LocalAlloc'd buffer.
@@ -174,7 +175,7 @@ impl Drop for SecurityDescriptor {
     }
 }
 
-fn win_err(e: windows::core::Error) -> io::Error {
+pub(crate) fn win_err(e: windows::core::Error) -> io::Error {
     io::Error::from_raw_os_error(e.code().0 & 0xFFFF)
 }
 
@@ -235,7 +236,12 @@ fn write_all(pipe: HANDLE, shutdown: &Event, mut buf: &[u8]) -> io::Result<bool>
             WriteFile(pipe, Some(buf), None, Some(ov))
         })?;
         match r {
-            IoOutcome::Done(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "pipe write returned 0")),
+            IoOutcome::Done(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "pipe write returned 0",
+                ))
+            }
             IoOutcome::Done(n) => buf = &buf[n as usize..],
             IoOutcome::Shutdown => return Ok(false),
         }
@@ -257,12 +263,18 @@ pub struct PipeServer {
 
 impl std::fmt::Debug for PipeServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("PipeServer").field("name", &self.name).finish_non_exhaustive()
+        f.debug_struct("PipeServer")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }
 
 /// Creates one pipe instance with the daemon's security descriptor.
-fn create_instance(name: &HSTRING, sd: &SecurityDescriptor, first: bool) -> io::Result<OwnedHandle> {
+fn create_instance(
+    name: &HSTRING,
+    sd: &SecurityDescriptor,
+    first: bool,
+) -> io::Result<OwnedHandle> {
     let sa = sd.attributes();
     let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
@@ -337,7 +349,8 @@ impl PipeServer {
             if h.join().is_err() {
                 warn!("pipe accept thread panicked");
             }
-            let handles: Vec<_> = std::mem::take(&mut *self.clients.lock().unwrap_or_else(|p| p.into_inner()));
+            let handles: Vec<_> =
+                std::mem::take(&mut *self.clients.lock().unwrap_or_else(|p| p.into_inner()));
             for h in handles {
                 if h.join().is_err() {
                     warn!("pipe client thread panicked");
@@ -447,7 +460,8 @@ fn wait_shutdown(shutdown: &Event, d: Duration) -> bool {
 fn respond(pipe: HANDLE, shutdown: &Event, resp: &Response) -> io::Result<bool> {
     let line = encode_line(resp).unwrap_or_else(|e| {
         // Response types always serialize; keep the connection protocol-valid anyway.
-        encode_line(&Response::error(error_codes::INTERNAL, e.to_string())).expect("error response serializes")
+        encode_line(&Response::error(error_codes::INTERNAL, e.to_string()))
+            .expect("error response serializes")
     });
     write_all(pipe, shutdown, line.as_bytes())
 }
@@ -487,7 +501,9 @@ fn handle_line(
             // A panicking handler must not take the connection thread down
             // without an answer.
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || handler(req)))
-                .unwrap_or_else(|_| Response::error(error_codes::INTERNAL, "request handler panicked"))
+                .unwrap_or_else(|_| {
+                    Response::error(error_codes::INTERNAL, "request handler panicked")
+                })
         }
         Err(e) => Response::error(error_codes::BAD_REQUEST, e.to_string()),
     };
@@ -511,9 +527,13 @@ fn serve_client(id: u64, pipe: OwnedHandle, handler: &RequestHandler, shutdown: 
                 Ok(IoOutcome::Done(n)) => n as usize,
                 Ok(IoOutcome::Shutdown) => return Ok(()),
                 Err(e)
-                    if [ERROR_BROKEN_PIPE, ERROR_PIPE_NOT_CONNECTED, ERROR_OPERATION_ABORTED]
-                        .iter()
-                        .any(|c| e.raw_os_error() == Some(c.0 as i32)) =>
+                    if [
+                        ERROR_BROKEN_PIPE,
+                        ERROR_PIPE_NOT_CONNECTED,
+                        ERROR_OPERATION_ABORTED,
+                    ]
+                    .iter()
+                    .any(|c| e.raw_os_error() == Some(c.0 as i32)) =>
                 {
                     return Ok(())
                 }
@@ -561,7 +581,9 @@ mod tests {
     use super::*;
     use windows::core::PWSTR;
     use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{GetAce, GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE, ACL, PSID};
+    use windows::Win32::Security::{
+        GetAce, GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE, ACL, PSID,
+    };
 
     /// Parses [`PIPE_SDDL`] with the real Win32 API and returns
     /// `(sid string, access mask)` for every ACE in the DACL.
@@ -611,7 +633,11 @@ mod tests {
         for sid in ["S-1-5-4", "S-1-5-11"] {
             let m = mask(sid);
             assert_eq!(m, PIPE_CLIENT_ACCESS, "{sid}");
-            assert_eq!(m & FILE_CREATE_PIPE_INSTANCE, 0, "{sid} must not create pipe instances");
+            assert_eq!(
+                m & FILE_CREATE_PIPE_INSTANCE,
+                0,
+                "{sid} must not create pipe instances"
+            );
             assert_ne!(m & 0x0000_0002, 0, "{sid} needs FILE_WRITE_DATA");
             // No generic bits (GENERIC_WRITE maps to include FILE_APPEND_DATA = 0x4)
             // and no WRITE_DAC / WRITE_OWNER / DELETE.

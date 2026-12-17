@@ -19,6 +19,14 @@ pub const PIPE_NAME: &str = r"\\.\pipe\msi-oxide-ec";
 /// Protocol/crate version reported in [`Response::Pong`].
 pub const PROTOCOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Wire-protocol revision reported in [`Response::Pong`]. Daemons that
+/// predate this field are treated as revision `1`.
+pub const WIRE_PROTOCOL_VERSION: u32 = 2;
+
+fn default_wire_protocol_version() -> u32 {
+    1
+}
+
 /// Upper bound on a single framed line (bytes, excluding the newline).
 /// Servers should reject longer lines to bound memory use.
 pub const MAX_LINE_BYTES: usize = 64 * 1024;
@@ -243,6 +251,31 @@ pub struct StatusSnapshot {
     /// Target charge limit (%) for an active top-up (`None` implies 100%).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_up_target_pct: Option<u8>,
+    /// Human-readable warning about daemon state (e.g. a degraded backend).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_warning: Option<String>,
+}
+
+/// Static feature set of the active board, returned by `get_capabilities`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardCapabilities {
+    pub board_id: String,
+    pub model: String,
+    pub firmware: String,
+    pub fan_count: u8,
+    pub min_speed: u8,
+    pub max_speed: u8,
+    pub has_gpu_fan: bool,
+    pub gpu_curve_writable: bool,
+    /// Inclusive charge-limit range (%); `None` if unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_limit_range: Option<(u8, u8)>,
+    /// Highest keyboard backlight level; `None` if unsupported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_backlight_max: Option<u8>,
+    pub has_fn_swap: bool,
+    pub has_webcam: bool,
+    pub has_usb_share: bool,
 }
 
 /// Machine-readable error returned in [`Response::Error`].
@@ -329,9 +362,13 @@ pub enum Request {
     /// Re-read and validate `config.toml`; apply it atomically on success.
     ReloadConfig,
     /// Validate, canonically re-serialize, write `config.toml`, and apply it atomically.
-    SaveConfig { toml: String },
+    SaveConfig {
+        toml: String,
+    },
     /// Persistently set the battery charge limit (cancels any top-up).
-    SetChargeLimit { percent: u8 },
+    SetChargeLimit {
+        percent: u8,
+    },
     /// Charge to `target_pct` (default `100%`) once, then restore `revert_pct`
     /// (or the current limit) when reached or when AC is unplugged.
     StartTopUp {
@@ -342,21 +379,34 @@ pub enum Request {
     },
     /// Abort a top-up and restore its revert limit now.
     CancelTopUp,
-    SetKeyboardBacklight { level: u8 },
-    SetFnSwap { swapped: bool },
+    SetKeyboardBacklight {
+        level: u8,
+    },
+    SetFnSwap {
+        swapped: bool,
+    },
     /// Read-only hardware probe of the live EC (never writes).
     ProbeHardware,
     /// Temporarily apply `curve` (for calibration). The daemon clamps
     /// `ttl_secs` to `1..=30`; the preview ends on expiry, at CPU >= 90 °C,
     /// under Bag Guard, or on `set_auto_mode`, and Auto-Mode resumes.
-    PreviewCurve { curve: FanCurveSpec, ttl_secs: u64 },
+    PreviewCurve {
+        curve: FanCurveSpec,
+        ttl_secs: u64,
+    },
+    /// Return the active board's [`BoardCapabilities`].
+    GetCapabilities,
 }
 
 /// Daemon -> client message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
-    Pong { version: String },
+    Pong {
+        version: String,
+        #[serde(default = "default_wire_protocol_version")]
+        protocol_version: u32,
+    },
     Status(StatusSnapshot),
     Applied(VerificationReceipt),
     Verified(VerificationReceipt),
@@ -375,6 +425,8 @@ pub enum Response {
         board_id: String,
         fan_count: u8,
     },
+    /// Result of `get_capabilities`.
+    Capabilities(BoardCapabilities),
     Error(ProtocolError),
 }
 
@@ -382,6 +434,7 @@ impl Response {
     pub fn pong() -> Self {
         Response::Pong {
             version: PROTOCOL_VERSION.to_owned(),
+            protocol_version: WIRE_PROTOCOL_VERSION,
         }
     }
 
@@ -487,7 +540,104 @@ mod tests {
             top_up_active: true,
             top_up_revert_pct: Some(60),
             top_up_target_pct: Some(100),
+            state_warning: None,
         }
+    }
+
+    fn sample_capabilities() -> BoardCapabilities {
+        BoardCapabilities {
+            board_id: "MS-14C4".into(),
+            model: "Prestige 14Evo A11M".into(),
+            firmware: "14C4EMS1.116".into(),
+            fan_count: 1,
+            min_speed: 0,
+            max_speed: 150,
+            has_gpu_fan: false,
+            gpu_curve_writable: false,
+            charge_limit_range: Some((50, 100)),
+            keyboard_backlight_max: Some(3),
+            has_fn_swap: true,
+            has_webcam: true,
+            has_usb_share: false,
+        }
+    }
+
+    #[test]
+    fn capabilities_roundtrip() {
+        assert_eq!(
+            serde_json::to_value(Request::GetCapabilities).unwrap(),
+            json!({"type": "get_capabilities"})
+        );
+        roundtrip(&Request::GetCapabilities);
+
+        let caps = sample_capabilities();
+        let r = Response::Capabilities(caps.clone());
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["type"], "capabilities");
+        assert_eq!(v["charge_limit_range"], json!([50, 100]));
+        roundtrip(&r);
+
+        // Optional ranges are omitted when absent and default to `None`.
+        let bare = BoardCapabilities {
+            charge_limit_range: None,
+            keyboard_backlight_max: None,
+            ..caps
+        };
+        let v = serde_json::to_value(Response::Capabilities(bare.clone())).unwrap();
+        assert!(v.get("charge_limit_range").is_none());
+        assert!(v.get("keyboard_backlight_max").is_none());
+        assert_eq!(
+            serde_json::from_value::<Response>(v).unwrap(),
+            Response::Capabilities(bare)
+        );
+    }
+
+    #[test]
+    fn pong_v1_defaults_protocol_version_to_1() {
+        let r: Response = decode_line(r#"{"type":"pong","version":"0.1.0"}"#).unwrap();
+        assert_eq!(
+            r,
+            Response::Pong {
+                version: "0.1.0".into(),
+                protocol_version: 1
+            }
+        );
+    }
+
+    #[test]
+    fn pong_v2_carries_protocol_version() {
+        let r: Response =
+            decode_line(r#"{"type":"pong","version":"0.2.0","protocol_version":2}"#).unwrap();
+        assert!(matches!(
+            r,
+            Response::Pong {
+                protocol_version: 2,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_value(Response::pong()).unwrap(),
+            json!({"type": "pong", "version": PROTOCOL_VERSION, "protocol_version": WIRE_PROTOCOL_VERSION})
+        );
+    }
+
+    #[test]
+    fn status_state_warning_is_optional() {
+        let without = sample_status();
+        let v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("state_warning").is_none());
+        assert_eq!(
+            serde_json::from_value::<StatusSnapshot>(v).unwrap(),
+            without
+        );
+
+        let with = StatusSnapshot {
+            state_warning: Some("EC backend degraded".into()),
+            ..sample_status()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["state_warning"], "EC backend degraded");
+        roundtrip(&with);
     }
 
     #[test]
@@ -540,7 +690,10 @@ mod tests {
     fn override_duration_wire_forms() {
         let cases = [
             (OverrideDuration::ForSecs(300), json!({"for_secs": 300})),
-            (OverrideDuration::ForSecs(u64::MAX), json!({"for_secs": u64::MAX})),
+            (
+                OverrideDuration::ForSecs(u64::MAX),
+                json!({"for_secs": u64::MAX}),
+            ),
             (OverrideDuration::UntilIdle, json!("until_idle")),
             (OverrideDuration::Indefinite, json!("indefinite")),
         ];
@@ -566,7 +719,8 @@ mod tests {
         };
         roundtrip(&empty);
         // Optional fields may be omitted entirely.
-        let parsed: OverrideSpec = serde_json::from_value(json!({"duration": "indefinite"})).unwrap();
+        let parsed: OverrideSpec =
+            serde_json::from_value(json!({"duration": "indefinite"})).unwrap();
         assert_eq!(parsed, empty);
     }
 
@@ -715,6 +869,7 @@ mod tests {
                 curve: sample_curve(),
                 ttl_secs: 10,
             },
+            Request::GetCapabilities,
         ];
         for r in &all {
             roundtrip(r);
@@ -780,7 +935,9 @@ mod tests {
         );
         // Multi-line payloads still frame as exactly one line.
         roundtrip(&r);
-        assert!(decode_line::<Response>("{\"type\":\"probe_report\",\"draft_toml\":\"\"}").is_err());
+        assert!(
+            decode_line::<Response>("{\"type\":\"probe_report\",\"draft_toml\":\"\"}").is_err()
+        );
     }
 
     #[test]
@@ -804,6 +961,7 @@ mod tests {
                 board_id: "MS-17S1".into(),
                 fan_count: 2,
             },
+            Response::Capabilities(sample_capabilities()),
         ];
         for r in &all {
             roundtrip(r);
@@ -906,10 +1064,11 @@ mod tests {
     fn response_wire_format_is_stable() {
         assert_eq!(
             serde_json::to_value(Response::Pong {
-                version: "1.2.3".into()
+                version: "1.2.3".into(),
+                protocol_version: 2
             })
             .unwrap(),
-            json!({"type": "pong", "version": "1.2.3"})
+            json!({"type": "pong", "version": "1.2.3", "protocol_version": 2})
         );
         assert_eq!(
             serde_json::to_value(Response::HintAccepted).unwrap(),
@@ -919,9 +1078,9 @@ mod tests {
             serde_json::to_value(Response::error("x", "y")).unwrap(),
             json!({"type": "error", "code": "x", "message": "y"})
         );
-        let applied = serde_json::to_value(Response::Applied(VerificationReceipt::from_operations(
-            vec![],
-        )))
+        let applied = serde_json::to_value(Response::Applied(
+            VerificationReceipt::from_operations(vec![]),
+        ))
         .unwrap();
         assert_eq!(
             applied,
@@ -963,7 +1122,13 @@ mod tests {
         assert_eq!(PIPE_NAME, r"\\.\pipe\msi-oxide-ec");
         assert_eq!(PROTOCOL_VERSION, "0.1.0");
         match Response::pong() {
-            Response::Pong { version } => assert_eq!(version, PROTOCOL_VERSION),
+            Response::Pong {
+                version,
+                protocol_version,
+            } => {
+                assert_eq!(version, PROTOCOL_VERSION);
+                assert_eq!(protocol_version, WIRE_PROTOCOL_VERSION);
+            }
             other => panic!("unexpected {other:?}"),
         }
     }

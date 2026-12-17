@@ -49,9 +49,7 @@ impl FanCurve {
         }
         for (i, &s) in self.speeds.iter().enumerate() {
             if !(min_speed..=max_speed).contains(&s) {
-                return bad(format!(
-                    "speeds[{i}]={s} outside {min_speed}..={max_speed}"
-                ));
+                return bad(format!("speeds[{i}]={s} outside {min_speed}..={max_speed}"));
             }
         }
         Ok(())
@@ -213,7 +211,9 @@ mod tests {
     #[test]
     fn valid_curve_passes() {
         sample().validate(0, 150).unwrap();
-        sample().validate_for_board(&BoardProfile::ms_14c4()).unwrap();
+        sample()
+            .validate_for_board(&BoardProfile::ms_14c4())
+            .unwrap();
     }
 
     #[test]

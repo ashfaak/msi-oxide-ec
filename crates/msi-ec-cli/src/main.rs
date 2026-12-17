@@ -19,7 +19,7 @@ use std::time::Duration;
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use msi_ec_protocol::{
     ContextHint, NoiseBudget, OverrideDuration, Request, Response, ShiftMode, StatusSnapshot,
-    PIPE_NAME, PROTOCOL_VERSION,
+    PIPE_NAME, PROTOCOL_VERSION, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::client::{ClientError, PipeClient, DEFAULT_BUSY_TIMEOUT};
@@ -59,6 +59,9 @@ enum Command {
     Ping,
     /// Show telemetry and policy state.
     Status,
+    /// Show the active board's capabilities (fans, charge-limit range, toggles).
+    #[command(alias = "caps")]
+    Capabilities,
     /// Set the shift (performance) mode, or `auto` to hand control back to Auto-Mode.
     Mode {
         #[arg(value_enum)]
@@ -288,7 +291,9 @@ fn parse_charge_pct(s: &str) -> Result<u8, String> {
     let s = s.trim().trim_end_matches('%');
     match s.parse::<u8>() {
         Ok(p) if (CHARGE_MIN_PCT..=CHARGE_MAX_PCT).contains(&p) => Ok(p),
-        _ => Err(format!("expected a percentage from {CHARGE_MIN_PCT} to {CHARGE_MAX_PCT}")),
+        _ => Err(format!(
+            "expected a percentage from {CHARGE_MIN_PCT} to {CHARGE_MAX_PCT}"
+        )),
     }
 }
 
@@ -320,12 +325,19 @@ fn parse_kbd_level(s: &str) -> Result<u8, String> {
 #[derive(Debug, Clone, PartialEq)]
 enum Plan {
     /// One request, one response, rendered with `label` where relevant.
-    Single { request: Request, label: String },
+    Single {
+        request: Request,
+        label: String,
+    },
     /// `boost toggle`: read status, then send the opposite state.
-    ToggleBoost { duration: DurationArgs },
+    ToggleBoost {
+        duration: DurationArgs,
+    },
     /// `fn-swap toggle`: read status, then send the opposite state.
     ToggleFnSwap,
-    Watch { interval: Duration },
+    Watch {
+        interval: Duration,
+    },
     /// `probe`: `probe_hardware`, then save / print the results.
     Probe {
         out_toml: Option<PathBuf>,
@@ -378,6 +390,7 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
         })),
         Command::Ping => single(Request::Ping, "ping".into()),
         Command::Status => single(Request::GetStatus, "status".into()),
+        Command::Capabilities => single(Request::GetCapabilities, "capabilities".into()),
         Command::Verify => single(Request::VerifyState, "verify".into()),
         Command::Mode { mode, duration } => match mode.shift() {
             None if duration.is_set() => Err(
@@ -391,7 +404,11 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
                     mode: m,
                     duration: duration.to_override(),
                 },
-                format!("Shift mode -> {}{}", format::shift_name(m), duration.suffix()),
+                format!(
+                    "Shift mode -> {}{}",
+                    format::shift_name(m),
+                    duration.suffix()
+                ),
             ),
         },
         Command::Budget { budget, duration } => {
@@ -401,12 +418,18 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
                     budget,
                     duration: duration.to_override(),
                 },
-                format!("Noise budget -> {}{}", format::budget_name(budget), duration.suffix()),
+                format!(
+                    "Noise budget -> {}{}",
+                    format::budget_name(budget),
+                    duration.suffix()
+                ),
             )
         }
         Command::Boost { state, duration } => match state {
             SwitchArg::Toggle => Ok(Plan::ToggleBoost { duration }),
-            SwitchArg::On | SwitchArg::Off => Ok(boost_plan(state == SwitchArg::On, duration, None)),
+            SwitchArg::On | SwitchArg::Off => {
+                Ok(boost_plan(state == SwitchArg::On, duration, None))
+            }
         },
         Command::Reload => single(Request::ReloadConfig, "config reloaded".into()),
         Command::ChargeLimit {
@@ -427,7 +450,9 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
                     },
                 )
             }
-            (_, Some(_), _) => Err("target percentage only applies to `charge-limit top-up`".into()),
+            (_, Some(_), _) => {
+                Err("target percentage only applies to `charge-limit top-up`".into())
+            }
             (_, None, Some(_)) => Err("--revert only applies to `charge-limit top-up`".into()),
             (ChargeArg::Percent(p), None, None) => single(
                 Request::SetChargeLimit { percent: p },
@@ -448,7 +473,11 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
         Command::Watch { interval } => Ok(Plan::Watch {
             interval: Duration::from_secs(interval),
         }),
-        Command::Hint { ref source, budget, ttl } => {
+        Command::Hint {
+            ref source,
+            budget,
+            ttl,
+        } => {
             if source.trim().is_empty() {
                 return Err("--source must not be empty".into());
             }
@@ -478,7 +507,11 @@ fn boost_plan(enabled: bool, duration: DurationArgs, toggled_from: Option<bool>)
             enabled,
             duration: duration.to_override(),
         },
-        label: format!("Cooler boost -> {}{}{from}", format::on_off(enabled), duration.suffix()),
+        label: format!(
+            "Cooler boost -> {}{}{from}",
+            format::on_off(enabled),
+            duration.suffix()
+        ),
     }
 }
 
@@ -499,7 +532,9 @@ fn fn_swap_plan(swapped: bool, toggled_from: Option<bool>) -> Plan {
 /// Writes to `out`; a closed stdout (e.g. `msi-ec status | Select -First 1`)
 /// is not an error worth reporting, so failures just return `false`.
 fn emit_to(out: &mut dyn Write, text: &str) -> bool {
-    out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
+    out.write_all(text.as_bytes())
+        .and_then(|_| out.flush())
+        .is_ok()
 }
 
 fn emit(text: &str) -> bool {
@@ -537,6 +572,7 @@ fn report(
             | (Request::PushContextHint(_), Response::HintAccepted)
             | (Request::ReloadConfig, Response::ConfigReloaded { .. })
             | (Request::ProbeHardware, Response::ProbeReport { .. })
+            | (Request::GetCapabilities, Response::Capabilities(_))
             | (
                 Request::SetAutoMode
                     | Request::SetShiftMode { .. }
@@ -557,16 +593,29 @@ fn report(
     } else {
         match resp {
             _ if !expected => eprintln!("error: unexpected response from daemon: {resp:?}"),
-            Response::Pong { version } => {
-                emit(&format!("pong: msi-oxide-ec daemon v{version} on {pipe}\n"));
-                if version != PROTOCOL_VERSION {
+            Response::Pong {
+                version,
+                protocol_version,
+            } => {
+                emit(&format!(
+                    "pong: msi-oxide-ec daemon v{version} (protocol v{protocol_version}) on {pipe}\n"
+                ));
+                if *protocol_version != WIRE_PROTOCOL_VERSION {
                     eprintln!(
-                        "warning: daemon protocol v{version} differs from this client (v{PROTOCOL_VERSION})"
+                        "warning: daemon speaks wire protocol v{protocol_version}, this client v{WIRE_PROTOCOL_VERSION}; \
+                         some commands may be unsupported"
+                    );
+                } else if version != PROTOCOL_VERSION {
+                    eprintln!(
+                        "note: daemon v{version} differs from this client (v{PROTOCOL_VERSION})"
                     );
                 }
             }
             Response::Status(s) => {
                 emit(&format::render_status(s));
+                if let Some(w) = &s.state_warning {
+                    eprintln!("warning: {w}");
+                }
             }
             Response::Applied(r) => {
                 emit(&format::render_receipt(label, r));
@@ -591,6 +640,9 @@ fn report(
             }
             Response::ProbeReport { draft_toml, .. } => {
                 emit(draft_toml);
+            }
+            Response::Capabilities(c) => {
+                emit(&format::render_capabilities(c));
             }
             Response::Error(e) => eprintln!("error: {} [{}]", e.message, e.code),
         }
@@ -685,18 +737,24 @@ fn run(cli: &Cli, plan: Plan) -> u8 {
             out_md,
             markdown,
         } => match connect(pipe).and_then(|mut c| c.call(&Request::ProbeHardware)) {
-            Ok(resp) => probe_output(stdout, json, markdown, out_toml.as_deref(), out_md.as_deref(), pipe, &resp),
+            Ok(resp) => probe_output(
+                stdout,
+                json,
+                markdown,
+                out_toml.as_deref(),
+                out_md.as_deref(),
+                pipe,
+                &resp,
+            ),
             Err(e) => report_client_error(stdout, json, &e),
         },
         Plan::Tune(args) => tune::run_tune(stdout, json, pipe, &args),
         Plan::Doctor { bundle } => doctor::run_doctor(stdout, json, pipe, bundle.as_deref()),
         Plan::Record(args) => record::run_record(stdout, json, pipe, &args),
-        Plan::Single { request, label } => {
-            match connect(pipe).and_then(|mut c| c.call(&request)) {
-                Ok(resp) => report(stdout, json, &request, &label, pipe, &resp),
-                Err(e) => report_client_error(stdout, json, &e),
-            }
-        }
+        Plan::Single { request, label } => match connect(pipe).and_then(|mut c| c.call(&request)) {
+            Ok(resp) => report(stdout, json, &request, &label, pipe, &resp),
+            Err(e) => report_client_error(stdout, json, &e),
+        },
         Plan::ToggleBoost { duration } => toggle(
             stdout,
             json,
@@ -751,12 +809,14 @@ fn toggle(
 #[cfg(windows)]
 fn enable_ansi() -> bool {
     use windows::Win32::System::Console::{
-        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
-        STD_OUTPUT_HANDLE,
+        GetConsoleMode, GetStdHandle, SetConsoleMode, CONSOLE_MODE,
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_OUTPUT_HANDLE,
     };
     // SAFETY: plain console API calls on this process's stdout handle.
     unsafe {
-        let Ok(h) = GetStdHandle(STD_OUTPUT_HANDLE) else { return false };
+        let Ok(h) = GetStdHandle(STD_OUTPUT_HANDLE) else {
+            return false;
+        };
         let mut mode = CONSOLE_MODE::default();
         if GetConsoleMode(h, &mut mode).is_err() {
             return false;
@@ -990,9 +1050,18 @@ mod tests {
     #[test]
     fn phase6_requests() {
         assert_eq!(request_of(&["reload"]), Request::ReloadConfig);
-        assert_eq!(request_of(&["charge-limit", "80"]), Request::SetChargeLimit { percent: 80 });
-        assert_eq!(request_of(&["charge-limit", "50"]), Request::SetChargeLimit { percent: 50 });
-        assert_eq!(request_of(&["charge-limit", "100%"]), Request::SetChargeLimit { percent: 100 });
+        assert_eq!(
+            request_of(&["charge-limit", "80"]),
+            Request::SetChargeLimit { percent: 80 }
+        );
+        assert_eq!(
+            request_of(&["charge-limit", "50"]),
+            Request::SetChargeLimit { percent: 50 }
+        );
+        assert_eq!(
+            request_of(&["charge-limit", "100%"]),
+            Request::SetChargeLimit { percent: 100 }
+        );
         assert_eq!(
             request_of(&["charge-limit", "top-up"]),
             Request::StartTopUp {
@@ -1021,13 +1090,20 @@ mod tests {
                 revert_pct: Some(70)
             }
         );
-        assert_eq!(request_of(&["charge-limit", "cancel-top-up"]), Request::CancelTopUp);
+        assert_eq!(
+            request_of(&["charge-limit", "cancel-top-up"]),
+            Request::CancelTopUp
+        );
         match plan_of(&["charge-limit", "top-up", "--revert", "60"]) {
-            Plan::Single { label, .. } => assert_eq!(label, "Charge limit top-up -> 100% (then 60%)"),
+            Plan::Single { label, .. } => {
+                assert_eq!(label, "Charge limit top-up -> 100% (then 60%)")
+            }
             other => panic!("{other:?}"),
         }
         match plan_of(&["charge-limit", "top-up", "75", "--revert", "60"]) {
-            Plan::Single { label, .. } => assert_eq!(label, "Charge limit top-up -> 75% (then 60%)"),
+            Plan::Single { label, .. } => {
+                assert_eq!(label, "Charge limit top-up -> 75% (then 60%)")
+            }
             other => panic!("{other:?}"),
         }
         for (arg, level) in [
@@ -1041,14 +1117,24 @@ mod tests {
             ("3", 3),
             ("HIGH", 3),
         ] {
-            assert_eq!(request_of(&["kbd", arg]), Request::SetKeyboardBacklight { level }, "{arg}");
+            assert_eq!(
+                request_of(&["kbd", arg]),
+                Request::SetKeyboardBacklight { level },
+                "{arg}"
+            );
         }
         match plan_of(&["kbd", "med"]) {
             Plan::Single { label, .. } => assert_eq!(label, "Keyboard backlight -> 2 (med)"),
             other => panic!("{other:?}"),
         }
-        assert_eq!(request_of(&["fn-swap", "on"]), Request::SetFnSwap { swapped: true });
-        assert_eq!(request_of(&["fn-swap", "off"]), Request::SetFnSwap { swapped: false });
+        assert_eq!(
+            request_of(&["fn-swap", "on"]),
+            Request::SetFnSwap { swapped: true }
+        );
+        assert_eq!(
+            request_of(&["fn-swap", "off"]),
+            Request::SetFnSwap { swapped: false }
+        );
         assert_eq!(plan_of(&["fn-swap", "toggle"]), Plan::ToggleFnSwap);
         match fn_swap_plan(true, Some(false)) {
             Plan::Single { request, label } => {
@@ -1064,9 +1150,16 @@ mod tests {
         let kind = |args: &[&str]| parse(args).unwrap_err().kind();
         assert_eq!(kind(&["charge-limit"]), ErrorKind::MissingRequiredArgument);
         for bad in ["49", "101", "0", "sixty", "top"] {
-            assert_eq!(kind(&["charge-limit", bad]), ErrorKind::ValueValidation, "{bad}");
+            assert_eq!(
+                kind(&["charge-limit", bad]),
+                ErrorKind::ValueValidation,
+                "{bad}"
+            );
         }
-        assert_eq!(kind(&["charge-limit", "top-up", "--revert", "40"]), ErrorKind::ValueValidation);
+        assert_eq!(
+            kind(&["charge-limit", "top-up", "--revert", "40"]),
+            ErrorKind::ValueValidation
+        );
         assert_eq!(kind(&["kbd", "4"]), ErrorKind::ValueValidation);
         assert_eq!(kind(&["kbd", "max"]), ErrorKind::ValueValidation);
         assert_eq!(kind(&["fn-swap", "maybe"]), ErrorKind::InvalidValue);
@@ -1088,13 +1181,28 @@ mod tests {
             let code = report(&mut out, json, req, "config reloaded", pipe, &resp);
             (code, String::from_utf8(out).unwrap())
         };
-        let ok = Response::ConfigReloaded { note: Some("reloaded x".into()) };
-        assert_eq!(run(false, &Request::ReloadConfig, ok.clone()), (0, "config reloaded: reloaded x\n".into()));
+        let ok = Response::ConfigReloaded {
+            note: Some("reloaded x".into()),
+        };
+        assert_eq!(
+            run(false, &Request::ReloadConfig, ok.clone()),
+            (0, "config reloaded: reloaded x\n".into())
+        );
         assert_eq!(run(true, &Request::ReloadConfig, ok.clone()).0, 0);
-        assert_eq!(run(false, &Request::ReloadConfig, Response::error("invalid_config", "bad")).0, EXIT_FAILURE);
+        assert_eq!(
+            run(
+                false,
+                &Request::ReloadConfig,
+                Response::error("invalid_config", "bad")
+            )
+            .0,
+            EXIT_FAILURE
+        );
         // Wrong response type for the request.
         assert_eq!(run(false, &Request::Ping, ok).0, EXIT_FAILURE);
-        let empty = Response::Applied(msi_ec_protocol::VerificationReceipt::from_operations(vec![]));
+        let empty = Response::Applied(msi_ec_protocol::VerificationReceipt::from_operations(
+            vec![],
+        ));
         for req in [
             Request::SetChargeLimit { percent: 60 },
             Request::StartTopUp {
@@ -1113,10 +1221,21 @@ mod tests {
     fn probe_plan_and_output() {
         assert_eq!(
             plan_of(&["probe"]),
-            Plan::Probe { out_toml: None, out_md: None, markdown: false }
+            Plan::Probe {
+                out_toml: None,
+                out_md: None,
+                markdown: false
+            }
         );
         assert_eq!(
-            plan_of(&["probe", "--out-toml", "a.toml", "--out-md", "r.md", "--markdown"]),
+            plan_of(&[
+                "probe",
+                "--out-toml",
+                "a.toml",
+                "--out-md",
+                "r.md",
+                "--markdown"
+            ]),
             Plan::Probe {
                 out_toml: Some("a.toml".into()),
                 out_md: Some("r.md".into()),
@@ -1137,9 +1256,15 @@ mod tests {
         };
         let (code, text) = run(false, false, None, None, &resp);
         assert_eq!(code, 0);
-        assert!(text.starts_with("Probed MS-14C4 (EC firmware 14C4EMS1.116, 1 fan)"), "{text}");
+        assert!(
+            text.starts_with("Probed MS-14C4 (EC firmware 14C4EMS1.116, 1 fan)"),
+            "{text}"
+        );
         assert!(text.ends_with("board_id = \"MS-14C4\"\n"));
-        assert_eq!(run(false, true, None, None, &resp).1, "## Hardware report\n");
+        assert_eq!(
+            run(false, true, None, None, &resp).1,
+            "## Hardware report\n"
+        );
         let (_, j) = run(true, false, None, None, &resp);
         assert_eq!(msi_ec_protocol::decode_line::<Response>(&j).unwrap(), resp);
 
@@ -1148,15 +1273,24 @@ mod tests {
         let (t, m) = (dir.join("ms-14c4.toml"), dir.join("report.md"));
         let (code, text) = run(false, false, Some(&t), Some(&m), &resp);
         assert_eq!(code, 0);
-        assert!(text.contains("draft board profile written to") && !text.contains("board_id ="), "{text}");
-        assert_eq!(std::fs::read_to_string(&t).unwrap(), "board_id = \"MS-14C4\"\n");
+        assert!(
+            text.contains("draft board profile written to") && !text.contains("board_id ="),
+            "{text}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&t).unwrap(),
+            "board_id = \"MS-14C4\"\n"
+        );
         assert_eq!(std::fs::read_to_string(&m).unwrap(), "## Hardware report\n");
         // Unwritable path: still prints, exits 1.
         let bad = dir.join("missing-dir").join("x.toml");
         assert_eq!(run(false, false, Some(&bad), None, &resp).0, EXIT_FAILURE);
         let _ = std::fs::remove_dir_all(&dir);
         // Daemon errors map like every other command.
-        assert_eq!(run(false, false, None, None, &Response::error("backend", "x")).0, EXIT_FAILURE);
+        assert_eq!(
+            run(false, false, None, None, &Response::error("backend", "x")).0,
+            EXIT_FAILURE
+        );
     }
 
     #[test]
@@ -1177,41 +1311,71 @@ mod tests {
                 ttl_secs: 300
             })
         );
-        assert_eq!(plan_of(&["watch"]), Plan::Watch { interval: Duration::from_secs(2) });
+        assert_eq!(
+            plan_of(&["watch"]),
+            Plan::Watch {
+                interval: Duration::from_secs(2)
+            }
+        );
         assert_eq!(
             plan_of(&["watch", "--interval", "5"]),
-            Plan::Watch { interval: Duration::from_secs(5) }
+            Plan::Watch {
+                interval: Duration::from_secs(5)
+            }
         );
-        assert_eq!(plan_of(&["watch", "-i", "1m"]), Plan::Watch { interval: Duration::from_secs(60) });
+        assert_eq!(
+            plan_of(&["watch", "-i", "1m"]),
+            Plan::Watch {
+                interval: Duration::from_secs(60)
+            }
+        );
     }
 
     #[test]
     fn usage_errors() {
         let kind = |args: &[&str]| parse(args).unwrap_err().kind();
-        assert_eq!(kind(&[]), ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand);
+        assert_eq!(
+            kind(&[]),
+            ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+        );
         assert_eq!(kind(&["mode", "turbo"]), ErrorKind::InvalidValue);
-        assert_eq!(kind(&["mode", "silent", "--for", "0"]), ErrorKind::ValueValidation);
-        assert_eq!(kind(&["mode", "silent", "--for", "soon"]), ErrorKind::ValueValidation);
+        assert_eq!(
+            kind(&["mode", "silent", "--for", "0"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            kind(&["mode", "silent", "--for", "soon"]),
+            ErrorKind::ValueValidation
+        );
         assert_eq!(
             kind(&["mode", "silent", "--for", "5m", "--until-idle"]),
             ErrorKind::ArgumentConflict
         );
         assert_eq!(kind(&["budget", "loud"]), ErrorKind::InvalidValue);
         assert_eq!(kind(&["boost", "maybe"]), ErrorKind::InvalidValue);
-        assert_eq!(kind(&["hint", "--source", "x", "--budget", "quiet"]), ErrorKind::MissingRequiredArgument);
+        assert_eq!(
+            kind(&["hint", "--source", "x", "--budget", "quiet"]),
+            ErrorKind::MissingRequiredArgument
+        );
         assert_eq!(
             kind(&["hint", "--source", "x", "--budget", "quiet", "--ttl", "0"]),
             ErrorKind::ValueValidation
         );
-        assert_eq!(kind(&["watch", "--interval", "0"]), ErrorKind::ValueValidation);
+        assert_eq!(
+            kind(&["watch", "--interval", "0"]),
+            ErrorKind::ValueValidation
+        );
         assert_eq!(kind(&["status", "--pipe"]), ErrorKind::InvalidValue);
 
         // Semantic errors caught after parsing.
         let auto_with_duration = parse(&["mode", "auto", "--for", "5m"]).unwrap();
-        assert!(plan(&auto_with_duration.command).unwrap_err().contains("mode auto"));
+        assert!(plan(&auto_with_duration.command)
+            .unwrap_err()
+            .contains("mode auto"));
         let auto_until_idle = parse(&["mode", "auto", "--until-idle"]).unwrap();
         assert!(plan(&auto_until_idle.command).is_err());
-        let blank_source = parse(&["hint", "--source", " ", "--budget", "quiet", "--ttl", "5"]).unwrap();
+        let blank_source =
+            parse(&["hint", "--source", " ", "--budget", "quiet", "--ttl", "5"]).unwrap();
         assert!(plan(&blank_source.command).is_err());
     }
 
@@ -1241,12 +1405,27 @@ mod tests {
         for json in [false, true] {
             assert_eq!(run(json, &Request::Ping, Response::pong()).0, 0);
             assert_eq!(run(json, &set, Response::Applied(ok.clone())).0, 0);
-            assert_eq!(run(json, &set, Response::Applied(bad.clone())).0, EXIT_FAILURE);
-            assert_eq!(run(json, &Request::VerifyState, Response::Verified(ok.clone())).0, 0);
-            assert_eq!(run(json, &Request::VerifyState, Response::Verified(bad.clone())).0, EXIT_FAILURE);
-            assert_eq!(run(json, &set, Response::error("backend", "boom")).0, EXIT_FAILURE);
+            assert_eq!(
+                run(json, &set, Response::Applied(bad.clone())).0,
+                EXIT_FAILURE
+            );
+            assert_eq!(
+                run(json, &Request::VerifyState, Response::Verified(ok.clone())).0,
+                0
+            );
+            assert_eq!(
+                run(json, &Request::VerifyState, Response::Verified(bad.clone())).0,
+                EXIT_FAILURE
+            );
+            assert_eq!(
+                run(json, &set, Response::error("backend", "boom")).0,
+                EXIT_FAILURE
+            );
             // Mismatched response type.
-            assert_eq!(run(json, &Request::Ping, Response::HintAccepted).0, EXIT_FAILURE);
+            assert_eq!(
+                run(json, &Request::Ping, Response::HintAccepted).0,
+                EXIT_FAILURE
+            );
             let mut out = Vec::new();
             assert_eq!(
                 report_client_error(&mut out, json, &ClientError::NotRunning(pipe.into())),
@@ -1254,7 +1433,9 @@ mod tests {
             );
             if json {
                 let line = String::from_utf8(out).unwrap();
-                let Response::Error(e) = msi_ec_protocol::decode_line(&line).unwrap() else { panic!() };
+                let Response::Error(e) = msi_ec_protocol::decode_line(&line).unwrap() else {
+                    panic!()
+                };
                 assert_eq!(e.code, "daemon_not_running");
             } else {
                 assert!(out.is_empty(), "human errors go to stderr");
@@ -1265,10 +1446,53 @@ mod tests {
         let (_, text) = run(false, &set, Response::Applied(ok.clone()));
         assert!(text.starts_with("Shift mode -> Silent: VERIFIED"), "{text}");
         let (_, text) = run(false, &Request::Ping, Response::pong());
-        assert_eq!(text, format!("pong: msi-oxide-ec daemon v{PROTOCOL_VERSION} on {pipe}\n"));
+        assert_eq!(
+            text,
+            format!(
+                "pong: msi-oxide-ec daemon v{PROTOCOL_VERSION} (protocol v{WIRE_PROTOCOL_VERSION}) on {pipe}\n"
+            )
+        );
+        // get_capabilities: plan + formatted output.
+        assert_eq!(
+            plan_of(&["capabilities"]),
+            Plan::Single {
+                request: Request::GetCapabilities,
+                label: "capabilities".into()
+            }
+        );
+        assert_eq!(parse(&["caps"]).unwrap().command, Command::Capabilities);
+        let caps = msi_ec_protocol::BoardCapabilities {
+            board_id: "MS-14C4".into(),
+            model: "Prestige 14".into(),
+            firmware: "14C4EMS1.116".into(),
+            fan_count: 1,
+            min_speed: 0,
+            max_speed: 150,
+            has_gpu_fan: false,
+            gpu_curve_writable: false,
+            charge_limit_range: Some((50, 100)),
+            keyboard_backlight_max: Some(3),
+            has_fn_swap: true,
+            has_webcam: false,
+            has_usb_share: false,
+        };
+        let (code, text) = run(
+            false,
+            &Request::GetCapabilities,
+            Response::Capabilities(caps),
+        );
+        assert_eq!(code, 0);
+        assert!(text.contains("Charge Limit  50-100%"), "{text}");
+        assert_eq!(
+            run(false, &Request::GetCapabilities, Response::HintAccepted).0,
+            EXIT_FAILURE
+        );
         let (_, text) = run(true, &set, Response::Applied(bad.clone()));
         assert_eq!(text.lines().count(), 1);
-        assert_eq!(msi_ec_protocol::decode_line::<Response>(&text).unwrap(), Response::Applied(bad));
+        assert_eq!(
+            msi_ec_protocol::decode_line::<Response>(&text).unwrap(),
+            Response::Applied(bad)
+        );
         // Error responses print nothing on stdout in human mode.
         assert_eq!(run(false, &set, Response::error("backend", "boom")).1, "");
     }

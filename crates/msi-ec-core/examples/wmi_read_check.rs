@@ -36,7 +36,10 @@ fn run() -> msi_ec_core::Result<()> {
 
     let ec = EcController::with_config(backend, board, ControllerConfig::HARDWARE);
     let fw = ec.check_firmware()?;
-    println!("Firmware      : {fw}  (matches {:?})", ec.board().firmware_prefixes);
+    println!(
+        "Firmware      : {fw}  (matches {:?})",
+        ec.board().firmware_prefixes
+    );
 
     // OS-side values are placeholders here; the daemon supplies real ones.
     let t = ec.read_telemetry_ec(false, 0, 0, 0.0)?;
@@ -46,11 +49,17 @@ fn run() -> msi_ec_core::Result<()> {
     println!("  Fan          : {} % / {} RPM", t.fan_pct, t.fan_rpm);
     println!("  Shift mode   : {:?}", t.shift_mode);
     println!("  Fan mode     : {:?}", t.fan_mode);
-    println!("  Cooler boost : {}", if t.cooler_boost { "on" } else { "off" });
+    println!(
+        "  Cooler boost : {}",
+        if t.cooler_boost { "on" } else { "off" }
+    );
 
     let curve = ec.read_fan_curve()?;
     println!();
-    println!("Fan curve ({:?} down thresholds)", ec.board().down_threshold_mode);
+    println!(
+        "Fan curve ({:?} down thresholds)",
+        ec.board().down_threshold_mode
+    );
     println!("  band  up°C  down°C  speed");
     for (i, speed) in curve.speeds.iter().enumerate() {
         if i == 0 {

@@ -194,7 +194,10 @@ pub fn list_running_gui_apps() -> Vec<String> {
     let mut map: BTreeMap<String, String> = BTreeMap::new();
     // SAFETY: `map` outlives the synchronous EnumWindows call on this thread.
     unsafe {
-        let _ = EnumWindows(Some(enum_cb), LPARAM((&mut map as *mut BTreeMap<String, String>) as isize));
+        let _ = EnumWindows(
+            Some(enum_cb),
+            LPARAM((&mut map as *mut BTreeMap<String, String>) as isize),
+        );
     }
     map.into_values().collect()
 }

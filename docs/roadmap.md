@@ -74,16 +74,16 @@
 ## Next Phases (Planned)
 
 ### Phase 11a — Reliability Hardening, Capabilities Protocol & CI / Release Zip
-- **Single-instance tray & Explorer restart recovery:** Named mutex `Local\msi-oxide-ec-tray` so a second launch focuses the existing window instead of spawning a duplicate icon, plus `TaskbarCreated` message handling to re-register the tray icon if Explorer restarts.
-- **Bounded daemon logs:** Switch `crates/msi-ec-daemon/src/logging.rs` from unbounded daily rolling to `RollingFileAppender::builder().max_log_files(14)`.
-- **Crash-safe one-shot Top-Up persistence (`C:\ProgramData\msi-oxide-ec\state.json`):**
+- [x] **Single-instance tray & Explorer restart recovery:** Named mutex `Local\msi-oxide-ec-tray` so a second launch focuses the existing window instead of spawning a duplicate icon, plus `TaskbarCreated` message handling to re-register the tray icon if Explorer restarts.
+- [x] **Bounded daemon logs:** Switch `crates/msi-ec-daemon/src/logging.rs` from unbounded daily rolling to `RollingFileAppender::builder().max_log_files(14)`.
+- [x] **Crash-safe one-shot Top-Up persistence (`C:\ProgramData\msi-oxide-ec\state\state.json`):**
   - Write-ahead before touching the EC register, using `MoveFileExW(REPLACE_EXISTING | WRITE_THROUGH)` inside a `SYSTEM` + `Administrators`-ACL folder.
-  - Stores `{ schema_version, board_id, target_pct, revert_pct, started_at_unix }`, clamped to board limits, and preserves the original `revert_pct` if re-triggered mid-top-up.
+  - Stores `{ schema_version, board_id, top_up: { target_pct, revert_pct, started_at_unix } }`, clamped to board limits, and preserves the original `revert_pct` if re-triggered mid-top-up.
   - Applies a **15-second AC-offline debounce** at runtime, startup, and resume; expires after >24 hours or backward/forward clock skew; deletes and leaves EC untouched if `board_id` differs; surfaces corrupt state warnings in logs and the GUI without blindly overwriting the user's EC cap.
-- **Clean EC reset subcommand (`msi-ec-daemon reset-ec`):** Reverts any active top-up, removes `state.json`, and restores firmware `Auto` fan mode for clean uninstalls.
-- **IPC Protocol v2 & `BoardCapabilities`:** Add `protocol_version: u32` (default `1`) to `Response::Pong` and `Request::GetCapabilities` -> `Response::Capabilities(BoardCapabilities)` (`board_id`, `model`, `fan_count`, `has_gpu_fan`, `gpu_curve_writable`, `charge_limit_range`, `keyboard_backlight_max`, `has_fn_swap`, `has_webcam`, `has_usb_share`) so `msi-ec-tray`, `msi-ec`, and CmdPal drop hardcoded `MS-14C4` assumptions.
-- **Config versioning:** Add `config_version = 1` to `config.toml` ahead of Phase 12 schema additions.
-- **GitHub Actions CI & tagged release zip:** Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, mock-only `cargo test`, and `cargo-deny`; publish tagged checksummed zip (`msi-ec-daemon.exe`, `msi-ec.exe`, `msi-ec-tray.exe`, `boards/`, `SHA256SUMS`, `actions/attest-build-provenance`).
+- [x] **Clean EC reset subcommand (`msi-ec-daemon reset-ec`):** Reverts any active top-up, removes `state.json`, and restores firmware `Auto` fan mode for clean uninstalls.
+- [x] **IPC Protocol v2 & `BoardCapabilities`:** Add `protocol_version: u32` (default `1`) to `Response::Pong` and `Request::GetCapabilities` -> `Response::Capabilities(BoardCapabilities)` (`board_id`, `model`, `fan_count`, `has_gpu_fan`, `gpu_curve_writable`, `charge_limit_range`, `keyboard_backlight_max`, `has_fn_swap`, `has_webcam`, `has_usb_share`) so `msi-ec-tray`, `msi-ec`, and CmdPal drop hardcoded `MS-14C4` assumptions.
+- [x] **Config versioning:** Add `config_version = 1` to `config.toml` ahead of Phase 12 schema additions.
+- [x] **GitHub Actions CI & tagged release zip:** Run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, mock-only `cargo test`, and `cargo-deny`; publish tagged checksummed zip (`msi-ec-daemon.exe`, `msi-ec.exe`, `msi-ec-tray.exe`, `boards/`, `SHA256SUMS.txt`, `actions/attest-build-provenance`).
 
 ### Phase 11b — Installer & `winget` Distribution
 - **Inno Setup installer:** Integrates with `msi-ec-daemon install` (SCM + recovery), `AppMutex` clean tray shutdown across sessions, stop-wait-replace-start upgrade flow, shared `HKCU\...\Run\OxideEC` startup entry, and `msi-ec-daemon reset-ec` on uninstall.

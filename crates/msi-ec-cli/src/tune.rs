@@ -31,10 +31,22 @@ impl Drop for AutoRestoreGuard<'_> {
     }
 }
 
-fn fetch_status(client: &mut PipeClient, out: &mut dyn Write, json: bool, pipe: &str) -> Result<StatusSnapshot, u8> {
+fn fetch_status(
+    client: &mut PipeClient,
+    out: &mut dyn Write,
+    json: bool,
+    pipe: &str,
+) -> Result<StatusSnapshot, u8> {
     match client.call(&Request::GetStatus) {
         Ok(Response::Status(s)) => Ok(s),
-        Ok(other) => Err(report(out, json, &Request::GetStatus, "status", pipe, &other)),
+        Ok(other) => Err(report(
+            out,
+            json,
+            &Request::GetStatus,
+            "status",
+            pipe,
+            &other,
+        )),
         Err(e) => Err(report_client_error(out, json, &e)),
     }
 }
@@ -93,7 +105,10 @@ pub fn run_tune(out: &mut dyn Write, json: bool, pipe: &str, args: &TuneArgs) ->
             });
             if s.telemetry.cpu_temp_c >= 88 {
                 if !json {
-                    eprintln!("warning: CPU reached {} °C; stopping sweep early", s.telemetry.cpu_temp_c);
+                    eprintln!(
+                        "warning: CPU reached {} °C; stopping sweep early",
+                        s.telemetry.cpu_temp_c
+                    );
                 }
                 break;
             }
@@ -126,13 +141,19 @@ pub fn run_tune(out: &mut dyn Write, json: bool, pipe: &str, args: &TuneArgs) ->
     }
 
     emit_to(out, "Acoustic calibration summary\n");
-    emit_to(out, &format!("  Idle baseline     {idle_temp_c} °C  ({idle_rpm} RPM)\n"));
+    emit_to(
+        out,
+        &format!("  Idle baseline     {idle_temp_c} °C  ({idle_rpm} RPM)\n"),
+    );
     if !result.samples.is_empty() {
         emit_to(out, "  Measured sweep:\n");
         for sample in &result.samples {
             emit_to(
                 out,
-                &format!("    {:>3}% -> {:>4} RPM  ({} °C)\n", sample.duty_pct, sample.rpm, sample.temp_c),
+                &format!(
+                    "    {:>3}% -> {:>4} RPM  ({} °C)\n",
+                    sample.duty_pct, sample.rpm, sample.temp_c
+                ),
             );
         }
     }

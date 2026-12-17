@@ -134,14 +134,39 @@ a value the profile cannot decode, or when the daemon predates Phase 6.
   "last_receipt": { "...": "VerificationReceipt or null" },
   "top_up_active": true,
   "top_up_revert_pct": 60,
-  "top_up_target_pct": 100
+  "top_up_target_pct": 100,
+  "state_warning": null
 }
 ```
 
 `blend_t` runs from 0.0 (quiet target) to 1.0 (performance target).
-`top_up_active` (default `false`), `top_up_revert_pct` (default `null`), and
-`top_up_target_pct` (default `null`, meaning 100 %) describe a running
-`start_top_up`; all three are optional for older daemons.
+`top_up_active` (default `false`), `top_up_revert_pct` (default `null`),
+`top_up_target_pct` (default `null`, meaning 100 %), and `state_warning`
+(default `null`, surfaced when persisted top-up state in `state.json` was
+unreadable on startup) are all optional for older daemons.
+
+### `BoardCapabilities` (Phase 11a)
+
+Returned by `get_capabilities` once per session so clients do not need to
+hardcode `MS-14C4` limits:
+
+```json
+{
+  "board_id": "MS-14C4",
+  "model": "Prestige 14Evo A11M",
+  "firmware": "14C4EMS1.116",
+  "fan_count": 1,
+  "min_speed": 0,
+  "max_speed": 150,
+  "has_gpu_fan": false,
+  "gpu_curve_writable": false,
+  "charge_limit_range": [50, 100],
+  "keyboard_backlight_max": 3,
+  "has_fn_swap": true,
+  "has_webcam": false,
+  "has_usb_share": false
+}
+```
 
 ### `ProtocolError`
 
@@ -169,6 +194,7 @@ Clients should treat unknown codes as generic errors.
 | Request              | Example                                                                 | Success response |
 |----------------------|-------------------------------------------------------------------------|------------------|
 | `ping`               | `{"type":"ping"}`                                                       | `pong`           |
+| `get_capabilities`   | `{"type":"get_capabilities"}`                                           | `capabilities`   |
 | `get_status`         | `{"type":"get_status"}`                                                 | `status`         |
 | `set_auto_mode`      | `{"type":"set_auto_mode"}`                                              | `applied`        |
 | `set_shift_mode`     | `{"type":"set_shift_mode","mode":"silent","duration":"until_idle"}`     | `applied`        |
@@ -233,8 +259,10 @@ tick retries.
 is on battery, or when the battery is already at or above the completion
 threshold. `cancel_top_up` restores the revert limit
 immediately. If no top-up is running it answers `applied` with no
-operations. Top-up state lives in daemon memory only: if the daemon stops
-mid-top-up, the EC keeps the raised limit.
+operations. Active top-up state is persisted write-ahead to
+`%ProgramData%\msi-oxide-ec\state\state.json` (with a 15-second AC-unplug
+debounce) so it survives service restarts and can be cleanly reverted via
+`msi-ec-daemon reset-ec`.
 
 ### `reload_config`
 
@@ -283,7 +311,8 @@ Any request can return `error` instead.
 
 | Response        | Example                                                      |
 |-----------------|--------------------------------------------------------------|
-| `pong`          | `{"type":"pong","version":"0.1.0"}`                          |
+| `pong`          | `{"type":"pong","version":"0.1.0","protocol_version":2}` (`protocol_version` defaults to `1` if omitted) |
+| `capabilities`  | `{"type":"capabilities", ...BoardCapabilities fields }`      |
 | `status`        | `{"type":"status", ...StatusSnapshot fields }`               |
 | `applied`       | `{"type":"applied","verified":true,"operations":[...],"note":null}` |
 | `verified`      | `{"type":"verified","verified":false,"operations":[...],"note":"1 register(s) differ from expected state"}` |

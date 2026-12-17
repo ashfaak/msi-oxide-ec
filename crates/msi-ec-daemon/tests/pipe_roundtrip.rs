@@ -14,7 +14,7 @@ use msi_ec_daemon::runtime::{seeded_mock_backend, DaemonRuntime, RuntimeOptions}
 use msi_ec_daemon::telemetry::{FixedSensors, OsSample};
 use msi_ec_protocol::{
     decode_line, encode_line, error_codes, ContextHint, NoiseBudget, OverrideDuration, Request,
-    Response, ShiftMode, MAX_LINE_BYTES, PROTOCOL_VERSION,
+    Response, ShiftMode, MAX_LINE_BYTES,
 };
 
 const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -49,8 +49,10 @@ impl Client {
                     };
                 }
                 Err(e)
-                    if matches!(e.raw_os_error(), Some(ERROR_PIPE_BUSY) | Some(ERROR_FILE_NOT_FOUND))
-                        && Instant::now() < deadline =>
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_PIPE_BUSY) | Some(ERROR_FILE_NOT_FOUND)
+                    ) && Instant::now() < deadline =>
                 {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -84,7 +86,13 @@ fn applied(r: Response) -> msi_ec_protocol::VerificationReceipt {
     }
 }
 
-fn start_daemon(tag: &str) -> (DaemonRuntime<Arc<MockEcBackend>>, Arc<MockEcBackend>, String) {
+fn start_daemon(
+    tag: &str,
+) -> (
+    DaemonRuntime<Arc<MockEcBackend>>,
+    Arc<MockEcBackend>,
+    String,
+) {
     let pid = std::process::id();
     let pipe = format!(r"\\.\pipe\msi-oxide-ec-test-{pid}-{tag}");
     let config_path = std::env::temp_dir()
@@ -98,8 +106,13 @@ fn start_daemon(tag: &str) -> (DaemonRuntime<Arc<MockEcBackend>>, Arc<MockEcBack
         charge_rate_mw: 1_000,
         cpu_util_pct: 12.0,
     });
-    let opts = RuntimeOptions::hermetic(pipe.clone(), config_path.clone(), Duration::from_millis(200));
-    let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).expect("daemon starts");
+    let opts = RuntimeOptions::hermetic(
+        pipe.clone(),
+        config_path.clone(),
+        Duration::from_millis(200),
+    );
+    let rt =
+        DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).expect("daemon starts");
     assert!(config_path.exists(), "default config auto-created");
     (rt, mock, pipe)
 }
@@ -111,15 +124,12 @@ fn every_request_over_the_pipe_then_fast_shutdown() {
     let mut c = Client::connect(&pipe);
 
     // Ping
-    assert_eq!(
-        c.call(&Request::Ping),
-        Response::Pong {
-            version: PROTOCOL_VERSION.into()
-        }
-    );
+    assert_eq!(c.call(&Request::Ping), Response::pong());
 
     // GetStatus
-    let Response::Status(s) = c.call(&Request::GetStatus) else { panic!("status") };
+    let Response::Status(s) = c.call(&Request::GetStatus) else {
+        panic!("status")
+    };
     assert_eq!(s.telemetry.firmware, "14C4EMS1.116");
     assert!(s.auto_mode_enabled);
     assert_eq!(s.telemetry.battery_pct, 90);
@@ -144,7 +154,9 @@ fn every_request_over_the_pipe_then_fast_shutdown() {
         duration: None,
     }));
     assert!(r.verified, "{r:?}");
-    let Response::Status(s) = c.call(&Request::GetStatus) else { panic!() };
+    let Response::Status(s) = c.call(&Request::GetStatus) else {
+        panic!()
+    };
     assert_eq!(s.noise_budget, NoiseBudget::Quiet);
     assert!(!s.auto_mode_enabled);
     // The shift override survives (merged spec) ...
@@ -162,7 +174,9 @@ fn every_request_over_the_pipe_then_fast_shutdown() {
     assert_ne!(mock.peek(b.cooler_boost_reg) & b.cooler_boost_mask, 0);
 
     // VerifyState
-    let Response::Verified(v) = c.call(&Request::VerifyState) else { panic!("verified") };
+    let Response::Verified(v) = c.call(&Request::VerifyState) else {
+        panic!("verified")
+    };
     assert!(v.verified, "{v:?}");
     assert!(!v.operations.is_empty());
 
@@ -170,7 +184,9 @@ fn every_request_over_the_pipe_then_fast_shutdown() {
     let r = applied(c.call(&Request::SetAutoMode));
     assert!(r.verified, "{r:?}");
     assert_eq!(mock.peek(b.cooler_boost_reg) & b.cooler_boost_mask, 0);
-    let Response::Status(s) = c.call(&Request::GetStatus) else { panic!() };
+    let Response::Status(s) = c.call(&Request::GetStatus) else {
+        panic!()
+    };
     assert!(s.auto_mode_enabled);
     assert_eq!(s.telemetry.shift_mode, ShiftMode::Balanced);
 
@@ -191,7 +207,9 @@ fn every_request_over_the_pipe_then_fast_shutdown() {
 
     // Malformed line: bad_request, connection stays open.
     c.send_raw(b"{\"type\":\"reboot\"}\n");
-    let Response::Error(e) = c.read_response() else { panic!() };
+    let Response::Error(e) = c.read_response() else {
+        panic!()
+    };
     assert_eq!(e.code, error_codes::BAD_REQUEST);
     assert!(matches!(c.call(&Request::Ping), Response::Pong { .. }));
 
@@ -275,7 +293,10 @@ fn second_instance_available_while_first_client_is_connected() {
             }
             Err(e) if Instant::now() < deadline => {
                 assert!(
-                    matches!(e.raw_os_error(), Some(ERROR_PIPE_BUSY) | Some(ERROR_FILE_NOT_FOUND)),
+                    matches!(
+                        e.raw_os_error(),
+                        Some(ERROR_PIPE_BUSY) | Some(ERROR_FILE_NOT_FOUND)
+                    ),
                     "{e}"
                 );
                 thread::sleep(Duration::from_millis(5));
@@ -299,7 +320,9 @@ fn oversized_line_is_rejected_and_closed() {
     // write completes.
     let blob = vec![b'x'; MAX_LINE_BYTES + 100];
     c.send_raw(&blob);
-    let Response::Error(e) = c.read_response() else { panic!() };
+    let Response::Error(e) = c.read_response() else {
+        panic!()
+    };
     assert_eq!(e.code, error_codes::LINE_TOO_LONG);
     // Then EOF / broken pipe.
     let mut rest = Vec::new();

@@ -29,7 +29,7 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use tracing::{debug, info, warn};
-use windows::core::{w, Interface, BSTR, IUnknown, PCWSTR};
+use windows::core::{w, IUnknown, Interface, BSTR, PCWSTR};
 use windows::Win32::Foundation::RPC_E_TOO_LATE;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoSetProxyBlanket, CoUninitialize,
@@ -201,7 +201,9 @@ impl OwnedSafeArray {
         // SAFETY: plain allocation call.
         let psa = unsafe { SafeArrayCreateVector(VT_UI1, 0, len) };
         if psa.is_null() {
-            return Err(EcError::Backend("SafeArrayCreateVector returned NULL".into()));
+            return Err(EcError::Backend(
+                "SafeArrayCreateVector returned NULL".into(),
+            ));
         }
         let arr = OwnedSafeArray(psa);
         if !bytes.is_empty() {
@@ -269,7 +271,9 @@ unsafe fn read_u8_safearray(psa: *mut SAFEARRAY) -> Result<Vec<u8>> {
     }
     let dims = unsafe { SafeArrayGetDim(psa) };
     if dims != 1 {
-        return Err(EcError::Backend(format!("expected 1-D SAFEARRAY, got {dims}-D")));
+        return Err(EcError::Backend(format!(
+            "expected 1-D SAFEARRAY, got {dims}-D"
+        )));
     }
     let lb = unsafe { SafeArrayGetLBound(psa, 1) }.map_err(wmi_err("SafeArrayGetLBound"))?;
     let ub = unsafe { SafeArrayGetUBound(psa, 1) }.map_err(wmi_err("SafeArrayGetUBound"))?;
@@ -378,8 +382,9 @@ fn put_prop(obj: &IWbemClassObject, name: PCWSTR, val: &Variant, ctx: &str) -> R
 impl WmiSession {
     fn connect() -> Result<Self> {
         // SAFETY: COM is initialised on this thread by ComApartment.
-        let locator: IWbemLocator = unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
-            .map_err(wmi_err("CoCreateInstance(WbemLocator)"))?;
+        let locator: IWbemLocator =
+            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
+                .map_err(wmi_err("CoCreateInstance(WbemLocator)"))?;
         let empty = BSTR::new();
         let svc = unsafe {
             locator.ConnectServer(
@@ -437,7 +442,9 @@ impl WmiSession {
             }
             let Some(obj) = objs[0].take() else { break };
             seen += 1;
-            let active = get_prop(&obj, w!("Active"), "Get(Active)")?.as_bool().unwrap_or(false);
+            let active = get_prop(&obj, w!("Active"), "Get(Active)")?
+                .as_bool()
+                .unwrap_or(false);
             let name = get_prop(&obj, w!("InstanceName"), "Get(InstanceName)")?
                 .as_string()
                 .unwrap_or_default();
@@ -470,7 +477,11 @@ impl WmiSession {
         cls.ok_or_else(|| EcError::Backend(format!("GetObject({name}) returned no object")))
     }
 
-    fn method_in_params(cls: &IWbemClassObject, method: PCWSTR, label: &str) -> Result<IWbemClassObject> {
+    fn method_in_params(
+        cls: &IWbemClassObject,
+        method: PCWSTR,
+        label: &str,
+    ) -> Result<IWbemClassObject> {
         let mut in_sig: Option<IWbemClassObject> = None;
         unsafe { cls.GetMethod(method, 0, &mut in_sig, std::ptr::null_mut()) }
             .map_err(wmi_err(format!("GetMethod({label})")))?;
@@ -500,19 +511,32 @@ impl WmiSession {
         let unk = data
             .to_unknown()
             .ok_or_else(|| EcError::Backend(format!("{method}: Data is not an embedded object")))?;
-        let pkg: IWbemClassObject = unk.cast().map_err(wmi_err("QueryInterface(IWbemClassObject)"))?;
+        let pkg: IWbemClassObject = unk
+            .cast()
+            .map_err(wmi_err("QueryInterface(IWbemClassObject)"))?;
         get_prop(&pkg, w!("Bytes"), "Get(Data.Bytes)")?.to_u8_vec()
     }
 
     /// Builds `in.Data = Package_32 { Bytes = payload }` from a cached signature.
-    fn build_input(&self, sig: &IWbemClassObject, payload: &[u8; PACKAGE_LEN]) -> Result<IWbemClassObject> {
-        let pkg = unsafe { self.package_class.SpawnInstance(0) }.map_err(wmi_err("SpawnInstance(Package_32)"))?;
+    fn build_input(
+        &self,
+        sig: &IWbemClassObject,
+        payload: &[u8; PACKAGE_LEN],
+    ) -> Result<IWbemClassObject> {
+        let pkg = unsafe { self.package_class.SpawnInstance(0) }
+            .map_err(wmi_err("SpawnInstance(Package_32)"))?;
         let bytes = Variant::from_u8_array(OwnedSafeArray::from_bytes(payload)?);
         put_prop(&pkg, w!("Bytes"), &bytes, "Put(Package_32.Bytes)")?;
 
-        let input = unsafe { sig.SpawnInstance(0) }.map_err(wmi_err("SpawnInstance(InParameters)"))?;
+        let input =
+            unsafe { sig.SpawnInstance(0) }.map_err(wmi_err("SpawnInstance(InParameters)"))?;
         let unk: IUnknown = pkg.cast().map_err(wmi_err("QueryInterface(IUnknown)"))?;
-        put_prop(&input, w!("Data"), &Variant::from_unknown(unk), "Put(InParameters.Data)")?;
+        put_prop(
+            &input,
+            w!("Data"),
+            &Variant::from_unknown(unk),
+            "Put(InParameters.Data)",
+        )?;
         Ok(input)
     }
 
@@ -628,9 +652,9 @@ impl MsiAcpiBackend {
             Err(RecvTimeoutError::Timeout) => {
                 return Err(EcError::Backend("timed out connecting to WMI".into()))
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                Err(EcError::Backend("WMI worker thread exited during startup".into()))
-            }
+            Err(RecvTimeoutError::Disconnected) => Err(EcError::Backend(
+                "WMI worker thread exited during startup".into(),
+            )),
         };
         match init {
             Ok(instance_path) => Ok(Self {
@@ -681,21 +705,27 @@ impl EcBackend for MsiAcpiBackend {
     fn read_firmware_version(&self) -> Result<String> {
         match self.call(Op::Firmware)? {
             OpOut::Firmware(s) => Ok(s),
-            other => Err(EcError::Backend(format!("unexpected worker reply {other:?}"))),
+            other => Err(EcError::Backend(format!(
+                "unexpected worker reply {other:?}"
+            ))),
         }
     }
 
     fn read_byte(&self, reg: u8) -> Result<u8> {
         match self.call(Op::Read(reg))? {
             OpOut::Byte(b) => Ok(b),
-            other => Err(EcError::Backend(format!("unexpected worker reply {other:?}"))),
+            other => Err(EcError::Backend(format!(
+                "unexpected worker reply {other:?}"
+            ))),
         }
     }
 
     fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
         match self.call(Op::Write(reg, val))? {
             OpOut::Done => Ok(()),
-            other => Err(EcError::Backend(format!("unexpected worker reply {other:?}"))),
+            other => Err(EcError::Backend(format!(
+                "unexpected worker reply {other:?}"
+            ))),
         }
     }
 }

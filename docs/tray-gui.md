@@ -4,7 +4,7 @@
 
 ## CLI flags
 
-Launching `msi-ec-tray.exe` with no arguments opens the GUI directly with no console window; closing the window hides it to the system tray.
+Launching `msi-ec-tray.exe` with no arguments opens the GUI directly with no console window; closing the window hides it to the system tray. A single-instance guard (`Local\msi-oxide-ec-tray` mutex) prevents duplicate tray icons and focuses the existing dashboard window if launched again interactively, while `tray-icon` automatically restores the icon after an Explorer restart (`TaskbarCreated`).
 
 | Flag | Purpose |
 |---|---|

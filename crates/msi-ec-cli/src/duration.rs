@@ -51,7 +51,9 @@ fn parse_units(s: &str) -> Result<u64, String> {
             ));
         }
         next_unit = pos + 1;
-        let n: u64 = digits.parse().map_err(|_| format!("duration '{s}' is too large"))?;
+        let n: u64 = digits
+            .parse()
+            .map_err(|_| format!("duration '{s}' is too large"))?;
         digits.clear();
         total = n
             .checked_mul(UNITS[pos].1)
@@ -60,7 +62,9 @@ fn parse_units(s: &str) -> Result<u64, String> {
     }
     if !digits.is_empty() {
         // Trailing bare number after a unit, e.g. "1h30".
-        return Err(format!("invalid duration '{s}': '{digits}' is missing a unit (s, m, h or d)"));
+        return Err(format!(
+            "invalid duration '{s}': '{digits}' is missing a unit (s, m, h or d)"
+        ));
     }
     Ok(total)
 }
@@ -122,8 +126,8 @@ mod tests {
     #[test]
     fn garbage_is_rejected() {
         for input in [
-            "", "   ", "abc", "s", "m30", "1x", "1.5h", "-5", "+5", "1h 30m", "1h30", "30m1h", "1h1h",
-            "1hh", "h1", "1 h", "5ms",
+            "", "   ", "abc", "s", "m30", "1x", "1.5h", "-5", "+5", "1h 30m", "1h30", "30m1h",
+            "1h1h", "1hh", "h1", "1 h", "5ms",
         ] {
             assert!(parse_duration(input).is_err(), "{input:?} should fail");
         }
@@ -131,16 +135,24 @@ mod tests {
 
     #[test]
     fn overflow_is_rejected() {
-        assert!(parse_duration("99999999999999999999999").unwrap_err().contains("too large"));
-        assert!(parse_duration("999999999999999999d").unwrap_err().contains("too large"));
+        assert!(parse_duration("99999999999999999999999")
+            .unwrap_err()
+            .contains("too large"));
+        assert!(parse_duration("999999999999999999d")
+            .unwrap_err()
+            .contains("too large"));
         assert_eq!(parse_duration(&u64::MAX.to_string()), Ok(u64::MAX));
     }
 
     #[test]
     fn error_messages_are_helpful() {
         assert!(parse_duration("").unwrap_err().contains("30s"));
-        assert!(parse_duration("1h30").unwrap_err().contains("missing a unit"));
-        assert!(parse_duration("30m1h").unwrap_err().contains("largest first"));
+        assert!(parse_duration("1h30")
+            .unwrap_err()
+            .contains("missing a unit"));
+        assert!(parse_duration("30m1h")
+            .unwrap_err()
+            .contains("largest first"));
     }
 
     #[test]
@@ -151,8 +163,14 @@ mod tests {
         assert_eq!(format_duration(5_400), "1h30m");
         assert_eq!(format_duration(7_205), "2h5s");
         assert_eq!(format_duration(93_600), "1d2h");
-        for secs in [1, 59, 60, 61, 3_599, 3_600, 5_415, 86_399, 86_400, 1_000_000] {
-            assert_eq!(parse_duration(&format_duration(secs)), Ok(secs), "roundtrip {secs}");
+        for secs in [
+            1, 59, 60, 61, 3_599, 3_600, 5_415, 86_399, 86_400, 1_000_000,
+        ] {
+            assert_eq!(
+                parse_duration(&format_duration(secs)),
+                Ok(secs),
+                "roundtrip {secs}"
+            );
         }
     }
 }

@@ -60,7 +60,7 @@ pub fn build_tray_icon(state: TrayVisualState) -> Result<tray_icon::Icon, String
                         let (limit, active_rgb) = match state {
                             TrayVisualState::Quiet => (1.0 / 3.0, [32, 178, 140]), // #20B28C
                             TrayVisualState::Balanced => (2.0 / 3.0, [56, 152, 236]), // #3898EC
-                            TrayVisualState::Uncapped => (1.0, [245, 158, 11]), // #F59E0B
+                            TrayVisualState::Uncapped => (1.0, [245, 158, 11]),    // #F59E0B
                             _ => unreachable!(),
                         };
                         if frac <= limit {
@@ -116,8 +116,8 @@ pub fn build_window_icon() -> eframe::egui::IconData {
             // Signed distance to rounded square.
             let qx = dx.abs() - (half - corner_r);
             let qy = dy.abs() - (half - corner_r);
-            let sd = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0)
-                - corner_r;
+            let sd =
+                (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - corner_r;
 
             if sd > 1.0 {
                 rgba.extend_from_slice(&[0, 0, 0, 0]);

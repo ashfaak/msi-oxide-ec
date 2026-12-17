@@ -10,13 +10,15 @@
 //! * [`service`] – SCM integration, power/session notifications, install/uninstall.
 //! * [`wmi_events`] – best-effort `MSI_Event` (hardware hotkey) subscription.
 //! * [`smbios`] – board identity from `Win32_BaseBoard` / `Win32_ComputerSystem`.
+//! * [`state_store`] – crash-safe `state.json` (active one-shot top-up).
 //! * [`logging`] – tracing setup.
 //!
-//! The pipe server, runtime and service are Windows-only; [`presence`] and the
-//! pure parts of [`telemetry`] build everywhere.
+//! The pipe server, runtime and service are Windows-only; [`presence`],
+//! [`state_store`] and the pure parts of [`telemetry`] build everywhere.
 
 pub mod logging;
 pub mod presence;
+pub mod state_store;
 pub mod telemetry;
 
 #[cfg(windows)]
@@ -35,4 +37,6 @@ pub mod wmi_events;
 pub use presence::PresenceTracker;
 #[cfg(windows)]
 pub use runtime::{DaemonError, DaemonRuntime, PresenceEvent, RuntimeOptions};
-pub use telemetry::{CpuLoadSampler, FixedSensors, NativeSensors, OsSample, OsSensors, PowerSampler};
+pub use telemetry::{
+    CpuLoadSampler, FixedSensors, NativeSensors, OsSample, OsSensors, PowerSampler,
+};

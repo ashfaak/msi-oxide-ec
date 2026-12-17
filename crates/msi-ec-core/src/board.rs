@@ -218,10 +218,14 @@ impl BitfieldFeatureConfig {
             return bad(format!("{name}: mask must be non-zero"));
         }
         if (self.enabled_bits | self.disabled_bits) & !self.mask != 0 {
-            return bad(format!("{name}: enabled_bits / disabled_bits must lie within mask"));
+            return bad(format!(
+                "{name}: enabled_bits / disabled_bits must lie within mask"
+            ));
         }
         if self.enabled_bits == self.disabled_bits {
-            return bad(format!("{name}: enabled_bits and disabled_bits must differ"));
+            return bad(format!(
+                "{name}: enabled_bits and disabled_bits must differ"
+            ));
         }
         Ok(())
     }
@@ -340,7 +344,8 @@ impl BoardProfile {
         if self.board_id.trim().is_empty() {
             return bad("board_id is empty".into());
         }
-        if self.firmware_prefixes.is_empty() || self.firmware_prefixes.iter().any(|p| p.is_empty()) {
+        if self.firmware_prefixes.is_empty() || self.firmware_prefixes.iter().any(|p| p.is_empty())
+        {
             return bad("firmware_prefixes must be non-empty and contain no empty strings".into());
         }
         if self.min_speed > self.max_speed {
@@ -456,7 +461,11 @@ impl BoardProfile {
             return bad(format!(
                 "fan_count = {} but the [gpu_fan] table is {}",
                 self.fan_count,
-                if self.gpu_fan.is_some() { "present" } else { "missing" }
+                if self.gpu_fan.is_some() {
+                    "present"
+                } else {
+                    "missing"
+                }
             ));
         }
         let mut owner: HashMap<u8, &str> = HashMap::new();
@@ -468,11 +477,17 @@ impl BoardProfile {
                 return bad(format!("{name} 0x{reg:02X} overlaps {prev}"));
             }
         }
-        let shift: HashSet<u8> = ShiftMode::ALL.iter().map(|m| self.shift_modes.encode(*m)).collect();
+        let shift: HashSet<u8> = ShiftMode::ALL
+            .iter()
+            .map(|m| self.shift_modes.encode(*m))
+            .collect();
         if shift.len() != ShiftMode::ALL.len() {
             return bad("shift_modes values must be distinct".into());
         }
-        let fan: HashSet<u8> = FanMode::ALL.iter().map(|m| self.fan_modes.encode(*m)).collect();
+        let fan: HashSet<u8> = FanMode::ALL
+            .iter()
+            .map(|m| self.fan_modes.encode(*m))
+            .collect();
         if fan.len() != FanMode::ALL.len() {
             return bad("fan_modes values must be distinct".into());
         }
@@ -522,14 +537,17 @@ impl BoardRegistry {
                         .filter_map(|e| e.ok().map(|e| e.path()))
                         .filter(|p| {
                             p.is_file()
-                                && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml"))
+                                && p.extension()
+                                    .is_some_and(|x| x.eq_ignore_ascii_case("toml"))
                         })
                         .collect();
                     paths.sort();
                     for p in paths {
                         match BoardProfile::from_path(&p) {
                             Ok(b) => {
-                                if let Some(prev) = external.iter().position(|x| x.board_id == b.board_id) {
+                                if let Some(prev) =
+                                    external.iter().position(|x| x.board_id == b.board_id)
+                                {
                                     errors.push((
                                         p.clone(),
                                         format!(
@@ -570,7 +588,9 @@ impl BoardRegistry {
 
     /// Whether `profile` (a reference returned by this registry) came from a file.
     pub fn is_external(&self, profile: &BoardProfile) -> bool {
-        self.profiles[..self.external].iter().any(|p| std::ptr::eq(p, profile))
+        self.profiles[..self.external]
+            .iter()
+            .any(|p| std::ptr::eq(p, profile))
     }
 
     pub fn profiles(&self) -> &[BoardProfile] {
@@ -609,7 +629,10 @@ pub(crate) mod tests {
         assert_eq!(b.up_threshold_regs, [0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F]);
         assert_eq!(b.down_threshold_regs, [0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F]);
         assert_eq!(b.down_threshold_mode, DownThresholdMode::Offset);
-        assert_eq!(b.curve_speed_regs, [0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78]);
+        assert_eq!(
+            b.curve_speed_regs,
+            [0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78]
+        );
         assert_eq!((b.min_speed, b.max_speed), (0, 150));
         assert_eq!(b.shift_mode_reg, 0xD2);
         assert_eq!(b.shift_modes.encode(ShiftMode::MaxBattery), 0xC2);
@@ -690,7 +713,10 @@ pub(crate) mod tests {
             let text = MS_14C4_TOML.replace(from, to);
             assert_ne!(text, MS_14C4_TOML, "{from:?} not found");
             assert!(
-                matches!(BoardProfile::from_toml_str(&text), Err(EcError::InvalidBoard(_))),
+                matches!(
+                    BoardProfile::from_toml_str(&text),
+                    Err(EcError::InvalidBoard(_))
+                ),
                 "{from:?} -> {to:?} should be rejected"
             );
         };
@@ -712,7 +738,10 @@ pub(crate) mod tests {
         invalid("swapped_bits = 0x10", "swapped_bits = 0x00");
         // Unknown keys in a section are typos, not ignored.
         let typo = MS_14C4_TOML.replace("max_level = 3", "max_lvl = 3");
-        assert!(matches!(BoardProfile::from_toml_str(&typo), Err(EcError::BoardParse(_))));
+        assert!(matches!(
+            BoardProfile::from_toml_str(&typo),
+            Err(EcError::BoardParse(_))
+        ));
     }
 
     #[test]
@@ -753,7 +782,9 @@ pub(crate) mod tests {
         ));
         let absolute = MS_14C4_TOML.replace("\"offset\"", "\"absolute\"");
         assert_eq!(
-            BoardProfile::from_toml_str(&absolute).unwrap().down_threshold_mode,
+            BoardProfile::from_toml_str(&absolute)
+                .unwrap()
+                .down_threshold_mode,
             DownThresholdMode::Absolute
         );
         let bogus_mode = MS_14C4_TOML.replace("\"offset\"", "\"relative\"");
@@ -778,7 +809,10 @@ pub(crate) mod tests {
     #[test]
     fn loads_from_repo_file() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../boards/ms-14c4.toml");
-        assert_eq!(BoardProfile::from_path(path).unwrap(), BoardProfile::ms_14c4());
+        assert_eq!(
+            BoardProfile::from_path(path).unwrap(),
+            BoardProfile::ms_14c4()
+        );
     }
 
     const GPU_FAN: &str = r#"
@@ -819,7 +853,9 @@ disabled_bits = 0x00
         assert_eq!((b.gpu_fan, b.webcam, b.usb_share), (None, None, None));
         // Serialising omits them, so the round trip stays identical.
         let text = toml::to_string(&b).unwrap();
-        assert!(!text.contains("gpu_fan") && !text.contains("webcam") && !text.contains("usb_share"));
+        assert!(
+            !text.contains("gpu_fan") && !text.contains("webcam") && !text.contains("usb_share")
+        );
         assert_eq!(BoardProfile::from_toml_str(&text).unwrap(), b);
     }
 
@@ -843,7 +879,10 @@ disabled_bits = 0x00
             let text = base.replace(from, to);
             assert_ne!(text, base, "{from:?} not found");
             assert!(
-                matches!(BoardProfile::from_toml_str(&text), Err(EcError::InvalidBoard(_))),
+                matches!(
+                    BoardProfile::from_toml_str(&text),
+                    Err(EcError::InvalidBoard(_))
+                ),
                 "{from:?} -> {to:?} should be rejected"
             );
         };
@@ -865,13 +904,20 @@ disabled_bits = 0x00
         invalid("fan_count = 2", "fan_count = 3");
         let no_gpu = MS_14C4_TOML.replace("fan_count = 1", "fan_count = 2");
         assert!(BoardProfile::from_toml_str(&no_gpu).is_err());
-        invalid("min_speed = 0\nmax_speed = 150\n\n[webcam]", "min_speed = 160\nmax_speed = 150\n\n[webcam]");
+        invalid(
+            "min_speed = 0\nmax_speed = 150\n\n[webcam]",
+            "min_speed = 160\nmax_speed = 150\n\n[webcam]",
+        );
         let typo = base.replace("fan_pct_reg = 0x89", "fan_pct = 0x89");
-        assert!(matches!(BoardProfile::from_toml_str(&typo), Err(EcError::BoardParse(_))));
+        assert!(matches!(
+            BoardProfile::from_toml_str(&typo),
+            Err(EcError::BoardParse(_))
+        ));
     }
 
     fn temp_dir(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("msi-oxide-ec-boards-{tag}-{}", std::process::id()));
+        let d =
+            std::env::temp_dir().join(format!("msi-oxide-ec-boards-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
@@ -880,13 +926,19 @@ disabled_bits = 0x00
     #[test]
     fn registry_builtin_and_missing_dir() {
         let r = BoardRegistry::builtin();
-        assert_eq!(r.find_for_firmware("14C4EMS1.116").unwrap().board_id, "MS-14C4");
+        assert_eq!(
+            r.find_for_firmware("14C4EMS1.116").unwrap().board_id,
+            "MS-14C4"
+        );
         assert!(r.find_for_firmware("16V5EMS1.107").is_none());
         let r = BoardRegistry::load(Some(Path::new(r"Z:\definitely\missing\boards")));
         assert_eq!(r.profiles().len(), 1);
         assert!(r.load_errors().is_empty());
         assert!(!r.is_external(r.find_for_firmware("14C4EMS1.1").unwrap()));
-        assert_eq!(BoardRegistry::load(None).profiles(), BoardRegistry::builtin().profiles());
+        assert_eq!(
+            BoardRegistry::load(None).profiles(),
+            BoardRegistry::builtin().profiles()
+        );
     }
 
     #[test]
@@ -901,7 +953,9 @@ disabled_bits = 0x00
         // A brand-new dual-fan board.
         std::fs::write(
             d.join("ms-16v5.toml"),
-            dual_fan_toml().replace("MS-14C4", "MS-16V5").replace("14C4EMS1.", "16V5EMS1."),
+            dual_fan_toml()
+                .replace("MS-14C4", "MS-16V5")
+                .replace("14C4EMS1.", "16V5EMS1."),
         )
         .unwrap();
         std::fs::write(d.join("broken.toml"), "board_id = ").unwrap();

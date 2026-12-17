@@ -42,11 +42,14 @@ use windows::Win32::System::SystemServices::{
 use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_SERVICE_HANDLE;
 use windows_service::service::{
     DisplayState, LidSwitchStateChange, PowerBroadcastSetting, PowerEventParam, ServiceAccess,
-    ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceDependency, ServiceErrorControl,
-    ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
-    ServiceState, ServiceStatus, ServiceType, SessionChangeReason, UserStatus,
+    ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceDependency,
+    ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType, SessionChangeReason,
+    UserStatus,
 };
-use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
+use windows_service::service_control_handler::{
+    self, ServiceControlHandlerResult, ServiceStatusHandle,
+};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use windows_service::{define_windows_service, service_dispatcher};
 
@@ -83,9 +86,9 @@ pub fn map_power_event(p: PowerEventParam) -> Option<PresenceEvent> {
             PowerBroadcastSetting::ConsoleDisplayState(d) => {
                 Some(PresenceEvent::DisplayOn(!matches!(d, DisplayState::Off)))
             }
-            PowerBroadcastSetting::LidSwitchStateChange(l) => {
-                Some(PresenceEvent::LidOpen(matches!(l, LidSwitchStateChange::Open)))
-            }
+            PowerBroadcastSetting::LidSwitchStateChange(l) => Some(PresenceEvent::LidOpen(
+                matches!(l, LidSwitchStateChange::Open),
+            )),
             PowerBroadcastSetting::GlobalUserPresence(u) => {
                 Some(PresenceEvent::UserPresent(matches!(u, UserStatus::Present)))
             }
@@ -143,12 +146,17 @@ impl PowerNotifications {
         let mut regs = Vec::new();
         for (name, guid) in POWER_SETTINGS {
             // SAFETY: valid service status handle and GUID pointer.
-            match unsafe { RegisterPowerSettingNotification(recipient, guid, DEVICE_NOTIFY_SERVICE_HANDLE) } {
+            match unsafe {
+                RegisterPowerSettingNotification(recipient, guid, DEVICE_NOTIFY_SERVICE_HANDLE)
+            } {
                 Ok(h) => {
                     debug!(setting = name, "registered power setting notification");
                     regs.push((name, h));
                 }
-                Err(e) => warn!(setting = name, "RegisterPowerSettingNotification failed: {e}"),
+                Err(e) => warn!(
+                    setting = name,
+                    "RegisterPowerSettingNotification failed: {e}"
+                ),
             }
         }
         Self(regs)
@@ -160,7 +168,10 @@ impl Drop for PowerNotifications {
         for (name, h) in self.0.drain(..) {
             // SAFETY: handle came from RegisterPowerSettingNotification.
             if let Err(e) = unsafe { UnregisterPowerSettingNotification(h) } {
-                warn!(setting = name, "UnregisterPowerSettingNotification failed: {e}");
+                warn!(
+                    setting = name,
+                    "UnregisterPowerSettingNotification failed: {e}"
+                );
             }
         }
     }
@@ -180,13 +191,21 @@ pub fn run_dispatcher() -> windows_service::Result<()> {
 
 fn service_main(_args: Vec<OsString>) {
     let _log_guard = crate::logging::init_service_logging();
-    info!(version = msi_ec_protocol::PROTOCOL_VERSION, "service starting");
+    info!(
+        version = msi_ec_protocol::PROTOCOL_VERSION,
+        "service starting"
+    );
     if let Err(e) = run_service() {
         error!("service failed: {e}");
     }
 }
 
-fn status(state: ServiceState, accept: ServiceControlAccept, exit: ServiceExitCode, wait: Duration) -> ServiceStatus {
+fn status(
+    state: ServiceState,
+    accept: ServiceControlAccept,
+    exit: ServiceExitCode,
+    wait: Duration,
+) -> ServiceStatus {
     ServiceStatus {
         service_type: SERVICE_TYPE,
         current_state: state,
@@ -218,7 +237,11 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     let rt = MsiAcpiBackend::connect()
         .map_err(crate::runtime::DaemonError::from)
         .and_then(|backend| {
-            DaemonRuntime::start(backend, Box::new(NativeSensors::new(true)), RuntimeOptions::default())
+            DaemonRuntime::start(
+                backend,
+                Box::new(NativeSensors::new(true)),
+                RuntimeOptions::default(),
+            )
         });
     let mut rt = match rt {
         Ok(rt) => rt,
@@ -359,10 +382,16 @@ mod tests {
         let (ev, r) = map_control(ServiceControl::Stop);
         assert_eq!(ev, Some(ServiceEvent::Stop));
         assert!(matches!(r, ServiceControlHandlerResult::NoError));
-        assert_eq!(map_control(ServiceControl::Shutdown).0, Some(ServiceEvent::Stop));
+        assert_eq!(
+            map_control(ServiceControl::Shutdown).0,
+            Some(ServiceEvent::Stop)
+        );
         let (ev, r) = map_control(ServiceControl::Interrogate);
         assert!(ev.is_none() && matches!(r, ServiceControlHandlerResult::NoError));
-        assert!(matches!(map_control(ServiceControl::Pause).1, ServiceControlHandlerResult::NotImplemented));
+        assert!(matches!(
+            map_control(ServiceControl::Pause).1,
+            ServiceControlHandlerResult::NotImplemented
+        ));
 
         let p = |s| map_control(ServiceControl::PowerEvent(s)).0;
         assert_eq!(
@@ -374,21 +403,27 @@ mod tests {
             Some(ServiceEvent::Presence(PresenceEvent::PowerStatusChanged))
         );
         assert_eq!(
-            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::ConsoleDisplayState(DisplayState::Dimmed))),
+            p(PowerEventParam::PowerSettingChange(
+                PowerBroadcastSetting::ConsoleDisplayState(DisplayState::Dimmed)
+            )),
             Some(ServiceEvent::Presence(PresenceEvent::DisplayOn(true)))
         );
         assert_eq!(
-            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::ConsoleDisplayState(DisplayState::Off))),
+            p(PowerEventParam::PowerSettingChange(
+                PowerBroadcastSetting::ConsoleDisplayState(DisplayState::Off)
+            )),
             Some(ServiceEvent::Presence(PresenceEvent::DisplayOn(false)))
         );
         assert_eq!(
-            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::LidSwitchStateChange(
-                LidSwitchStateChange::Closed
-            ))),
+            p(PowerEventParam::PowerSettingChange(
+                PowerBroadcastSetting::LidSwitchStateChange(LidSwitchStateChange::Closed)
+            )),
             Some(ServiceEvent::Presence(PresenceEvent::LidOpen(false)))
         );
         assert_eq!(
-            p(PowerEventParam::PowerSettingChange(PowerBroadcastSetting::GlobalUserPresence(UserStatus::Inactive))),
+            p(PowerEventParam::PowerSettingChange(
+                PowerBroadcastSetting::GlobalUserPresence(UserStatus::Inactive)
+            )),
             Some(ServiceEvent::Presence(PresenceEvent::UserPresent(false)))
         );
         assert_eq!(p(PowerEventParam::Suspend), None);
@@ -412,10 +447,18 @@ mod tests {
         let f = failure_actions();
         let actions = f.actions.unwrap();
         assert_eq!(
-            actions.iter().map(|a| a.delay.as_secs()).collect::<Vec<_>>(),
+            actions
+                .iter()
+                .map(|a| a.delay.as_secs())
+                .collect::<Vec<_>>(),
             vec![5, 15, 60]
         );
-        assert!(actions.iter().all(|a| a.action_type == ServiceActionType::Restart));
-        assert_eq!(f.reset_period, ServiceFailureResetPeriod::After(Duration::from_secs(86_400)));
+        assert!(actions
+            .iter()
+            .all(|a| a.action_type == ServiceActionType::Restart));
+        assert_eq!(
+            f.reset_period,
+            ServiceFailureResetPeriod::After(Duration::from_secs(86_400))
+        );
     }
 }

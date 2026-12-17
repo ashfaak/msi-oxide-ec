@@ -9,7 +9,9 @@ use std::time::Duration;
 use msi_ec_core::{BoardProfile, MockEcBackend};
 use msi_ec_daemon::runtime::{seeded_mock_backend, DaemonRuntime, RuntimeOptions};
 use msi_ec_daemon::telemetry::{FixedSensors, OsSample};
-use msi_ec_protocol::{decode_line, NoiseBudget, Response, ShiftMode, StatusSnapshot, PROTOCOL_VERSION};
+use msi_ec_protocol::{
+    decode_line, NoiseBudget, Response, ShiftMode, StatusSnapshot, PROTOCOL_VERSION,
+};
 
 const BIN: &str = env!("CARGO_BIN_EXE_msi-ec");
 /// Per-invocation watchdog so a hung CLI fails the test instead of hanging it.
@@ -34,12 +36,18 @@ impl Out {
     }
 
     fn has(self, needle: &str) -> Self {
-        assert!(self.stdout.contains(needle), "stdout missing {needle:?}:\n{self:#?}");
+        assert!(
+            self.stdout.contains(needle),
+            "stdout missing {needle:?}:\n{self:#?}"
+        );
         self
     }
 
     fn err_has(self, needle: &str) -> Self {
-        assert!(self.stderr.contains(needle), "stderr missing {needle:?}:\n{self:#?}");
+        assert!(
+            self.stderr.contains(needle),
+            "stderr missing {needle:?}:\n{self:#?}"
+        );
         self
     }
 
@@ -83,7 +91,10 @@ fn status(pipe: &str) -> StatusSnapshot {
 }
 
 fn unique_pipe(tag: &str) -> String {
-    format!(r"\\.\pipe\msi-oxide-ec-cli-e2e-{}-{tag}", std::process::id())
+    format!(
+        r"\\.\pipe\msi-oxide-ec-cli-e2e-{}-{tag}",
+        std::process::id()
+    )
 }
 
 fn config_path(tag: &str) -> std::path::PathBuf {
@@ -92,7 +103,13 @@ fn config_path(tag: &str) -> std::path::PathBuf {
         .join("config.toml")
 }
 
-fn start_daemon(tag: &str) -> (DaemonRuntime<Arc<MockEcBackend>>, Arc<MockEcBackend>, String) {
+fn start_daemon(
+    tag: &str,
+) -> (
+    DaemonRuntime<Arc<MockEcBackend>>,
+    Arc<MockEcBackend>,
+    String,
+) {
     let pipe = unique_pipe(tag);
     let config_path = config_path(tag);
     let _ = std::fs::remove_file(&config_path);
@@ -106,7 +123,8 @@ fn start_daemon(tag: &str) -> (DaemonRuntime<Arc<MockEcBackend>>, Arc<MockEcBack
     // Long tick: nothing but our own requests touches the EC, so the
     // register-poking assertions below are race-free.
     let opts = RuntimeOptions::hermetic(pipe.clone(), config_path, Duration::from_secs(600));
-    let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).expect("daemon starts");
+    let rt =
+        DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).expect("daemon starts");
     (rt, mock, pipe)
 }
 
@@ -122,7 +140,10 @@ fn full_cli_session_against_mock_daemon() {
         .has("pong")
         .has(&format!("v{PROTOCOL_VERSION}"))
         .has(&pipe);
-    assert_eq!(msi_ec(&pipe, &["--json", "ping"]).ok().json(), Response::pong());
+    assert_eq!(
+        msi_ec(&pipe, &["--json", "ping"]).ok().json(),
+        Response::pong()
+    );
 
     // --- status -----------------------------------------------------------
     msi_ec(&pipe, &["status"])
@@ -162,7 +183,10 @@ fn full_cli_session_against_mock_daemon() {
     assert!(!s.auto_mode_enabled);
     let left = s.active_override_remaining_secs.expect("override TTL");
     assert!((1_700..=1_800).contains(&left), "TTL {left}");
-    msi_ec(&pipe, &["status"]).ok().has("Control       Manual override").has("remaining");
+    msi_ec(&pipe, &["status"])
+        .ok()
+        .has("Control       Manual override")
+        .has("remaining");
 
     // --- budget uncapped --until-idle --------------------------------------
     msi_ec(&pipe, &["budget", "uncapped", "--until-idle"])
@@ -174,7 +198,9 @@ fn full_cli_session_against_mock_daemon() {
     assert_eq!(s.telemetry.shift_mode, ShiftMode::Silent);
 
     // --- boost on / toggle --------------------------------------------------
-    msi_ec(&pipe, &["boost", "on"]).ok().has("Cooler boost -> ON: VERIFIED");
+    msi_ec(&pipe, &["boost", "on"])
+        .ok()
+        .has("Cooler boost -> ON: VERIFIED");
     assert!(boost_on());
     assert!(status(&pipe).telemetry.cooler_boost);
 
@@ -233,18 +259,28 @@ fn full_cli_session_against_mock_daemon() {
     assert_eq!(mock.peek(b.shift_mode_reg), b.shift_modes.balanced);
 
     // --- hint ---------------------------------------------------------------
-    msi_ec(&pipe, &["hint", "--source", "test", "--budget", "quiet", "--ttl", "60"])
-        .ok()
-        .has("hint accepted: source=test, budget=Quiet, ttl=1m");
+    msi_ec(
+        &pipe,
+        &[
+            "hint", "--source", "test", "--budget", "quiet", "--ttl", "60",
+        ],
+    )
+    .ok()
+    .has("hint accepted: source=test, budget=Quiet, ttl=1m");
     assert_eq!(
-        msi_ec(&pipe, &["--json", "hint", "--source", "test", "--budget", "quiet", "--ttl", "60"])
-            .ok()
-            .json(),
+        msi_ec(
+            &pipe,
+            &["--json", "hint", "--source", "test", "--budget", "quiet", "--ttl", "60"]
+        )
+        .ok()
+        .json(),
         Response::HintAccepted
     );
 
     // --- mode auto ----------------------------------------------------------
-    msi_ec(&pipe, &["mode", "auto"]).ok().has("Auto-Mode restored: VERIFIED");
+    msi_ec(&pipe, &["mode", "auto"])
+        .ok()
+        .has("Auto-Mode restored: VERIFIED");
     let s = status(&pipe);
     assert!(s.auto_mode_enabled);
     assert_eq!(s.active_override_remaining_secs, None);
@@ -254,7 +290,9 @@ fn full_cli_session_against_mock_daemon() {
     msi_ec(&pipe, &["mode", "auto", "--for", "5m"])
         .failed_with(2)
         .err_has("mode auto");
-    msi_ec(&pipe, &["mode", "silent", "--for", "0"]).failed_with(2).err_has("greater than zero");
+    msi_ec(&pipe, &["mode", "silent", "--for", "0"])
+        .failed_with(2)
+        .err_has("greater than zero");
     msi_ec(&pipe, &["mode", "turbo"]).failed_with(2);
     msi_ec(&pipe, &["budget", "quiet", "--for", "1m", "--until-idle"]).failed_with(2);
 
@@ -287,7 +325,9 @@ fn hardware_preferences_and_top_up() {
     assert_eq!(status(&pipe).telemetry.charge_limit_pct, Some(80));
     // Out of range: usage error, never sent.
     msi_ec(&pipe, &["charge-limit", "40"]).failed_with(2);
-    msi_ec(&pipe, &["charge-limit", "80", "--revert", "60"]).failed_with(2).err_has("--revert");
+    msi_ec(&pipe, &["charge-limit", "80", "--revert", "60"])
+        .failed_with(2)
+        .err_has("--revert");
     assert_eq!(mock.peek(cl.reg), cl.encode(80));
 
     // --- top-up ---------------------------------------------------------------
@@ -296,7 +336,9 @@ fn hardware_preferences_and_top_up() {
         .has("Charge limit top-up -> 100%: VERIFIED")
         .has("auto-reverts to 80%");
     assert_eq!(mock.peek(cl.reg), cl.encode(100));
-    msi_ec(&pipe, &["status"]).ok().has("Charge Limit  100%  (top-up -> 80%)");
+    msi_ec(&pipe, &["status"])
+        .ok()
+        .has("Charge Limit  100%  (top-up -> 80%)");
     let s = status(&pipe);
     assert!(s.top_up_active);
     assert_eq!(s.top_up_revert_pct, Some(80));
@@ -316,7 +358,9 @@ fn hardware_preferences_and_top_up() {
         other => panic!("{other:?}"),
     }
     // A plain limit cancels the top-up.
-    msi_ec(&pipe, &["charge-limit", "70"]).ok().has("top-up cancelled");
+    msi_ec(&pipe, &["charge-limit", "70"])
+        .ok()
+        .has("top-up cancelled");
     assert!(!status(&pipe).top_up_active);
     assert_eq!(mock.peek(cl.reg), cl.encode(70));
 
@@ -334,13 +378,17 @@ fn hardware_preferences_and_top_up() {
 
     // --- fn-swap --------------------------------------------------------------
     mock.poke(fs.reg, 0x41); // unrelated bits must survive
-    msi_ec(&pipe, &["fn-swap", "on"]).ok().has("Win/Fn swap -> ON: VERIFIED");
+    msi_ec(&pipe, &["fn-swap", "on"])
+        .ok()
+        .has("Win/Fn swap -> ON: VERIFIED");
     assert_eq!(mock.peek(fs.reg), 0x51);
     msi_ec(&pipe, &["fn-swap", "toggle"])
         .ok()
         .has("Win/Fn swap -> off (toggled from ON): VERIFIED");
     assert_eq!(mock.peek(fs.reg), 0x41);
-    msi_ec(&pipe, &["fn-swap", "toggle"]).ok().has("(toggled from off)");
+    msi_ec(&pipe, &["fn-swap", "toggle"])
+        .ok()
+        .has("(toggled from off)");
     assert_eq!(status(&pipe).telemetry.fn_swapped, Some(true));
     msi_ec(&pipe, &["status"]).ok().has("Win/Fn Swap   ON");
 
@@ -387,7 +435,11 @@ fn reload_applies_valid_config_and_rolls_back_invalid() {
     assert_eq!(status(&pipe).noise_budget, NoiseBudget::Quiet);
 
     // Valid TOML that fails validation: same.
-    std::fs::write(&path, "default_noise_budget = \"uncapped\"\nslew_up_per_min = 0.0\n").unwrap();
+    std::fs::write(
+        &path,
+        "default_noise_budget = \"uncapped\"\nslew_up_per_min = 0.0\n",
+    )
+    .unwrap();
     match msi_ec(&pipe, &["--json", "reload"]).failed_with(1).json() {
         Response::Error(e) => {
             assert_eq!(e.code, "invalid_config");
@@ -424,7 +476,9 @@ fn unreachable_daemon_and_bad_pipe_name() {
     assert!(String::from_utf8_lossy(&help.stdout).contains(r"\\.\pipe\msi-oxide-ec"));
 
     // Not a local pipe path: rejected before any I/O.
-    msi_ec(r"C:\Windows\win.ini", &["ping"]).failed_with(2).err_has("invalid pipe name");
+    msi_ec(r"C:\Windows\win.ini", &["ping"])
+        .failed_with(2)
+        .err_has("invalid pipe name");
     msi_ec(r"\\otherhost\pipe\msi-oxide-ec", &["ping"]).failed_with(2);
 }
 
@@ -457,7 +511,12 @@ fn doctor_and_record_against_mock_daemon() {
     let bundle_path = tmp_dir.join("bundle.md");
     let doc_out = msi_ec(
         &pipe,
-        &["--json", "doctor", "--bundle", bundle_path.to_str().unwrap()],
+        &[
+            "--json",
+            "doctor",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+        ],
     )
     .ok();
     let doc_json: serde_json::Value = serde_json::from_str(doc_out.stdout.trim()).unwrap();

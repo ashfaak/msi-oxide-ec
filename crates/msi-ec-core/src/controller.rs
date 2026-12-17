@@ -216,7 +216,12 @@ impl<B: EcBackend> EcController<B> {
         })
     }
 
-    fn write_verified_locked(&self, st: &mut Inner, reg: u8, val: u8) -> Result<RegisterVerification> {
+    fn write_verified_locked(
+        &self,
+        st: &mut Inner,
+        reg: u8,
+        val: u8,
+    ) -> Result<RegisterVerification> {
         let before = self.backend.read_byte(reg)?;
         self.write_confirm_locked(st, reg, before, val)
     }
@@ -296,7 +301,10 @@ impl<B: EcBackend> EcController<B> {
 
     pub fn read_cooler_boost(&self) -> Result<bool> {
         let _g = self.lock();
-        Ok(self.backend.read_byte(self.board.cooler_boost_reg)? & self.board.cooler_boost_mask != 0)
+        Ok(
+            self.backend.read_byte(self.board.cooler_boost_reg)? & self.board.cooler_boost_mask
+                != 0,
+        )
     }
 
     /// Reads all EC-side telemetry; OS-side values are passed in by the caller.
@@ -359,17 +367,22 @@ impl<B: EcBackend> EcController<B> {
             return Ok(None);
         };
         let raw = self.read_byte(c.reg)?;
-        c.decode(raw).map(Some).ok_or(EcError::UnknownRegisterValue {
-            reg: c.reg,
-            value: raw,
-            what: "charge limit",
-        })
+        c.decode(raw)
+            .map(Some)
+            .ok_or(EcError::UnknownRegisterValue {
+                reg: c.reg,
+                value: raw,
+                what: "charge limit",
+            })
     }
 
     /// Writes `offset + pct` and verifies it. `pct` must be in
     /// `min_pct..=max_pct`; nothing is written otherwise.
     pub fn set_charge_limit(&self, pct: u8) -> Result<RegisterVerification> {
-        let c = self.board.charge_limit.ok_or(EcError::Unsupported("charge limit"))?;
+        let c = self
+            .board
+            .charge_limit
+            .ok_or(EcError::Unsupported("charge limit"))?;
         if !c.contains(pct) {
             return Err(EcError::InvalidArgument(format!(
                 "charge limit {pct}% outside {}..={}%",
@@ -385,11 +398,13 @@ impl<B: EcBackend> EcController<B> {
             return Ok(None);
         };
         let raw = self.read_byte(k.reg)?;
-        k.decode(raw).map(Some).ok_or(EcError::UnknownRegisterValue {
-            reg: k.reg,
-            value: raw,
-            what: "keyboard backlight",
-        })
+        k.decode(raw)
+            .map(Some)
+            .ok_or(EcError::UnknownRegisterValue {
+                reg: k.reg,
+                value: raw,
+                what: "keyboard backlight",
+            })
     }
 
     /// Writes `base + level` (`level` in `0..=max_level`) and verifies it.
@@ -413,11 +428,13 @@ impl<B: EcBackend> EcController<B> {
             return Ok(None);
         };
         let raw = self.read_byte(f.reg)?;
-        f.decode(raw).map(Some).ok_or(EcError::UnknownRegisterValue {
-            reg: f.reg,
-            value: raw,
-            what: "fn swap",
-        })
+        f.decode(raw)
+            .map(Some)
+            .ok_or(EcError::UnknownRegisterValue {
+                reg: f.reg,
+                value: raw,
+                what: "fn swap",
+            })
     }
 
     /// Strict RMW of the swap bits; every unmasked bit is preserved and the
@@ -430,7 +447,10 @@ impl<B: EcBackend> EcController<B> {
     // -- high-level setters --------------------------------------------------
 
     pub fn set_shift_mode(&self, mode: ShiftMode) -> Result<RegisterVerification> {
-        self.write_verified(self.board.shift_mode_reg, self.board.shift_modes.encode(mode))
+        self.write_verified(
+            self.board.shift_mode_reg,
+            self.board.shift_modes.encode(mode),
+        )
     }
 
     pub fn set_fan_mode(&self, mode: FanMode) -> Result<RegisterVerification> {
@@ -473,7 +493,10 @@ impl<B: EcBackend> EcController<B> {
 
     /// Live GPU-fan sensors; [`EcError::Unsupported`] on single-fan boards.
     pub fn read_gpu_fan_telemetry(&self) -> Result<GpuFanTelemetry> {
-        let g = self.board.gpu_fan.ok_or(EcError::Unsupported("second (GPU) fan"))?;
+        let g = self
+            .board
+            .gpu_fan
+            .ok_or(EcError::Unsupported("second (GPU) fan"))?;
         let _g = self.lock();
         let temp_c = self.backend.read_byte(g.temp_reg)?;
         let fan_pct = self.backend.read_byte(g.fan_pct_reg)?;
@@ -491,7 +514,10 @@ impl<B: EcBackend> EcController<B> {
     /// writes and verifies all 19 GPU curve registers.
     /// [`EcError::Unsupported`] on single-fan boards; nothing is written.
     pub fn apply_gpu_fan_curve(&self, curve: &FanCurve) -> Result<VerificationReceipt> {
-        let g = self.board.gpu_fan.ok_or(EcError::Unsupported("second (GPU) fan"))?;
+        let g = self
+            .board
+            .gpu_fan
+            .ok_or(EcError::Unsupported("second (GPU) fan"))?;
         curve.validate(g.min_speed, g.max_speed)?;
         let pairs = curve
             .encode_for_gpu_fan(&self.board)
@@ -564,7 +590,9 @@ impl<B: EcBackend> EcController<B> {
         };
         if let Some(on) = expected.cooler_boost {
             let mask = b.cooler_boost_mask;
-            check_bits(b.cooler_boost_reg, &|a| (a & !mask) | if on { mask } else { 0 })?;
+            check_bits(b.cooler_boost_reg, &|a| {
+                (a & !mask) | if on { mask } else { 0 }
+            })?;
         }
         if let (Some(swapped), Some(f)) = (expected.fn_swapped, &b.fn_swap) {
             check_bits(f.reg, &|a| f.encode(a, swapped))?;
@@ -662,9 +690,15 @@ mod tests {
     fn write_verified_propagates_backend_errors() {
         let c = ctl();
         c.backend().fail_next_writes(1);
-        assert!(matches!(c.write_verified(0x40, 1), Err(EcError::Backend(_))));
+        assert!(matches!(
+            c.write_verified(0x40, 1),
+            Err(EcError::Backend(_))
+        ));
         c.backend().fail_next_reads(1);
-        assert!(matches!(c.write_verified(0x40, 1), Err(EcError::Backend(_))));
+        assert!(matches!(
+            c.write_verified(0x40, 1),
+            Err(EcError::Backend(_))
+        ));
     }
 
     #[test]
@@ -806,9 +840,16 @@ mod tests {
         c.set_charge_limit(50).unwrap();
         let writes = c.backend().write_log().len();
         for bad in [0, 49, 101, 255] {
-            assert!(matches!(c.set_charge_limit(bad), Err(EcError::InvalidArgument(_))), "{bad}");
+            assert!(
+                matches!(c.set_charge_limit(bad), Err(EcError::InvalidArgument(_))),
+                "{bad}"
+            );
         }
-        assert_eq!(c.backend().write_log().len(), writes, "rejected values never write");
+        assert_eq!(
+            c.backend().write_log().len(),
+            writes,
+            "rejected values never write"
+        );
         // Dropped write surfaces as a verification mismatch.
         c.backend().set_sticky_bits(0xD7, 0xFF, 0xBC);
         assert!(matches!(
@@ -830,10 +871,16 @@ mod tests {
         assert_eq!(c.read_keyboard_backlight().unwrap(), Some(0));
         for level in 0..=3 {
             let v = c.set_keyboard_backlight(level).unwrap();
-            assert_eq!((v.reg, v.expected, v.actual), (0xD3, 0x80 + level, 0x80 + level));
+            assert_eq!(
+                (v.reg, v.expected, v.actual),
+                (0xD3, 0x80 + level, 0x80 + level)
+            );
             assert_eq!(c.read_keyboard_backlight().unwrap(), Some(level));
         }
-        assert!(matches!(c.set_keyboard_backlight(4), Err(EcError::InvalidArgument(_))));
+        assert!(matches!(
+            c.set_keyboard_backlight(4),
+            Err(EcError::InvalidArgument(_))
+        ));
         assert_eq!(c.backend().peek(0xD3), 0x83);
     }
 
@@ -843,17 +890,28 @@ mod tests {
         c.backend().poke(0xE8, 0b1010_0101);
         assert_eq!(c.read_fn_swap().unwrap(), Some(false));
         let v = c.set_fn_swap(true).unwrap();
-        assert_eq!((v.reg, v.before, v.expected), (0xE8, 0b1010_0101, 0b1011_0101));
+        assert_eq!(
+            (v.reg, v.before, v.expected),
+            (0xE8, 0b1010_0101, 0b1011_0101)
+        );
         assert_eq!(c.backend().peek(0xE8), 0b1011_0101);
         assert_eq!(c.read_fn_swap().unwrap(), Some(true));
         c.set_fn_swap(false).unwrap();
-        assert_eq!(c.backend().peek(0xE8), 0b1010_0101, "unmasked bits preserved");
+        assert_eq!(
+            c.backend().peek(0xE8),
+            0b1010_0101,
+            "unmasked bits preserved"
+        );
         // Firmware clearing an unmasked bit on write fails full-byte verification.
         c.backend().set_sticky_bits(0xE8, 0x01, 0x00);
         c.backend().poke(0xE8, 0b1010_0101);
         assert!(matches!(
             c.set_fn_swap(true),
-            Err(EcError::VerificationMismatch { reg: 0xE8, expected: 0b1011_0101, .. })
+            Err(EcError::VerificationMismatch {
+                reg: 0xE8,
+                expected: 0b1011_0101,
+                ..
+            })
         ));
     }
 
@@ -863,12 +921,21 @@ mod tests {
         assert_eq!(c.read_charge_limit().unwrap(), None);
         assert_eq!(c.read_keyboard_backlight().unwrap(), None);
         assert_eq!(c.read_fn_swap().unwrap(), None);
-        assert!(matches!(c.set_charge_limit(60), Err(EcError::Unsupported(_))));
-        assert!(matches!(c.set_keyboard_backlight(1), Err(EcError::Unsupported(_))));
+        assert!(matches!(
+            c.set_charge_limit(60),
+            Err(EcError::Unsupported(_))
+        ));
+        assert!(matches!(
+            c.set_keyboard_backlight(1),
+            Err(EcError::Unsupported(_))
+        ));
         assert!(matches!(c.set_fn_swap(true), Err(EcError::Unsupported(_))));
         assert!(c.backend().write_log().is_empty());
         let t = c.read_telemetry_ec(true, 50, 0, 0.0).unwrap();
-        assert_eq!((t.charge_limit_pct, t.keyboard_backlight, t.fn_swapped), (None, None, None));
+        assert_eq!(
+            (t.charge_limit_pct, t.keyboard_backlight, t.fn_swapped),
+            (None, None, None)
+        );
         // Tracked preferences are skipped on boards without them.
         let exp = ExpectedState {
             charge_limit_pct: Some(60),
@@ -946,7 +1013,10 @@ mod tests {
         let c = ctl();
         let mut bad = curve();
         bad.speeds[6] = 200;
-        assert!(matches!(c.apply_fan_curve(&bad), Err(EcError::InvalidCurve(_))));
+        assert!(matches!(
+            c.apply_fan_curve(&bad),
+            Err(EcError::InvalidCurve(_))
+        ));
         assert!(c.backend().write_log().is_empty());
     }
 
@@ -1009,8 +1079,16 @@ mod tests {
         let r = c.verify_expected_state(&exp).unwrap();
         assert_eq!(r.operations.iter().filter(|o| !o.is_ok()).count(), 3);
 
-        assert!(c.verify_expected_state(&ExpectedState::default()).unwrap().verified);
-        assert_eq!(c.backend().write_log().len(), writes_before, "verify must not write");
+        assert!(
+            c.verify_expected_state(&ExpectedState::default())
+                .unwrap()
+                .verified
+        );
+        assert_eq!(
+            c.backend().write_log().len(),
+            writes_before,
+            "verify must not write"
+        );
     }
 
     #[test]
@@ -1061,8 +1139,14 @@ mod tests {
     #[test]
     fn gpu_fan_unsupported_on_single_fan_board() {
         let c = ctl();
-        assert!(matches!(c.read_gpu_fan_telemetry(), Err(EcError::Unsupported(_))));
-        assert!(matches!(c.apply_gpu_fan_curve(&curve()), Err(EcError::Unsupported(_))));
+        assert!(matches!(
+            c.read_gpu_fan_telemetry(),
+            Err(EcError::Unsupported(_))
+        ));
+        assert!(matches!(
+            c.apply_gpu_fan_curve(&curve()),
+            Err(EcError::Unsupported(_))
+        ));
         assert!(c.backend().write_log().is_empty());
     }
 
@@ -1080,7 +1164,11 @@ mod tests {
         let c = EcController::with_config(mock, board.clone(), ControllerConfig::IMMEDIATE);
         assert_eq!(
             c.read_gpu_fan_telemetry().unwrap(),
-            GpuFanTelemetry { temp_c: 71, fan_pct: 55, fan_rpm: 3186 }
+            GpuFanTelemetry {
+                temp_c: 71,
+                fan_pct: 55,
+                fan_rpm: 3186
+            }
         );
         let r = c.apply_gpu_fan_curve(&curve()).unwrap();
         assert!(r.verified);
@@ -1090,10 +1178,17 @@ mod tests {
         assert_eq!(c.backend().peek(g.down_threshold_regs[0]), 50 - 4);
         assert_eq!(c.backend().peek(g.curve_speed_regs[6]), 150);
         // The CPU curve block was not touched.
-        assert!(c.backend().write_log().iter().all(|(r, _)| !board.curve_regs().any(|x| x == *r)));
+        assert!(c
+            .backend()
+            .write_log()
+            .iter()
+            .all(|(r, _)| !board.curve_regs().any(|x| x == *r)));
         let mut bad = curve();
         bad.speeds[6] = 151;
-        assert!(matches!(c.apply_gpu_fan_curve(&bad), Err(EcError::InvalidCurve(_))));
+        assert!(matches!(
+            c.apply_gpu_fan_curve(&bad),
+            Err(EcError::InvalidCurve(_))
+        ));
     }
 
     #[test]

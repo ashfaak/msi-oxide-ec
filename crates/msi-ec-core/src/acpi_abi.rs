@@ -91,7 +91,10 @@ mod tests {
 
     #[test]
     fn get_ec_extracts_firmware() {
-        assert_eq!(parse_get_ec(&ec_reply("14C4EMS1.116")).unwrap(), "14C4EMS1.116");
+        assert_eq!(
+            parse_get_ec(&ec_reply("14C4EMS1.116")).unwrap(),
+            "14C4EMS1.116"
+        );
         // Unterminated (fills the whole buffer).
         let mut full = vec![0x01, 0x00];
         full.extend(std::iter::repeat_n(b'A', 30));
@@ -104,7 +107,10 @@ mod tests {
         r[0] = 0x00;
         assert!(matches!(
             parse_get_ec(&r),
-            Err(EcError::AcpiStatus { method: "Get_EC", status: 0 })
+            Err(EcError::AcpiStatus {
+                method: "Get_EC",
+                status: 0
+            })
         ));
         assert!(parse_get_ec(&ec_reply("")).is_err());
         assert!(parse_get_ec(&[0x01]).is_err());
@@ -121,7 +127,10 @@ mod tests {
         assert_eq!(parse_get_data(&r).unwrap(), 0x5A);
         parse_set_data(&r).unwrap();
         r[0] = 0x02;
-        assert!(matches!(parse_get_data(&r), Err(EcError::AcpiStatus { status: 2, .. })));
+        assert!(matches!(
+            parse_get_data(&r),
+            Err(EcError::AcpiStatus { status: 2, .. })
+        ));
         assert!(parse_set_data(&r).is_err());
         assert!(parse_get_data(&[0x01]).is_err());
         assert!(parse_set_data(&[]).is_err());

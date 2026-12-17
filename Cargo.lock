@@ -1661,6 +1661,7 @@ dependencies = [
  "clap",
  "msi-ec-core",
  "msi-ec-protocol",
+ "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tracing",

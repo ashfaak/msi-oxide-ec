@@ -203,7 +203,10 @@ mod tests {
         // Enter Modern Standby: display off, lid closed.
         t.set_display_on(false);
         t.set_lid_open(false);
-        assert!(!t.needs_resume_reapply(), "entering standby must not trigger");
+        assert!(
+            !t.needs_resume_reapply(),
+            "entering standby must not trigger"
+        );
         // Exit: lid opens, display comes back.
         t.set_lid_open(true);
         assert!(t.needs_resume_reapply());

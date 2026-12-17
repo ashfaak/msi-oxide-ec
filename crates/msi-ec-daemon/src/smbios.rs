@@ -49,7 +49,8 @@ fn query() -> windows::core::Result<SmbiosInfo> {
     match first_row(&svc, "SELECT Manufacturer, Model FROM Win32_ComputerSystem") {
         Ok(Some(row)) => {
             info.model = com::get_string(&row, "Model").unwrap_or_default();
-            if let Some(m) = com::get_string(&row, "Manufacturer").filter(|m| !m.trim().is_empty()) {
+            if let Some(m) = com::get_string(&row, "Manufacturer").filter(|m| !m.trim().is_empty())
+            {
                 info.manufacturer = m;
             }
         }
@@ -69,7 +70,10 @@ pub fn read_smbios() -> SmbiosInfo {
         .name("smbios-query".into())
         .spawn(query)
         .map_err(|e| e.to_string())
-        .and_then(|t| t.join().map_err(|_| "SMBIOS query thread panicked".to_owned()))
+        .and_then(|t| {
+            t.join()
+                .map_err(|_| "SMBIOS query thread panicked".to_owned())
+        })
         .and_then(|r| r.map_err(|e| e.to_string()));
     match r {
         Ok(i) => i,

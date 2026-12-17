@@ -122,7 +122,11 @@ fn read_cpu_times() -> std::io::Result<CpuTimes> {
     fn ft(f: FILETIME) -> u64 {
         (u64::from(f.dwHighDateTime) << 32) | u64::from(f.dwLowDateTime)
     }
-    let (mut idle, mut kernel, mut user) = (FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let (mut idle, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
     // SAFETY: three valid out-pointers.
     unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }
         .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -135,7 +139,10 @@ fn read_cpu_times() -> std::io::Result<CpuTimes> {
 
 #[cfg(not(windows))]
 fn read_cpu_times() -> std::io::Result<CpuTimes> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "GetSystemTimes is Windows-only"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "GetSystemTimes is Windows-only",
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -154,7 +161,11 @@ pub struct PowerStatus {
 pub fn decode_power_status(ac_line_status: u8, battery_life_percent: u8) -> PowerStatus {
     PowerStatus {
         ac_online: ac_line_status != 0,
-        battery_pct: if battery_life_percent > 100 { 100 } else { battery_life_percent },
+        battery_pct: if battery_life_percent > 100 {
+            100
+        } else {
+            battery_life_percent
+        },
     }
 }
 
@@ -169,7 +180,10 @@ fn read_power_status() -> std::io::Result<PowerStatus> {
 
 #[cfg(not(windows))]
 fn read_power_status() -> std::io::Result<PowerStatus> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "GetSystemPowerStatus is Windows-only"))
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "GetSystemPowerStatus is Windows-only",
+    ))
 }
 
 /// How often the WMI worker refreshes `charge_rate_mw`.
@@ -313,7 +327,8 @@ mod battery_wmi {
     const RPC_C_AUTHN_WINNT: u32 = 10;
     const RPC_C_AUTHZ_NONE: u32 = 0;
     const ENUM_TIMEOUT_MS: i32 = 5_000;
-    const QUERY: &str = "SELECT Charging, ChargeRate, Discharging, DischargeRate FROM BatteryStatus";
+    const QUERY: &str =
+        "SELECT Charging, ChargeRate, Discharging, DischargeRate FROM BatteryStatus";
 
     struct Com;
     impl Drop for Com {
@@ -355,7 +370,15 @@ mod battery_wmi {
         let mut v = Var(VARIANT::default());
         let wide = windows::core::HSTRING::from(name);
         // SAFETY: valid name and out-VARIANT.
-        unsafe { obj.Get(windows::core::PCWSTR(wide.as_ptr()), 0, &mut v.0, None, None) }?;
+        unsafe {
+            obj.Get(
+                windows::core::PCWSTR(wide.as_ptr()),
+                0,
+                &mut v.0,
+                None,
+                None,
+            )
+        }?;
         Ok(v)
     }
 
@@ -380,10 +403,19 @@ mod battery_wmi {
 
     fn connect() -> windows::core::Result<IWbemServices> {
         // SAFETY: COM initialised on this thread.
-        let locator: IWbemLocator = unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }?;
+        let locator: IWbemLocator =
+            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }?;
         let empty = BSTR::new();
         let svc = unsafe {
-            locator.ConnectServer(&BSTR::from(r"ROOT\WMI"), &empty, &empty, &empty, 0, &empty, None)
+            locator.ConnectServer(
+                &BSTR::from(r"ROOT\WMI"),
+                &empty,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                None,
+            )
         }?;
         blanket(&svc)?;
         Ok(svc)
@@ -406,7 +438,9 @@ mod battery_wmi {
             let mut returned = 0u32;
             // SAFETY: one output slot and a valid count pointer.
             unsafe { en.Next(ENUM_TIMEOUT_MS, &mut objs, &mut returned) }.ok()?;
-            let Some(obj) = objs[0].take().filter(|_| returned != 0) else { break };
+            let Some(obj) = objs[0].take().filter(|_| returned != 0) else {
+                break;
+            };
             rows.push((
                 get(&obj, "Charging")?.as_bool(),
                 get(&obj, "ChargeRate")?.as_u32(),
@@ -453,7 +487,9 @@ mod battery_wmi {
         let mut warned = false;
         loop {
             if svc.is_none() {
-                svc = connect().map_err(|e| debug!("BatteryStatus connect failed: {e}")).ok();
+                svc = connect()
+                    .map_err(|e| debug!("BatteryStatus connect failed: {e}"))
+                    .ok();
             }
             let result = svc.as_ref().map(query);
             match result {
@@ -524,22 +560,52 @@ mod tests {
 
     #[test]
     fn utilization_math() {
-        let a = CpuTimes { idle: 100, kernel: 300, user: 100 };
+        let a = CpuTimes {
+            idle: 100,
+            kernel: 300,
+            user: 100,
+        };
         // +100 idle, +200 kernel (incl. idle), +200 user -> busy 300 / 400.
-        let b = CpuTimes { idle: 200, kernel: 500, user: 300 };
+        let b = CpuTimes {
+            idle: 200,
+            kernel: 500,
+            user: 300,
+        };
         assert!((b.utilization_since(&a) - 75.0).abs() < 1e-4);
         assert_eq!(a.utilization_since(&a), 0.0);
         // Counters going backwards never produce garbage.
         assert_eq!(a.utilization_since(&b), 0.0);
-        let all_idle = CpuTimes { idle: 300, kernel: 500, user: 100 };
+        let all_idle = CpuTimes {
+            idle: 300,
+            kernel: 500,
+            user: 100,
+        };
         assert_eq!(all_idle.utilization_since(&a), 0.0);
     }
 
     #[test]
     fn power_status_decoding() {
-        assert_eq!(decode_power_status(1, 80), PowerStatus { ac_online: true, battery_pct: 80 });
-        assert_eq!(decode_power_status(0, 15), PowerStatus { ac_online: false, battery_pct: 15 });
-        assert_eq!(decode_power_status(255, 255), PowerStatus { ac_online: true, battery_pct: 100 });
+        assert_eq!(
+            decode_power_status(1, 80),
+            PowerStatus {
+                ac_online: true,
+                battery_pct: 80
+            }
+        );
+        assert_eq!(
+            decode_power_status(0, 15),
+            PowerStatus {
+                ac_online: false,
+                battery_pct: 15
+            }
+        );
+        assert_eq!(
+            decode_power_status(255, 255),
+            PowerStatus {
+                ac_online: true,
+                battery_pct: 100
+            }
+        );
     }
 
     #[test]

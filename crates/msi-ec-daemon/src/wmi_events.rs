@@ -78,7 +78,10 @@ impl MsiEventWatcher {
             if t.join().is_err() {
                 warn!("MSI_Event watcher panicked");
             }
-            debug!(elapsed_ms = started.elapsed().as_millis() as u64, "MSI_Event watcher stopped");
+            debug!(
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "MSI_Event watcher stopped"
+            );
         }
     }
 }
@@ -114,7 +117,10 @@ fn run(stop: &AtomicBool, on_event: &EventCallback) {
             continue;
         }
         if hr.is_err() {
-            info!("MSI_Event subscription ended ({}); hardware hotkeys are no longer tracked", hr.message());
+            info!(
+                "MSI_Event subscription ended ({}); hardware hotkeys are no longer tracked",
+                hr.message()
+            );
             break;
         }
         if returned > 0 && objs[0].take().is_some() && !stop.load(Ordering::SeqCst) {
@@ -214,10 +220,21 @@ pub(crate) mod com {
 
     pub(crate) fn connect(namespace: &str) -> windows::core::Result<IWbemServices> {
         // SAFETY: COM initialised on this thread.
-        let locator: IWbemLocator = unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }?;
+        let locator: IWbemLocator =
+            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }?;
         let empty = BSTR::new();
         // SAFETY: valid BSTR arguments.
-        let svc = unsafe { locator.ConnectServer(&BSTR::from(namespace), &empty, &empty, &empty, 0, &empty, None) }?;
+        let svc = unsafe {
+            locator.ConnectServer(
+                &BSTR::from(namespace),
+                &empty,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                None,
+            )
+        }?;
         blanket(&svc)?;
         Ok(svc)
     }
@@ -234,7 +251,16 @@ pub(crate) mod com {
         let mut v = Var(VARIANT::default());
         let wide = windows::core::HSTRING::from(name);
         // SAFETY: valid name and out-VARIANT.
-        unsafe { obj.Get(windows::core::PCWSTR(wide.as_ptr()), 0, &mut v.0, None, None) }.ok()?;
+        unsafe {
+            obj.Get(
+                windows::core::PCWSTR(wide.as_ptr()),
+                0,
+                &mut v.0,
+                None,
+                None,
+            )
+        }
+        .ok()?;
         // SAFETY: discriminant checked before reading the union member.
         unsafe {
             let inner = &v.0.Anonymous.Anonymous;
@@ -262,7 +288,11 @@ mod tests {
         thread::sleep(Duration::from_millis(200));
         let t = Instant::now();
         w.stop();
-        assert!(t.elapsed() < Duration::from_millis(1_800), "stop took {:?}", t.elapsed());
+        assert!(
+            t.elapsed() < Duration::from_millis(1_800),
+            "stop took {:?}",
+            t.elapsed()
+        );
         w.stop(); // idempotent
     }
 }

@@ -1,0 +1,63 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+      - name: Package release archive & checksums
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_name }}" -match "^v") { "${{ github.ref_name }}" } else { "dev-${{ github.sha }}".Substring(0, 11) }
+          $stage = "dist/msi-oxide-ec-$tag-x86_64-pc-windows-msvc"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item target/release/msi-ec-daemon.exe $stage/
+          Copy-Item target/release/msi-ec.exe $stage/
+          Copy-Item target/release/msi-ec-tray.exe $stage/
+          Copy-Item -Recurse boards $stage/boards
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE $stage/
+          $zip = "dist/msi-oxide-ec-$tag-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $zip -Force
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $name = Split-Path $zip -Leaf
+          "$hash  $name" | Out-File -FilePath dist/SHA256SUMS.txt -Encoding ascii
+          echo "ZIP_PATH=$zip" >> $env:GITHUB_ENV
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: ${{ env.ZIP_PATH }}
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ZIP_PATH }}
+            dist/SHA256SUMS.txt
+          generate_release_notes: true

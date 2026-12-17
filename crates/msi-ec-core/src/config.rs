@@ -22,6 +22,10 @@ use crate::error::{EcError, Result};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DaemonConfig {
+    /// Schema version of this file. Missing → [`CURRENT_CONFIG_VERSION`].
+    #[serde(default = "default_config_version")]
+    pub config_version: u32,
+
     // --- Policy defaults -------------------------------------------------
     /// Noise budget used when no override or context hint is active.
     pub default_noise_budget: NoiseBudget,
@@ -116,6 +120,13 @@ pub struct DaemonConfig {
     pub safe_fallback_curve: FanCurve,
 }
 
+/// Newest `config.toml` schema version this build understands.
+pub const CURRENT_CONFIG_VERSION: u32 = 1;
+
+fn default_config_version() -> u32 {
+    CURRENT_CONFIG_VERSION
+}
+
 fn default_top_up_complete_pct() -> u8 {
     99
 }
@@ -131,6 +142,7 @@ fn default_quiet_max_blend_t() -> f32 {
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             default_noise_budget: NoiseBudget::Balanced,
             away_boost_enabled: false,
             os_power_hints_enabled: false,
@@ -201,7 +213,11 @@ impl Default for DaemonConfig {
 /// For valid anchors the endpoints are exact: `t = 0` returns `a`, `t = 1`
 /// returns `b`.
 pub fn blend_curves(a: &FanCurve, b: &FanCurve, t: f32, min_low_hysteresis_c: u8) -> FanCurve {
-    let t = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let t = if t.is_finite() {
+        t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let lerp = |x: u8, y: u8| -> u8 {
         let (x, y) = (f32::from(x), f32::from(y));
         (x + (y - x) * t).round().clamp(0.0, 255.0) as u8
@@ -247,13 +263,25 @@ impl DaemonConfig {
     /// The curve at blend factor `t` between `quiet_anchor` (0.0) and
     /// `max_anchor` (1.0). See [`blend_curves`].
     pub fn blended_curve(&self, t: f32) -> FanCurve {
-        blend_curves(&self.quiet_anchor, &self.max_anchor, t, self.min_low_hysteresis_c)
+        blend_curves(
+            &self.quiet_anchor,
+            &self.max_anchor,
+            t,
+            self.min_low_hysteresis_c,
+        )
     }
 
     /// Checks every invariant the policy engine relies on.
     pub fn validate(&self, board: &BoardProfile) -> Result<()> {
         fn bad<T>(m: impl Into<String>) -> Result<T> {
             Err(EcError::InvalidConfig(m.into()))
+        }
+
+        if self.config_version == 0 || self.config_version > CURRENT_CONFIG_VERSION {
+            return bad(format!(
+                "config_version {} is not supported (expected 1..={CURRENT_CONFIG_VERSION})",
+                self.config_version
+            ));
         }
 
         // Curves.
@@ -271,7 +299,10 @@ impl DaemonConfig {
         if self.min_low_hysteresis_c == 0 {
             return bad("min_low_hysteresis_c must be >= 1");
         }
-        for (name, c) in [("quiet_anchor", &self.quiet_anchor), ("max_anchor", &self.max_anchor)] {
+        for (name, c) in [
+            ("quiet_anchor", &self.quiet_anchor),
+            ("max_anchor", &self.max_anchor),
+        ] {
             if c.down_deltas[0] < self.min_low_hysteresis_c {
                 return bad(format!(
                     "{name}: down_deltas[0]={} below min_low_hysteresis_c={}",
@@ -318,7 +349,10 @@ impl DaemonConfig {
             ("emergency_sustain_secs", self.emergency_sustain_secs, true),
         ] {
             if !v.is_finite() || v < 0.0 || (!allow_zero && v == 0.0) {
-                return bad(format!("{name} must be finite and {}", if allow_zero { ">= 0" } else { "> 0" }));
+                return bad(format!(
+                    "{name} must be finite and {}",
+                    if allow_zero { ">= 0" } else { "> 0" }
+                ));
             }
         }
 
@@ -355,7 +389,9 @@ impl DaemonConfig {
         if self.fast_charge_mw_threshold <= 0 {
             return bad("fast_charge_mw_threshold must be > 0");
         }
-        if !(self.fast_charge_cool_bias.is_finite() && (0.0..=1.0).contains(&self.fast_charge_cool_bias)) {
+        if !(self.fast_charge_cool_bias.is_finite()
+            && (0.0..=1.0).contains(&self.fast_charge_cool_bias))
+        {
             return bad("fast_charge_cool_bias must be in 0.0..=1.0");
         }
         if let Some(p) = self.default_charge_limit_pct {
@@ -418,10 +454,17 @@ mod tests {
         let c = DaemonConfig::default();
         let (q, m, s) = (&c.quiet_anchor, &c.max_anchor, &c.safe_fallback_curve);
         for i in 0..6 {
-            assert!(m.up_thresholds[i] <= s.up_thresholds[i] && s.up_thresholds[i] <= q.up_thresholds[i], "threshold {i}");
+            assert!(
+                m.up_thresholds[i] <= s.up_thresholds[i]
+                    && s.up_thresholds[i] <= q.up_thresholds[i],
+                "threshold {i}"
+            );
         }
         for i in 0..7 {
-            assert!(q.speeds[i] <= s.speeds[i] && s.speeds[i] <= m.speeds[i], "speed {i}");
+            assert!(
+                q.speeds[i] <= s.speeds[i] && s.speeds[i] <= m.speeds[i],
+                "speed {i}"
+            );
         }
     }
 
@@ -455,7 +498,11 @@ mod tests {
             assert!(cur.down_deltas[0] >= c.max_anchor.down_deltas[0]);
             if let Some(p) = prev {
                 // Moving towards max never raises a threshold or lowers a speed.
-                assert!(cur.up_thresholds.iter().zip(&p.up_thresholds).all(|(a, b)| a <= b));
+                assert!(cur
+                    .up_thresholds
+                    .iter()
+                    .zip(&p.up_thresholds)
+                    .all(|(a, b)| a <= b));
                 assert!(cur.speeds.iter().zip(&p.speeds).all(|(a, b)| a >= b));
             }
             prev = Some(cur);
@@ -505,12 +552,38 @@ mod tests {
     }
 
     #[test]
+    fn missing_config_version_defaults_to_current() {
+        let c = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
+        assert_eq!(c.config_version, 1);
+        assert_eq!(
+            DaemonConfig::default().config_version,
+            CURRENT_CONFIG_VERSION
+        );
+        c.validate(&board()).unwrap();
+    }
+
+    #[test]
+    fn unsupported_config_version_is_rejected() {
+        for v in [0, 99] {
+            let c = DaemonConfig::from_toml_str(&format!("config_version = {v}\n")).unwrap();
+            assert_eq!(c.config_version, v);
+            assert!(
+                matches!(c.validate(&board()), Err(EcError::InvalidConfig(_))),
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
     fn validate_rejects_broken_invariants() {
         let b = board();
         let check = |f: &dyn Fn(&mut DaemonConfig)| {
             let mut c = DaemonConfig::default();
             f(&mut c);
-            assert!(matches!(c.validate(&b), Err(EcError::InvalidConfig(_))), "{c:?}");
+            assert!(
+                matches!(c.validate(&b), Err(EcError::InvalidConfig(_))),
+                "{c:?}"
+            );
         };
         check(&|c| c.max_anchor.speeds[6] = 151);
         check(&|c| c.quiet_anchor.up_thresholds[2] = 59);
@@ -547,7 +620,9 @@ mod tests {
 
     #[test]
     fn emergency_sustain_and_quiet_cap_parse_and_default() {
-        let p = DaemonConfig::from_toml_str("emergency_sustain_secs = 0.0\nquiet_max_blend_t = 1.0\n").unwrap();
+        let p =
+            DaemonConfig::from_toml_str("emergency_sustain_secs = 0.0\nquiet_max_blend_t = 1.0\n")
+                .unwrap();
         assert_eq!(p.emergency_sustain_secs, 0.0);
         assert_eq!(p.quiet_max_blend_t, 1.0);
         p.validate(&board()).unwrap();
@@ -567,18 +642,28 @@ mod tests {
         assert!(!text.contains("default_charge_limit_pct"), "{text}");
         assert!(text.contains("top_up_complete_pct = 99"), "{text}");
 
-        let p = DaemonConfig::from_toml_str("default_charge_limit_pct = 80\ntop_up_complete_pct = 95\n").unwrap();
+        let p = DaemonConfig::from_toml_str(
+            "default_charge_limit_pct = 80\ntop_up_complete_pct = 95\n",
+        )
+        .unwrap();
         assert_eq!(p.default_charge_limit_pct, Some(80));
         assert_eq!(p.top_up_complete_pct, 95);
         p.validate(&board()).unwrap();
-        assert_eq!(DaemonConfig::from_toml_str(&p.to_toml_string().unwrap()).unwrap(), p);
+        assert_eq!(
+            DaemonConfig::from_toml_str(&p.to_toml_string().unwrap()).unwrap(),
+            p
+        );
     }
 
     #[test]
     fn pre_phase6_config_file_still_parses() {
         // A config written by an older daemon (no charge keys at all).
         let mut old = DaemonConfig::default().to_toml_string().unwrap();
-        old = old.lines().filter(|l| !l.starts_with("top_up_complete_pct")).collect::<Vec<_>>().join("\n");
+        old = old
+            .lines()
+            .filter(|l| !l.starts_with("top_up_complete_pct"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(!old.contains("top_up"));
         let c = DaemonConfig::from_toml_str(&old).unwrap();
         assert_eq!(c, DaemonConfig::default());

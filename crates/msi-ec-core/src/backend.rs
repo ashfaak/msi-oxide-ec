@@ -202,7 +202,9 @@ impl EcBackend for MockEcBackend {
     fn read_firmware_version(&self) -> Result<String> {
         let s = self.lock();
         if s.fail_firmware {
-            return Err(EcError::Backend("mock: injected firmware read failure".into()));
+            return Err(EcError::Backend(
+                "mock: injected firmware read failure".into(),
+            ));
         }
         Ok(s.firmware.clone())
     }
