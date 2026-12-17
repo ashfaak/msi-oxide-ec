@@ -747,21 +747,28 @@ impl AutoModeEngine {
             Some(OsPowerHint {
                 epp_percent: Some(100),
                 boost_enabled: Some(false),
+                boost_mode: Some(0),
             })
         } else if emergency {
             Some(OsPowerHint {
                 epp_percent: None,
                 boost_enabled: Some(false),
+                boost_mode: Some(0),
             })
         } else if cfg.os_power_hints_enabled {
-            let epp = match budget {
-                NoiseBudget::Quiet => 75,
-                NoiseBudget::Balanced => 50,
-                NoiseBudget::Uncapped => 15,
+            let (epp, boost_mode) = match budget {
+                NoiseBudget::Quiet => (cfg.os_epp_quiet.min(100), cfg.os_boost_quiet.min(6)),
+                NoiseBudget::Balanced => {
+                    (cfg.os_epp_balanced.min(100), cfg.os_boost_balanced.min(6))
+                }
+                NoiseBudget::Uncapped => {
+                    (cfg.os_epp_uncapped.min(100), cfg.os_boost_uncapped.min(6))
+                }
             };
             Some(OsPowerHint {
                 epp_percent: Some(epp),
-                boost_enabled: Some(true),
+                boost_enabled: Some(boost_mode != 0),
+                boost_mode: Some(boost_mode),
             })
         } else {
             None
@@ -2383,6 +2390,7 @@ mod tests {
             Some(OsPowerHint {
                 epp_percent: Some(50),
                 boost_enabled: Some(true),
+                boost_mode: Some(2),
             })
         );
 
@@ -2398,6 +2406,7 @@ mod tests {
             Some(OsPowerHint {
                 epp_percent: Some(75),
                 boost_enabled: Some(true),
+                boost_mode: Some(2),
             })
         );
 
@@ -2413,6 +2422,28 @@ mod tests {
             Some(OsPowerHint {
                 epp_percent: Some(15),
                 boost_enabled: Some(true),
+                boost_mode: Some(2),
+            })
+        );
+
+        let mut e_custom = engine_with(|c| {
+            c.os_power_hints_enabled = true;
+            c.os_epp_quiet = 85;
+            c.os_boost_quiet = 0;
+        });
+        e_custom.set_override(
+            0.0,
+            OverrideSpec {
+                budget: Some(NoiseBudget::Quiet),
+                ..spec(OverrideDuration::Indefinite)
+            },
+        );
+        assert_eq!(
+            e_custom.tick(1.0, &sig()).os_power_hint,
+            Some(OsPowerHint {
+                epp_percent: Some(85),
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
             })
         );
     }

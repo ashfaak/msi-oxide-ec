@@ -1699,9 +1699,13 @@ impl TrayApp {
 
     fn draw_settings(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let board = BoardProfile::ms_14c4();
-        let (session, hint) = {
+        let (session, hint, latest_status) = {
             let g = self.shared.lock().unwrap();
-            (g.last_session.clone(), g.last_hint.clone())
+            (
+                g.last_session.clone(),
+                g.last_hint.clone(),
+                g.latest_status.clone(),
+            )
         };
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1904,6 +1908,83 @@ impl TrayApp {
                     .on_hover_text(
                         "config.toml: os_power_hints_enabled — steers Windows processor EPP and boost mode to match your noise budget.",
                     );
+                    let os_pwr_live = latest_status
+                        .as_ref()
+                        .and_then(|s| format_os_power(&s.telemetry));
+                    let live_line = match os_pwr_live {
+                        Some(text) if self.daemon_cfg.os_power_hints_enabled => {
+                            format!("Live Windows scheme: {text} (managed)")
+                        }
+                        Some(text) => {
+                            format!("Live Windows scheme: {text} (read-only — enable above to manage)")
+                        }
+                        None => "Live Windows scheme: unavailable".to_owned(),
+                    };
+                    ui.indent("os_power_limits_indent", |ui| {
+                        ui.label(egui::RichText::new(live_line).size(11.5).color(p.text_muted));
+                        ui.add_space(4.0);
+                        ui.add_enabled_ui(self.daemon_cfg.os_power_hints_enabled, |ui| {
+                            ui.label(
+                                egui::RichText::new("Windows Power Mode Limits")
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.text_muted),
+                            )
+                            .on_hover_text(
+                                "Per-budget PERFEPP (0% = max performance, 100% = max efficiency) and PERFBOOSTMODE (0..=6). Greyed out when 'Sync Windows power mode' is disabled.",
+                            );
+                            egui::Grid::new("os_power_limits_grid")
+                                .num_columns(3)
+                                .spacing([12.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new("Profile").size(11.5).color(p.text_muted));
+                                    ui.label(egui::RichText::new("EPP (0-100%)").size(11.5).color(p.text_muted));
+                                    ui.label(egui::RichText::new("Boost Mode").size(11.5).color(p.text_muted));
+                                    ui.end_row();
+
+                                    let rows: [(&str, &str, &mut u8, &mut u8); 3] = [
+                                        (
+                                            "Quiet",
+                                            "os_epp_quiet / os_boost_quiet",
+                                            &mut self.daemon_cfg.os_epp_quiet,
+                                            &mut self.daemon_cfg.os_boost_quiet,
+                                        ),
+                                        (
+                                            "Balanced",
+                                            "os_epp_balanced / os_boost_balanced",
+                                            &mut self.daemon_cfg.os_epp_balanced,
+                                            &mut self.daemon_cfg.os_boost_balanced,
+                                        ),
+                                        (
+                                            "Uncapped",
+                                            "os_epp_uncapped / os_boost_uncapped",
+                                            &mut self.daemon_cfg.os_epp_uncapped,
+                                            &mut self.daemon_cfg.os_boost_uncapped,
+                                        ),
+                                    ];
+                                    for (label, id, epp, boost) in rows {
+                                        ui.label(label);
+                                        ui.add(
+                                            egui::DragValue::new(epp)
+                                                .range(0..=100)
+                                                .suffix("%"),
+                                        );
+                                        egui::ComboBox::from_id_salt(id)
+                                            .selected_text(os_boost_label(*boost))
+                                            .show_ui(ui, |ui| {
+                                                for mode in 0u8..=6 {
+                                                    ui.selectable_value(
+                                                        boost,
+                                                        mode,
+                                                        os_boost_label(mode),
+                                                    );
+                                                }
+                                            });
+                                        ui.end_row();
+                                    }
+                                });
+                        });
+                    });
                     ui.checkbox(
                         &mut self.daemon_cfg.away_boost_enabled,
                         "Allow sustained HighPerformance while away on AC",
@@ -2747,8 +2828,8 @@ fn draw_curve_plot(
     }
 }
 
-fn format_os_power(t: &TelemetrySnapshot) -> Option<String> {
-    let boost_label = |b: u8| match b {
+fn os_boost_label(b: u8) -> &'static str {
+    match b {
         0 => "Off",
         1 => "Enabled",
         2 => "Aggressive",
@@ -2757,11 +2838,14 @@ fn format_os_power(t: &TelemetrySnapshot) -> Option<String> {
         5 => "Aggr. Guar.",
         6 => "Eff. Aggr. Guar.",
         _ => "Custom",
-    };
+    }
+}
+
+fn format_os_power(t: &TelemetrySnapshot) -> Option<String> {
     match (t.os_epp_percent, t.os_boost_mode) {
-        (Some(epp), Some(b)) => Some(format!("EPP {epp}% • Boost: {}", boost_label(b))),
+        (Some(epp), Some(b)) => Some(format!("EPP {epp}% • Boost: {}", os_boost_label(b))),
         (Some(epp), None) => Some(format!("EPP {epp}%")),
-        (None, Some(b)) => Some(format!("Boost: {}", boost_label(b))),
+        (None, Some(b)) => Some(format!("Boost: {}", os_boost_label(b))),
         (None, None) => None,
     }
 }

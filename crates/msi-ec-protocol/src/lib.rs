@@ -143,14 +143,21 @@ pub struct ContextHint {
     pub ttl_secs: u64,
 }
 
-/// OS power-plan knobs the daemon may steer in a future phase. Extension seam.
+/// OS power-plan knobs the daemon steers when `os_power_hints_enabled` is
+/// enabled or during safety overrides (hot-in-bag / thermal emergency).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OsPowerHint {
     /// Energy Performance Preference, 0 (performance) ..= 100 (efficiency).
     #[serde(default)]
     pub epp_percent: Option<u8>,
+    /// Legacy boolean boost toggle (`true` → Enabled (2), `false` → Disabled (0)).
     #[serde(default)]
     pub boost_enabled: Option<bool>,
+    /// Explicit `PERFBOOSTMODE` index (`0..=6`: Disabled, Enabled, Aggressive,
+    /// EfficientEnabled, EfficientAggressive, AggressiveAtGuaranteed,
+    /// EfficientAggressiveAtGuaranteed). Takes precedence over `boost_enabled`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost_mode: Option<u8>,
 }
 
 /// Wire form of a 7-point fan curve (mirrors `msi_ec_core::FanCurve`, which
@@ -960,13 +967,15 @@ mod tests {
         roundtrip(&OsPowerHint {
             epp_percent: Some(33),
             boost_enabled: Some(false),
+            boost_mode: Some(2),
         });
         let p: OsPowerHint = serde_json::from_value(json!({})).unwrap();
         assert_eq!(
             p,
             OsPowerHint {
                 epp_percent: None,
-                boost_enabled: None
+                boost_enabled: None,
+                boost_mode: None,
             }
         );
     }

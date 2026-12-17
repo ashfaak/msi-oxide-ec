@@ -36,6 +36,18 @@ pub struct DaemonConfig {
     /// according to the active noise budget and safety overrides.
     #[serde(default)]
     pub os_power_hints_enabled: bool,
+    /// `PERFEPP` (0 = max performance ..= 100 = max efficiency) for Quiet budget.
+    pub os_epp_quiet: u8,
+    /// `PERFEPP` (0..=100) for Balanced budget.
+    pub os_epp_balanced: u8,
+    /// `PERFEPP` (0..=100) for Uncapped budget.
+    pub os_epp_uncapped: u8,
+    /// `PERFBOOSTMODE` (0..=6) for Quiet budget (2 = Enabled).
+    pub os_boost_quiet: u8,
+    /// `PERFBOOSTMODE` (0..=6) for Balanced budget (2 = Enabled).
+    pub os_boost_balanced: u8,
+    /// `PERFBOOSTMODE` (0..=6) for Uncapped budget (2 = Enabled).
+    pub os_boost_uncapped: u8,
     /// Minimum hysteresis (°C) at the lowest fan threshold of every blended
     /// curve. Both anchors must satisfy it.
     pub min_low_hysteresis_c: u8,
@@ -265,6 +277,12 @@ impl Default for DaemonConfig {
             default_noise_budget: NoiseBudget::Balanced,
             away_boost_enabled: false,
             os_power_hints_enabled: false,
+            os_epp_quiet: 75,
+            os_epp_balanced: 50,
+            os_epp_uncapped: 15,
+            os_boost_quiet: 2,
+            os_boost_balanced: 2,
+            os_boost_uncapped: 2,
             min_low_hysteresis_c: 6,
 
             slew_up_per_min: 0.30,
@@ -613,6 +631,26 @@ impl DaemonConfig {
         }
         if !(self.quiet_max_blend_t.is_finite() && (0.0..=1.0).contains(&self.quiet_max_blend_t)) {
             return bad("quiet_max_blend_t must be in 0.0..=1.0");
+        }
+
+        // OS power mode limits (PERFEPP 0..=100, PERFBOOSTMODE 0..=6).
+        for (name, v) in [
+            ("os_epp_quiet", self.os_epp_quiet),
+            ("os_epp_balanced", self.os_epp_balanced),
+            ("os_epp_uncapped", self.os_epp_uncapped),
+        ] {
+            if v > 100 {
+                return bad(format!("{name} {v} must be in 0..=100"));
+            }
+        }
+        for (name, v) in [
+            ("os_boost_quiet", self.os_boost_quiet),
+            ("os_boost_balanced", self.os_boost_balanced),
+            ("os_boost_uncapped", self.os_boost_uncapped),
+        ] {
+            if v > 6 {
+                return bad(format!("{name} {v} must be in 0..=6"));
+            }
         }
 
         // Keyboard backlight.
@@ -1210,5 +1248,29 @@ mod tests {
         let c = DaemonConfig::from_toml_str(&old).unwrap();
         assert_eq!(c, DaemonConfig::default());
         c.validate(&board()).unwrap();
+    }
+
+    #[test]
+    fn os_power_limits_validated() {
+        let b = board();
+        DaemonConfig::default().validate(&b).unwrap();
+
+        let bad_epp = DaemonConfig {
+            os_epp_quiet: 101,
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_epp.validate(&b),
+            Err(EcError::InvalidConfig(m)) if m.contains("os_epp_quiet")
+        ));
+
+        let bad_boost = DaemonConfig {
+            os_boost_uncapped: 7,
+            ..Default::default()
+        };
+        assert!(matches!(
+            bad_boost.validate(&b),
+            Err(EcError::InvalidConfig(m)) if m.contains("os_boost_uncapped")
+        ));
     }
 }

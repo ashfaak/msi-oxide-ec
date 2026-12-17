@@ -8,11 +8,13 @@ When `os_power_hints_enabled = true` in `C:\ProgramData\msi-oxide-ec\config.toml
 
 | Policy State | `PERFEPP` (%) | `PERFBOOSTMODE` |
 |---|---|---|
-| `Quiet` budget | `75` | Enabled (`2`) |
-| `Balanced` budget | `50` | Enabled (`2`) |
-| `Uncapped` budget | `15` | Enabled (`2`) |
-| `BagGuard` | `100` | Disabled (`0`) |
-| Sustained `Emergency` | *(unchanged)* | Disabled (`0`) |
+| `Quiet` budget | `os_epp_quiet` (default `75`) | `os_boost_quiet` (default `2` — Aggressive) |
+| `Balanced` budget | `os_epp_balanced` (default `50`) | `os_boost_balanced` (default `2` — Aggressive) |
+| `Uncapped` budget | `os_epp_uncapped` (default `15`) | `os_boost_uncapped` (default `2` — Aggressive) |
+| `BagGuard` | `100` | `0` (Off) |
+| Sustained `Emergency` | *(unchanged)* | `0` (Off) |
+
+The per-budget `PERFEPP` (`0..=100%`) and `PERFBOOSTMODE` (`0..=6`) targets can be customized in `config.toml` or **Settings → Advanced → Windows Power Mode Limits** (greyed out when `Sync Windows power mode` is disabled; live values are shown both there and on the Dashboard **CPU** card).
 
 Original AC/DC indices are snapshotted before the first write and restored automatically on daemon shutdown or when `os_power_hints_enabled` is turned off via `msi-ec reload`.
 

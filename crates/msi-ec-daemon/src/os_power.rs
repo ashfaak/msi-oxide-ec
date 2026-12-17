@@ -47,7 +47,9 @@ impl OsPowerActuator for NoopOsPowerActuator {
         match &self.last_applied {
             Some((h, ac)) if *ac == ac_online => (
                 h.epp_percent,
-                h.boost_enabled.map(|b| if b { 2 } else { 0 }),
+                h.boost_mode
+                    .map(|m| m.min(6))
+                    .or_else(|| h.boost_enabled.map(|b| if b { 2 } else { 0 })),
             ),
             _ => (None, None),
         }
@@ -172,8 +174,11 @@ impl OsPowerActuator for WindowsOsPowerActuator {
                 }
             }
 
-            if let Some(boost) = hint.boost_enabled {
-                let val = if boost { 2u32 } else { 0u32 };
+            if let Some(val) = hint
+                .boost_mode
+                .map(|m| u32::from(m.min(6)))
+                .or_else(|| hint.boost_enabled.map(|b| if b { 2u32 } else { 0u32 }))
+            {
                 let w = if ac_online {
                     PowerWriteACValueIndex(
                         None,
@@ -350,10 +355,12 @@ mod tests {
         let h1 = OsPowerHint {
             epp_percent: Some(50),
             boost_enabled: Some(true),
+            boost_mode: Some(4),
         };
         act.apply(&h1, true).unwrap();
         act.apply(&h1, true).unwrap();
         assert_eq!(act.apply_count, 1);
+        assert_eq!(act.read_current(true), (Some(50), Some(4)));
 
         act.apply(&h1, false).unwrap();
         assert_eq!(act.apply_count, 2);
