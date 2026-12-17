@@ -4,8 +4,8 @@ use msi_ec_protocol::OsPowerHint;
 
 /// Processor power settings subgroup GUID (`54533251-82be-4824-96c1-47b60b740d00`).
 pub const SUBGROUP_PROCESSOR_U128: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;
-/// Processor Energy Performance Preference (`36687f9e-e3a5-4dbf-b1dc-15eb381c50ef`), `0..=100`.
-pub const SETTING_PERFEPP_U128: u128 = 0x36687f9e_e3a5_4dbf_b1dc_15eb381c50ef;
+/// Processor Energy Performance Preference (`36687f9e-e3a5-4dbf-b1dc-15eb381c6863`), `0..=100`.
+pub const SETTING_PERFEPP_U128: u128 = 0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863;
 /// Processor Performance Boost Mode (`be337238-0d82-4146-a960-4f3749d470c7`), `0`=Disabled, `2`=Aggressive.
 pub const SETTING_PERFBOOSTMODE_U128: u128 = 0xbe337238_0d82_4146_a960_4f3749d470c7;
 
@@ -156,6 +156,9 @@ impl OsPowerActuator for WindowsOsPowerActuator {
                 });
             }
 
+            let mut errs: Vec<String> = Vec::new();
+            let mut wrote_any = false;
+
             if let Some(epp) = hint.epp_percent {
                 let val = u32::from(epp.min(100));
                 let w = if ac_online {
@@ -169,8 +172,10 @@ impl OsPowerActuator for WindowsOsPowerActuator {
                         val,
                     ))
                 };
-                if w != ERROR_SUCCESS {
-                    return Err(format!("PowerWrite PERFEPP failed: {}", w.0));
+                if w == ERROR_SUCCESS {
+                    wrote_any = true;
+                } else {
+                    errs.push(format!("PowerWrite PERFEPP failed: {}", w.0));
                 }
             }
 
@@ -196,14 +201,22 @@ impl OsPowerActuator for WindowsOsPowerActuator {
                         val,
                     ))
                 };
-                if w != ERROR_SUCCESS {
-                    return Err(format!("PowerWrite PERFBOOSTMODE failed: {}", w.0));
+                if w == ERROR_SUCCESS {
+                    wrote_any = true;
+                } else {
+                    errs.push(format!("PowerWrite PERFBOOSTMODE failed: {}", w.0));
                 }
             }
 
-            let act = PowerSetActiveScheme(None, Some(&scheme));
-            if act != ERROR_SUCCESS {
-                return Err(format!("PowerSetActiveScheme failed: {}", act.0));
+            if wrote_any {
+                let act = PowerSetActiveScheme(None, Some(&scheme));
+                if act != ERROR_SUCCESS {
+                    errs.push(format!("PowerSetActiveScheme failed: {}", act.0));
+                }
+            }
+
+            if !errs.is_empty() {
+                return Err(errs.join("; "));
             }
         }
 
@@ -342,7 +355,7 @@ mod tests {
             SUBGROUP_PROCESSOR_U128,
             0x54533251_82be_4824_96c1_47b60b740d00
         );
-        assert_eq!(SETTING_PERFEPP_U128, 0x36687f9e_e3a5_4dbf_b1dc_15eb381c50ef);
+        assert_eq!(SETTING_PERFEPP_U128, 0x36687f9e_e3a5_4dbf_b1dc_15eb381c6863);
         assert_eq!(
             SETTING_PERFBOOSTMODE_U128,
             0xbe337238_0d82_4146_a960_4f3749d470c7
