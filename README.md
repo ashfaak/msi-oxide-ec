@@ -86,7 +86,11 @@ msi-ec watch                           # Live refreshing terminal view
 
 ## Roadmap
 
+See [`docs/roadmap.md`](docs/roadmap.md) for the full next-phase polish & feature plan, including:
+
+- Service shutdown/startup log polish (`Winmgmt` SCM dependency & Session-0 cleanup)
+- Battery charge threshold (`0xD7`) & keyboard backlight (`0xD3`) controls
 - PowerToys **Command Palette (`CmdPal`)** extension & hotkey integration over `\\.\pipe\msi-oxide-ec`
 - Native Rust tray / GUI curve editor
-- Battery charge threshold (`0xD7`) & keyboard backlight (`0xD3`) controls
 - Optional OS power-plan (`PERFEPP` / `PERFBOOSTMODE`) actuator & user-session `ContextHint` agent
+- Additional MSI laptop TOML board profiles
