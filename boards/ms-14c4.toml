@@ -1,0 +1,49 @@
+# Clean-room hardware register map for MSI Prestige 14Evo A11M (MS-14C4)
+# Empirically verified via root\WMI -> MSI_ACPI on EC firmware 14C4EMS1.116.
+#
+# NOTE: TOML assigns every key after a `[table]` header to that table, so all
+# top-level keys must come before the `[shift_modes]` / `[fan_modes]` tables.
+
+board_id = "MS-14C4"
+model = "Prestige 14Evo A11M"
+firmware_prefixes = ["14C4EMS1."]
+fan_count = 1
+
+# Live sensor & RPM registers
+cpu_temp_reg = 0x68
+cpu_fan_pct_reg = 0x71
+fan_rpm_high_reg = 0xC8
+fan_rpm_low_reg = 0xC9
+rpm_multiplier = 478000
+
+# 7-point CPU fan curve registers
+up_threshold_regs = [0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F]
+down_threshold_regs = [0x7A, 0x7B, 0x7C, 0x7D, 0x7E, 0x7F]
+down_threshold_mode = "offset"
+curve_speed_regs = [0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78]
+min_speed = 0
+max_speed = 150
+
+# Shift / performance mode register
+shift_mode_reg = 0xD2
+
+# Fan mode register
+fan_mode_reg = 0xD4
+
+# Cooler Boost bitfield (Read-Modify-Write)
+cooler_boost_reg = 0x98
+cooler_boost_mask = 0x80
+
+# Shift mode register values
+[shift_modes]
+max_battery = 0xC2
+silent = 0xC1
+balanced = 0xC0
+high_performance = 0xC4
+
+# Fan mode register values
+[fan_modes]
+auto = 0x0D
+silent = 0x1D
+basic = 0x4D
+advanced = 0x8D

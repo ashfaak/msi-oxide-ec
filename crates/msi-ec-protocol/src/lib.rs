@@ -1,0 +1,706 @@
+//! IPC protocol for `msi-oxide-ec`.
+//!
+//! Transport: a Windows Named Pipe at [`PIPE_NAME`], carrying
+//! **newline-delimited JSON** (one UTF-8 JSON object per line, terminated by
+//! `\n`). Every client line is a [`Request`]; the server answers each request
+//! with exactly one [`Response`] line, in order.
+//!
+//! [`Request`] and [`Response`] are internally tagged on a `"type"` field using
+//! `snake_case` variant names, e.g. `{"type":"ping"}` / `{"type":"pong","version":"0.1.0"}`.
+//! See `docs/ipc-protocol.md` for the full wire specification.
+
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+
+/// Named Pipe endpoint served by the daemon.
+pub const PIPE_NAME: &str = r"\\.\pipe\msi-oxide-ec";
+
+/// Protocol/crate version reported in [`Response::Pong`].
+pub const PROTOCOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Upper bound on a single framed line (bytes, excluding the newline).
+/// Servers should reject longer lines to bound memory use.
+pub const MAX_LINE_BYTES: usize = 64 * 1024;
+
+// ---------------------------------------------------------------------------
+// Enumerations
+// ---------------------------------------------------------------------------
+
+/// Firmware "shift" / performance profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShiftMode {
+    MaxBattery,
+    Silent,
+    Balanced,
+    HighPerformance,
+}
+
+impl ShiftMode {
+    pub const ALL: [ShiftMode; 4] = [
+        ShiftMode::MaxBattery,
+        ShiftMode::Silent,
+        ShiftMode::Balanced,
+        ShiftMode::HighPerformance,
+    ];
+}
+
+/// EC fan control mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FanMode {
+    Auto,
+    Silent,
+    Basic,
+    Advanced,
+}
+
+impl FanMode {
+    pub const ALL: [FanMode; 4] = [
+        FanMode::Auto,
+        FanMode::Silent,
+        FanMode::Basic,
+        FanMode::Advanced,
+    ];
+}
+
+/// How much fan noise the policy engine is allowed to spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseBudget {
+    Quiet,
+    Balanced,
+    Uncapped,
+}
+
+/// User-presence classification used by the policy engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PresenceState {
+    Active,
+    IdlePresent,
+    Away,
+    Locked,
+    /// Lid closed / laptop believed to be in a bag: thermal safety first.
+    BagGuard,
+}
+
+/// How long a manual override stays in force.
+///
+/// Wire form (externally tagged): `{"for_secs":300}`, `"until_idle"`, `"indefinite"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideDuration {
+    ForSecs(u64),
+    UntilIdle,
+    Indefinite,
+}
+
+// ---------------------------------------------------------------------------
+// Structured payloads
+// ---------------------------------------------------------------------------
+
+/// A complete manual override as tracked by the daemon.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverrideSpec {
+    #[serde(default)]
+    pub mode: Option<ShiftMode>,
+    #[serde(default)]
+    pub budget: Option<NoiseBudget>,
+    #[serde(default)]
+    pub cooler_boost: Option<bool>,
+    pub duration: OverrideDuration,
+}
+
+/// Advisory hint pushed by an external agent (e.g. a per-session agent that
+/// knows a video call is in progress). Extension seam; the daemon may ignore it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextHint {
+    /// Free-form identifier of the hint producer, e.g. `"session-agent"`.
+    pub source: String,
+    #[serde(default)]
+    pub budget_override: Option<NoiseBudget>,
+    /// Hint expires this many seconds after acceptance.
+    pub ttl_secs: u64,
+}
+
+/// OS power-plan knobs the daemon may steer in a future phase. Extension seam.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OsPowerHint {
+    /// Energy Performance Preference, 0 (performance) ..= 100 (efficiency).
+    #[serde(default)]
+    pub epp_percent: Option<u8>,
+    #[serde(default)]
+    pub boost_enabled: Option<bool>,
+}
+
+/// Evidence for a single register write: what was there, what we wanted,
+/// what we read back, and how many retries it took.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct RegisterVerification {
+    pub reg: u8,
+    pub before: u8,
+    pub expected: u8,
+    pub actual: u8,
+    pub retries: u8,
+}
+
+impl RegisterVerification {
+    pub fn is_ok(&self) -> bool {
+        self.expected == self.actual
+    }
+}
+
+/// Read-back proof for one logical operation (one or more register writes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerificationReceipt {
+    pub verified: bool,
+    pub operations: Vec<RegisterVerification>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+impl VerificationReceipt {
+    /// Builds a receipt whose `verified` flag is true iff every operation's
+    /// read-back matched its expected value.
+    pub fn from_operations(operations: Vec<RegisterVerification>) -> Self {
+        let verified = operations.iter().all(RegisterVerification::is_ok);
+        Self {
+            verified,
+            operations,
+            note: None,
+        }
+    }
+
+    pub fn with_note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+}
+
+/// Raw hardware + OS telemetry at one instant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TelemetrySnapshot {
+    pub firmware: String,
+    pub cpu_temp_c: u8,
+    pub fan_pct: u8,
+    pub fan_rpm: u16,
+    pub shift_mode: ShiftMode,
+    pub fan_mode: FanMode,
+    pub cooler_boost: bool,
+    pub ac_online: bool,
+    pub battery_pct: u8,
+    /// Positive while charging, negative while discharging (milliwatts).
+    pub charge_rate_mw: i32,
+    pub cpu_util_pct: f32,
+}
+
+/// Full daemon status: telemetry plus policy state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StatusSnapshot {
+    pub telemetry: TelemetrySnapshot,
+    pub auto_mode_enabled: bool,
+    pub noise_budget: NoiseBudget,
+    pub presence: PresenceState,
+    /// Policy blend factor between quiet (0.0) and performance (1.0) targets.
+    pub blend_t: f32,
+    #[serde(default)]
+    pub active_override_remaining_secs: Option<u64>,
+    /// Human-readable explanation of the current policy decision.
+    pub reason: String,
+    #[serde(default)]
+    pub last_receipt: Option<VerificationReceipt>,
+}
+
+/// Machine-readable error returned in [`Response::Error`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtocolError {
+    /// Stable `snake_case` code, e.g. `"bad_request"`, see [`error_codes`].
+    pub code: String,
+    pub message: String,
+}
+
+impl ProtocolError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+/// Well-known [`ProtocolError::code`] values.
+pub mod error_codes {
+    /// Line was not valid JSON or not a known request.
+    pub const BAD_REQUEST: &str = "bad_request";
+    /// Line exceeded [`super::MAX_LINE_BYTES`].
+    pub const LINE_TOO_LONG: &str = "line_too_long";
+    /// EC backend failure (WMI error, timeout, ...).
+    pub const BACKEND: &str = "backend";
+    /// A write was not confirmed by read-back.
+    pub const VERIFICATION_FAILED: &str = "verification_failed";
+    /// Firmware does not match the loaded board profile.
+    pub const UNSUPPORTED_FIRMWARE: &str = "unsupported_firmware";
+    /// Request is valid but not supported by this daemon/board.
+    pub const UNSUPPORTED: &str = "unsupported";
+    /// Unexpected internal error.
+    pub const INTERNAL: &str = "internal";
+}
+
+// ---------------------------------------------------------------------------
+// Request / Response
+// ---------------------------------------------------------------------------
+
+/// Client -> daemon message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Request {
+    Ping,
+    GetStatus,
+    /// Return control to the automatic policy, cancelling any active override.
+    SetAutoMode,
+    SetShiftMode {
+        mode: ShiftMode,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<OverrideDuration>,
+    },
+    SetNoiseBudget {
+        budget: NoiseBudget,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<OverrideDuration>,
+    },
+    SetCoolerBoost {
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration: Option<OverrideDuration>,
+    },
+    /// Re-read the EC and compare it against the daemon's intended state.
+    VerifyState,
+    PushContextHint(ContextHint),
+}
+
+/// Daemon -> client message.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Response {
+    Pong { version: String },
+    Status(StatusSnapshot),
+    Applied(VerificationReceipt),
+    Verified(VerificationReceipt),
+    HintAccepted,
+    Error(ProtocolError),
+}
+
+impl Response {
+    pub fn pong() -> Self {
+        Response::Pong {
+            version: PROTOCOL_VERSION.to_owned(),
+        }
+    }
+
+    pub fn error(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Response::Error(ProtocolError::new(code, message))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Framing helpers
+// ---------------------------------------------------------------------------
+
+/// Serialises `msg` as a single JSON line terminated by `\n`.
+///
+/// `serde_json` never emits raw newlines in compact mode (they are escaped
+/// inside strings), so the output is always exactly one frame.
+pub fn encode_line<T: Serialize>(msg: &T) -> serde_json::Result<String> {
+    let mut s = serde_json::to_string(msg)?;
+    s.push('\n');
+    Ok(s)
+}
+
+/// Parses one frame. Trailing `\r\n` / `\n` and surrounding whitespace are ignored.
+pub fn decode_line<'a, T: Deserialize<'a>>(line: &'a str) -> serde_json::Result<T> {
+    serde_json::from_str(line.trim())
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde_json::{json, Value};
+    use std::fmt::Debug;
+
+    fn roundtrip<T>(v: &T) -> T
+    where
+        T: Serialize + DeserializeOwned + PartialEq + Debug,
+    {
+        let line = encode_line(v).expect("serialize");
+        assert!(line.ends_with('\n'));
+        assert_eq!(line.matches('\n').count(), 1, "frame must be one line");
+        let back: T = decode_line(&line).expect("deserialize");
+        assert_eq!(&back, v);
+        back
+    }
+
+    fn sample_receipt() -> VerificationReceipt {
+        VerificationReceipt {
+            verified: true,
+            operations: vec![
+                RegisterVerification {
+                    reg: 0xD2,
+                    before: 0xC0,
+                    expected: 0xC1,
+                    actual: 0xC1,
+                    retries: 0,
+                },
+                RegisterVerification {
+                    reg: 0x98,
+                    before: 0x02,
+                    expected: 0x82,
+                    actual: 0x82,
+                    retries: 1,
+                },
+            ],
+            note: Some("line1\nline2 \"quoted\"".into()),
+        }
+    }
+
+    fn sample_telemetry() -> TelemetrySnapshot {
+        TelemetrySnapshot {
+            firmware: "14C4EMS1.116".into(),
+            cpu_temp_c: 61,
+            fan_pct: 42,
+            fan_rpm: 3120,
+            shift_mode: ShiftMode::Balanced,
+            fan_mode: FanMode::Auto,
+            cooler_boost: false,
+            ac_online: true,
+            battery_pct: 87,
+            charge_rate_mw: -12_345,
+            cpu_util_pct: 17.25,
+        }
+    }
+
+    fn sample_status() -> StatusSnapshot {
+        StatusSnapshot {
+            telemetry: sample_telemetry(),
+            auto_mode_enabled: true,
+            noise_budget: NoiseBudget::Balanced,
+            presence: PresenceState::IdlePresent,
+            blend_t: 0.375,
+            active_override_remaining_secs: Some(120),
+            reason: "idle, quiet budget".into(),
+            last_receipt: Some(sample_receipt()),
+        }
+    }
+
+    #[test]
+    fn all_enums_roundtrip_with_snake_case_names() {
+        let shift = [
+            (ShiftMode::MaxBattery, "max_battery"),
+            (ShiftMode::Silent, "silent"),
+            (ShiftMode::Balanced, "balanced"),
+            (ShiftMode::HighPerformance, "high_performance"),
+        ];
+        for (v, name) in shift {
+            assert_eq!(serde_json::to_value(v).unwrap(), json!(name));
+            roundtrip(&v);
+        }
+        let fan = [
+            (FanMode::Auto, "auto"),
+            (FanMode::Silent, "silent"),
+            (FanMode::Basic, "basic"),
+            (FanMode::Advanced, "advanced"),
+        ];
+        for (v, name) in fan {
+            assert_eq!(serde_json::to_value(v).unwrap(), json!(name));
+            roundtrip(&v);
+        }
+        let budget = [
+            (NoiseBudget::Quiet, "quiet"),
+            (NoiseBudget::Balanced, "balanced"),
+            (NoiseBudget::Uncapped, "uncapped"),
+        ];
+        for (v, name) in budget {
+            assert_eq!(serde_json::to_value(v).unwrap(), json!(name));
+            roundtrip(&v);
+        }
+        let presence = [
+            (PresenceState::Active, "active"),
+            (PresenceState::IdlePresent, "idle_present"),
+            (PresenceState::Away, "away"),
+            (PresenceState::Locked, "locked"),
+            (PresenceState::BagGuard, "bag_guard"),
+        ];
+        for (v, name) in presence {
+            assert_eq!(serde_json::to_value(v).unwrap(), json!(name));
+            roundtrip(&v);
+        }
+        assert_eq!(ShiftMode::ALL.len(), 4);
+        assert_eq!(FanMode::ALL.len(), 4);
+    }
+
+    #[test]
+    fn override_duration_wire_forms() {
+        let cases = [
+            (OverrideDuration::ForSecs(300), json!({"for_secs": 300})),
+            (OverrideDuration::ForSecs(u64::MAX), json!({"for_secs": u64::MAX})),
+            (OverrideDuration::UntilIdle, json!("until_idle")),
+            (OverrideDuration::Indefinite, json!("indefinite")),
+        ];
+        for (v, wire) in cases {
+            assert_eq!(serde_json::to_value(v).unwrap(), wire);
+            roundtrip(&v);
+        }
+    }
+
+    #[test]
+    fn override_spec_roundtrip() {
+        roundtrip(&OverrideSpec {
+            mode: Some(ShiftMode::HighPerformance),
+            budget: Some(NoiseBudget::Uncapped),
+            cooler_boost: Some(true),
+            duration: OverrideDuration::ForSecs(60),
+        });
+        let empty = OverrideSpec {
+            mode: None,
+            budget: None,
+            cooler_boost: None,
+            duration: OverrideDuration::Indefinite,
+        };
+        roundtrip(&empty);
+        // Optional fields may be omitted entirely.
+        let parsed: OverrideSpec = serde_json::from_value(json!({"duration": "indefinite"})).unwrap();
+        assert_eq!(parsed, empty);
+    }
+
+    #[test]
+    fn hints_roundtrip() {
+        roundtrip(&ContextHint {
+            source: "session-agent".into(),
+            budget_override: Some(NoiseBudget::Quiet),
+            ttl_secs: 900,
+        });
+        roundtrip(&ContextHint {
+            source: String::new(),
+            budget_override: None,
+            ttl_secs: 0,
+        });
+        roundtrip(&OsPowerHint {
+            epp_percent: Some(33),
+            boost_enabled: Some(false),
+        });
+        let p: OsPowerHint = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(
+            p,
+            OsPowerHint {
+                epp_percent: None,
+                boost_enabled: None
+            }
+        );
+    }
+
+    #[test]
+    fn receipts_roundtrip() {
+        let r = sample_receipt();
+        roundtrip(&r);
+        roundtrip(&r.operations[0]);
+        let built = VerificationReceipt::from_operations(r.operations.clone());
+        assert!(built.verified);
+        let bad = VerificationReceipt::from_operations(vec![RegisterVerification {
+            reg: 1,
+            before: 0,
+            expected: 2,
+            actual: 3,
+            retries: 1,
+        }])
+        .with_note("mismatch");
+        assert!(!bad.verified);
+        roundtrip(&bad);
+        assert!(VerificationReceipt::from_operations(vec![]).verified);
+    }
+
+    #[test]
+    fn telemetry_and_status_roundtrip() {
+        roundtrip(&sample_telemetry());
+        roundtrip(&sample_status());
+        let mut minimal = sample_status();
+        minimal.active_override_remaining_secs = None;
+        minimal.last_receipt = None;
+        roundtrip(&minimal);
+    }
+
+    #[test]
+    fn protocol_error_roundtrip_and_display() {
+        let e = ProtocolError::new(error_codes::BAD_REQUEST, "nope");
+        roundtrip(&e);
+        assert_eq!(e.to_string(), "bad_request: nope");
+    }
+
+    #[test]
+    fn every_request_variant_roundtrips() {
+        let all = vec![
+            Request::Ping,
+            Request::GetStatus,
+            Request::SetAutoMode,
+            Request::SetShiftMode {
+                mode: ShiftMode::Silent,
+                duration: None,
+            },
+            Request::SetShiftMode {
+                mode: ShiftMode::HighPerformance,
+                duration: Some(OverrideDuration::ForSecs(600)),
+            },
+            Request::SetNoiseBudget {
+                budget: NoiseBudget::Quiet,
+                duration: Some(OverrideDuration::UntilIdle),
+            },
+            Request::SetNoiseBudget {
+                budget: NoiseBudget::Uncapped,
+                duration: None,
+            },
+            Request::SetCoolerBoost {
+                enabled: true,
+                duration: Some(OverrideDuration::Indefinite),
+            },
+            Request::SetCoolerBoost {
+                enabled: false,
+                duration: None,
+            },
+            Request::VerifyState,
+            Request::PushContextHint(ContextHint {
+                source: "session-agent".into(),
+                budget_override: Some(NoiseBudget::Quiet),
+                ttl_secs: 30,
+            }),
+        ];
+        for r in &all {
+            roundtrip(r);
+        }
+    }
+
+    #[test]
+    fn every_response_variant_roundtrips() {
+        let all = vec![
+            Response::pong(),
+            Response::Status(sample_status()),
+            Response::Applied(sample_receipt()),
+            Response::Verified(sample_receipt()),
+            Response::HintAccepted,
+            Response::error(error_codes::BACKEND, "WMI call failed"),
+        ];
+        for r in &all {
+            roundtrip(r);
+        }
+    }
+
+    #[test]
+    fn request_wire_format_is_stable() {
+        let cases: Vec<(Request, Value)> = vec![
+            (Request::Ping, json!({"type": "ping"})),
+            (Request::GetStatus, json!({"type": "get_status"})),
+            (Request::SetAutoMode, json!({"type": "set_auto_mode"})),
+            (
+                Request::SetShiftMode {
+                    mode: ShiftMode::Silent,
+                    duration: None,
+                },
+                json!({"type": "set_shift_mode", "mode": "silent"}),
+            ),
+            (
+                Request::SetNoiseBudget {
+                    budget: NoiseBudget::Quiet,
+                    duration: Some(OverrideDuration::ForSecs(60)),
+                },
+                json!({"type": "set_noise_budget", "budget": "quiet", "duration": {"for_secs": 60}}),
+            ),
+            (
+                Request::SetCoolerBoost {
+                    enabled: true,
+                    duration: Some(OverrideDuration::UntilIdle),
+                },
+                json!({"type": "set_cooler_boost", "enabled": true, "duration": "until_idle"}),
+            ),
+            (Request::VerifyState, json!({"type": "verify_state"})),
+            (
+                Request::PushContextHint(ContextHint {
+                    source: "agent".into(),
+                    budget_override: None,
+                    ttl_secs: 5,
+                }),
+                json!({"type": "push_context_hint", "source": "agent", "budget_override": null, "ttl_secs": 5}),
+            ),
+        ];
+        for (req, wire) in cases {
+            assert_eq!(serde_json::to_value(&req).unwrap(), wire, "{req:?}");
+            let parsed: Request = serde_json::from_value(wire).unwrap();
+            assert_eq!(parsed, req);
+        }
+    }
+
+    #[test]
+    fn response_wire_format_is_stable() {
+        assert_eq!(
+            serde_json::to_value(Response::Pong {
+                version: "1.2.3".into()
+            })
+            .unwrap(),
+            json!({"type": "pong", "version": "1.2.3"})
+        );
+        assert_eq!(
+            serde_json::to_value(Response::HintAccepted).unwrap(),
+            json!({"type": "hint_accepted"})
+        );
+        assert_eq!(
+            serde_json::to_value(Response::error("x", "y")).unwrap(),
+            json!({"type": "error", "code": "x", "message": "y"})
+        );
+        let applied = serde_json::to_value(Response::Applied(VerificationReceipt::from_operations(
+            vec![],
+        )))
+        .unwrap();
+        assert_eq!(
+            applied,
+            json!({"type": "applied", "verified": true, "operations": [], "note": null})
+        );
+    }
+
+    #[test]
+    fn decode_tolerates_crlf_and_whitespace() {
+        let r: Request = decode_line("  {\"type\":\"ping\"}\r\n").unwrap();
+        assert_eq!(r, Request::Ping);
+    }
+
+    #[test]
+    fn decode_rejects_garbage() {
+        assert!(decode_line::<Request>("").is_err());
+        assert!(decode_line::<Request>("{\"type\":\"reboot\"}").is_err());
+        assert!(decode_line::<Request>("{\"type\":\"set_shift_mode\"}").is_err());
+        assert!(
+            decode_line::<Request>("{\"type\":\"set_shift_mode\",\"mode\":\"turbo\"}").is_err()
+        );
+        assert!(decode_line::<Request>("not json").is_err());
+    }
+
+    #[test]
+    fn constants() {
+        assert_eq!(PIPE_NAME, r"\\.\pipe\msi-oxide-ec");
+        assert_eq!(PROTOCOL_VERSION, "0.1.0");
+        match Response::pong() {
+            Response::Pong { version } => assert_eq!(version, PROTOCOL_VERSION),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
