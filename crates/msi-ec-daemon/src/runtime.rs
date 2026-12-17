@@ -26,7 +26,7 @@ use msi_ec_core::{
 };
 use msi_ec_protocol::{
     error_codes, FanMode, NoiseBudget, OverrideDuration, OverrideSpec, PresenceState, Request,
-    Response, StatusSnapshot, VerificationReceipt, PIPE_NAME,
+    Response, ShiftMode, StatusSnapshot, VerificationReceipt, PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
@@ -168,6 +168,8 @@ struct State {
     last_receipt: Option<VerificationReceipt>,
     /// What the daemon intends the EC to hold (audited by `verify_state`).
     expected: ExpectedState,
+    /// True while the display is off (S0ix standby) and polling is paused.
+    in_standby: bool,
     /// Re-write everything on the next tick (after a failed write).
     force_reapply: bool,
     wake_pending: bool,
@@ -255,6 +257,48 @@ impl<B: EcBackend> Shared<B> {
     fn wake(&self, st: &mut State) {
         st.wake_pending = true;
         self.wake.notify_all();
+    }
+
+    fn should_pause_for_standby(st: &State) -> bool {
+        !st.presence.display_on()
+            && !(st.engine.config().away_boost_enabled
+                && st.presence.lid_open()
+                && st.last_os.ac_online)
+    }
+
+    fn enter_standby_locked(&self, st: &mut State) {
+        let os = st.sensors.sample();
+        st.last_os = os;
+        st.presence.set_ac_online(os.ac_online);
+        if !Self::should_pause_for_standby(st) {
+            return;
+        }
+        let shift = if os.ac_online {
+            ShiftMode::Silent
+        } else {
+            ShiftMode::MaxBattery
+        };
+        if let Err(e) = self.controller.set_cooler_boost(false) {
+            warn!("standby handover: failed to disable cooler boost: {e}");
+        }
+        if let Err(e) = self.controller.set_shift_mode(shift) {
+            warn!("standby handover: failed to set shift mode: {e}");
+        }
+        if let Err(e) = self.controller.set_fan_mode(FanMode::Auto) {
+            warn!("standby handover: failed to set FanMode::Auto: {e}");
+        }
+        st.expected = ExpectedState {
+            shift_mode: Some(shift),
+            fan_mode: Some(FanMode::Auto),
+            cooler_boost: Some(false),
+            fan_curve: None,
+        };
+        st.in_standby = true;
+        info!(
+            ?shift,
+            ac_online = os.ac_online,
+            "entering standby (display off): handed fan to EC Auto and paused polling"
+        );
     }
 
     /// One policy step: sample, decide, write what changed (or drifted),
@@ -475,6 +519,10 @@ impl<B: EcBackend> Shared<B> {
                 if st.wake_pending {
                     break;
                 }
+                if st.in_standby {
+                    st = self.wake.wait(st).unwrap_or_else(|p| p.into_inner());
+                    continue;
+                }
                 let now = Instant::now();
                 if now >= next {
                     break;
@@ -486,8 +534,35 @@ impl<B: EcBackend> Shared<B> {
                     .0;
             }
             st.wake_pending = false;
-            if let Err(e) = self.tick_locked(&mut st) {
-                warn!("policy tick failed: {e}");
+            if Self::should_pause_for_standby(&st) {
+                if !st.in_standby {
+                    self.enter_standby_locked(&mut st);
+                } else {
+                    let os = st.sensors.sample();
+                    st.last_os = os;
+                    st.presence.set_ac_online(os.ac_online);
+                    let shift = if os.ac_online {
+                        ShiftMode::Silent
+                    } else {
+                        ShiftMode::MaxBattery
+                    };
+                    if st.expected.shift_mode != Some(shift) {
+                        if let Err(e) = self.controller.set_shift_mode(shift) {
+                            warn!("standby power update: failed to set shift mode: {e}");
+                        } else {
+                            st.expected.shift_mode = Some(shift);
+                        }
+                    }
+                }
+            } else {
+                if st.in_standby {
+                    st.in_standby = false;
+                    st.force_reapply = true;
+                    info!("exiting standby: resuming active policy loop");
+                }
+                if let Err(e) = self.tick_locked(&mut st) {
+                    warn!("policy tick failed: {e}");
+                }
             }
             drop(st);
             next = Instant::now() + self.tick_interval;
@@ -552,6 +627,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                     cooler_boost: Some(false),
                     fan_curve: Some(config.safe_fallback_curve),
                 },
+                in_standby: false,
                 force_reapply: false,
                 wake_pending: false,
                 shutdown: false,
@@ -854,5 +930,41 @@ mod tests {
         assert!(log.iter().any(|&(r, v)| r == b.fan_mode_reg && v == b.fan_modes.advanced));
         assert!(log.iter().any(|&(r, _)| r == b.shift_mode_reg));
         assert!(log.iter().any(|&(r, _)| r == b.cooler_boost_reg));
+    }
+
+    #[test]
+    fn standby_pauses_polling_and_hands_fan_to_ec_auto() {
+        let mock = seeded_mock_backend();
+        let opts = RuntimeOptions {
+            pipe_name: format!(r"\\.\pipe\msi-oxide-ec-test-standby-{}", std::process::id()),
+            config_path: temp_config("standby"),
+            tick_interval: Duration::from_millis(20),
+            controller_config: ControllerConfig::IMMEDIATE,
+        };
+        let rt = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts).unwrap();
+        // Wait for at least one active tick to set Advanced mode.
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Advanced);
+
+        // Display turns off -> daemon hands fan to EC Auto and pauses polling.
+        rt.notify(PresenceEvent::DisplayOn(false));
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Auto);
+        assert_eq!(rt.controller().read_shift_mode().unwrap(), ShiftMode::Silent);
+        assert!(!rt.controller().read_cooler_boost().unwrap());
+
+        // Verify no EC writes happen while asleep over multiple tick intervals.
+        rt.controller().backend().clear_write_log();
+        std::thread::sleep(Duration::from_millis(120));
+        assert!(
+            rt.controller().backend().write_log().is_empty(),
+            "expected zero EC writes during standby, got {:?}",
+            rt.controller().backend().write_log()
+        );
+
+        // Display turns back on -> daemon exits standby and re-applies Advanced curve.
+        rt.notify(PresenceEvent::DisplayOn(true));
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Advanced);
     }
 }
