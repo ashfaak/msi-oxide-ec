@@ -23,6 +23,7 @@ Tested on an **MSI Prestige 14Evo A11M** (`MS-14C4`, EC firmware `14C4EMS1.116`)
 | [`msi-ec-core`](crates/msi-ec-core) | `EcBackend` trait, COM/WMI `MsiAcpiBackend`, `MockEcBackend`, `EcController`, `DaemonConfig`, and `AutoModeEngine` |
 | [`msi-ec-daemon`](crates/msi-ec-daemon) | `LocalSystem` Windows service, Named Pipe server, Session-0 `GetSystemTimes` / `BatteryStatus` telemetry, and S0ix standby/presence tracking |
 | [`msi-ec-cli`](crates/msi-ec-cli) | Non-admin `msi-ec` CLI (`ping`, `status`, `mode`, `budget`, `boost`, `charge-limit`, `kbd`, `fn-swap`, `reload`, `verify`, `watch`, `hint`) |
+| [`msi-ec-tray`](crates/msi-ec-tray) | Non-admin Windows system tray, 3-tab `egui` dashboard & anchor-curve editor, and user-session `ContextHint` automation ([`docs/tray-gui.md`](docs/tray-gui.md)) |
 
 ## How Auto-Mode works
 
@@ -82,5 +83,5 @@ A **Command Palette** extension (`Win + Alt + Space` → `Oxide`, exposing `Oxid
 
 See [`docs/roadmap.md`](docs/roadmap.md) for the full plan. Next up:
 
-- Native Rust tray/GUI curve editor, `ContextHint` app/mic rules, and optional `OsPowerHint` (`PERFEPP`) actuator
+- Native Rust tray/GUI curve editor and `ContextHint` app/mic/quiet-hours rules are implemented in [`msi-ec-tray`](crates/msi-ec-tray) ([`docs/tray-gui.md`](docs/tray-gui.md)); optional `OsPowerHint` (`PERFEPP`) actuator remains on the roadmap
 - `msi-ec doctor` diagnostics, CSV/JSONL telemetry recording, and `winget` / installer packaging

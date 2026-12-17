@@ -5,6 +5,7 @@ members = [
     "crates/msi-ec-core",
     "crates/msi-ec-daemon",
     "crates/msi-ec-cli",
+    "crates/msi-ec-tray",
 ]
 
 [workspace.package]

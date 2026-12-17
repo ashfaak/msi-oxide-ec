@@ -49,12 +49,12 @@
 - **PowerToys Integration** *(Phase 7 — see [`docs/powertoys.md`](powertoys.md))*:
   - [x] **Keyboard Manager hotkeys:** Bind shortcuts directly to zero-admin `msi-ec` commands (`mode`, `budget`, `boost`, `charge-limit`).
   - [x] **Command Palette (`CmdPal`) extension:** Thin C# WinRT extension ([`extensions/powertoys-cmdpal/`](../extensions/powertoys-cmdpal/)) speaking `docs/ipc-protocol.md` over `\\.\pipe\msi-oxide-ec`.
-- **Native Rust Tray & GUI:**
-  - Lightweight system tray + live telemetry/anchor curve editor (`egui` or `iced`) backed by `msi-ec-protocol`.
-- **User-Session `ContextHint` Agent & Rules:**
-  - **Mic-in-use detection:** Automatically switch to `quiet` budget during video calls or recordings.
-  - **Foreground app / fullscreen rules:** Automatically raise budget to `uncapped` for games, builds, or renders.
-  - **Dock / external monitor & schedule rules:** Quiet hours at night, or scheduled morning top-up to `100%` before commute.
+- **Native Rust Tray & GUI** *(Phase 9 — see [`docs/tray-gui.md`](tray-gui.md))*:
+  - [x] Lightweight system tray + live telemetry/anchor curve editor (`eframe`/`egui`) backed by `msi-ec-protocol`.
+- **User-Session `ContextHint` Agent & Rules** *(Phase 9 — see [`docs/tray-gui.md`](tray-gui.md))*:
+  - [x] **Mic-in-use detection:** Automatically switch to `quiet` budget during video calls or recordings (`IAudioSessionManager2`).
+  - [x] **Foreground app rules:** Automatically switch to `quiet` or `uncapped` budget for configured `.exe` names.
+  - [x] **Quiet hours schedule:** Automatically prefer `quiet` budget during configured local hours.
 - **Optional OS-Level Actuators:**
   - `OsPowerHint` (`PERFEPP` / `PERFBOOSTMODE` via `PowerWriteACValueIndex`).
   - AC/battery display refresh-rate switching (`ChangeDisplaySettingsEx`).
