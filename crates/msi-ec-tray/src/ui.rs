@@ -244,6 +244,7 @@ pub struct TrayApp {
     rules_feedback: Option<String>,
     charge_limit_input: u8,
     override_choice: OverrideChoice,
+    start_at_login: bool,
     hide_after_first_frame: bool,
     frames_rendered: u32,
 }
@@ -287,8 +288,24 @@ impl TrayApp {
             rules_feedback: None,
             charge_limit_input: 80,
             override_choice: OverrideChoice::Indefinite,
+            start_at_login: crate::startup::is_startup_enabled(),
             hide_after_first_frame: start_minimized,
             frames_rendered: 0,
+        }
+    }
+
+    fn handle_startup_toggle(&mut self, ui: &mut egui::Ui, label: &str) {
+        if ui.checkbox(&mut self.start_at_login, label).changed() {
+            match crate::startup::set_startup_enabled(self.start_at_login) {
+                Ok(msg) => {
+                    self.shared.lock().unwrap().last_action_msg = Some(msg);
+                }
+                Err(e) => {
+                    self.start_at_login = !self.start_at_login;
+                    self.shared.lock().unwrap().last_action_msg =
+                        Some(format!("Startup setting failed: {e}"));
+                }
+            }
         }
     }
 
@@ -700,6 +717,8 @@ impl TrayApp {
                         "Set Charge Limit",
                     );
                 }
+                ui.add_space(12.0);
+                self.handle_startup_toggle(ui, "Start with Windows");
             });
         });
     }
@@ -857,6 +876,14 @@ impl TrayApp {
     }
 
     fn draw_automation(&mut self, ui: &mut egui::Ui) {
+        card_frame().show(ui, |ui| {
+            ui.label(egui::RichText::new("Windows Startup").size(14.0).strong());
+            ui.add_space(4.0);
+            self.handle_startup_toggle(ui, "Start Oxide EC with Windows (minimized to tray)");
+        });
+
+        ui.add_space(10.0);
+
         let (session, hint) = {
             let g = self.shared.lock().unwrap();
             (g.last_session.clone(), g.last_hint.clone())

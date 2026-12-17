@@ -7,6 +7,7 @@ mod icon;
 mod pipe_client;
 mod rules;
 mod sensors;
+mod startup;
 mod ui;
 
 use std::process::ExitCode;
