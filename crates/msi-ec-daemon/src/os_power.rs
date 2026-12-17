@@ -13,6 +13,9 @@ pub const SETTING_PERFBOOSTMODE_U128: u128 = 0xbe337238_0d82_4146_a960_4f3749d47
 pub trait OsPowerActuator: Send {
     fn apply(&mut self, hint: &OsPowerHint, ac_online: bool) -> Result<(), String>;
     fn restore(&mut self) -> Result<(), String>;
+    /// Reads the active Windows power-scheme `PERFEPP` and `PERFBOOSTMODE`
+    /// indices for `ac_online` (`(None, None)` when unavailable).
+    fn read_current(&self, ac_online: bool) -> (Option<u8>, Option<u8>);
 }
 
 /// No-op actuator for unit tests and non-Windows platforms.
@@ -38,6 +41,16 @@ impl OsPowerActuator for NoopOsPowerActuator {
             self.restore_count += 1;
         }
         Ok(())
+    }
+
+    fn read_current(&self, ac_online: bool) -> (Option<u8>, Option<u8>) {
+        match &self.last_applied {
+            Some((h, ac)) if *ac == ac_online => (
+                h.epp_percent,
+                h.boost_enabled.map(|b| if b { 2 } else { 0 }),
+            ),
+            _ => (None, None),
+        }
     }
 }
 
@@ -262,6 +275,55 @@ impl OsPowerActuator for WindowsOsPowerActuator {
         }
         self.last_applied = None;
         Ok(())
+    }
+
+    fn read_current(&self, ac_online: bool) -> (Option<u8>, Option<u8>) {
+        use windows::core::GUID;
+        use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL, WIN32_ERROR};
+        use windows::Win32::System::Power::{
+            PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
+        };
+
+        let subgroup = GUID::from_u128(SUBGROUP_PROCESSOR_U128);
+        let setting_epp = GUID::from_u128(SETTING_PERFEPP_U128);
+        let setting_boost = GUID::from_u128(SETTING_PERFBOOSTMODE_U128);
+
+        // SAFETY: Win32 PowrProf read queries with stack GUIDs and LocalFree on scheme_ptr.
+        unsafe {
+            let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+            if PowerGetActiveScheme(None, &mut scheme_ptr) != ERROR_SUCCESS || scheme_ptr.is_null()
+            {
+                return (None, None);
+            }
+            let scheme = *scheme_ptr;
+            let _ = LocalFree(Some(HLOCAL(scheme_ptr.cast())));
+
+            let read_idx = |setting: &GUID| -> Option<u8> {
+                let mut val = 0u32;
+                let err = if ac_online {
+                    PowerReadACValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(setting),
+                        &mut val,
+                    )
+                } else {
+                    WIN32_ERROR(PowerReadDCValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(setting),
+                        &mut val,
+                    ))
+                };
+                (err == ERROR_SUCCESS && val <= 255).then_some(val as u8)
+            };
+
+            let epp = read_idx(&setting_epp).map(|v| v.min(100));
+            let boost = read_idx(&setting_boost);
+            (epp, boost)
+        }
     }
 }
 

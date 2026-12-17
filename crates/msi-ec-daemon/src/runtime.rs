@@ -1039,6 +1039,9 @@ impl<B: EcBackend> Shared<B> {
             os.cpu_util_pct,
         )?;
         apply_battery_health(&mut telemetry, os.battery_health);
+        let (epp, boost) = st.os_power.read_current(os.ac_online);
+        telemetry.os_epp_percent = epp;
+        telemetry.os_boost_mode = boost;
         let d = st.last_decision.as_ref();
         Ok(StatusSnapshot {
             telemetry,

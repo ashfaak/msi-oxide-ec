@@ -142,6 +142,8 @@ and older clients ignore them:
 | `battery_full_capacity_mwh`  | `u32` | Current full-charge capacity (mWh)                        |
 | `battery_health_pct`         | `f32` | `100.0 * full / design` (may exceed `100.0` when new)     |
 | `battery_cycle_count`        | `u32` | Charge cycle count (omitted when `0` / unsupported)       |
+| `os_epp_percent`             | `u8`  | Active Windows power-scheme `PERFEPP` (`0..=100`)         |
+| `os_boost_mode`              | `u8`  | Active Windows power-scheme `PERFBOOSTMODE` (`0` = Off, `2` = Aggressive, ...) |
 | `gpu_fan_rpm` | `u16` | single-fan board                                                            |
 
 The GPU temperature comes from the EC only (never NVML), so polling never

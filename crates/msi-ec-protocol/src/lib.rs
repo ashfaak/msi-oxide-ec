@@ -257,6 +257,12 @@ pub struct TelemetrySnapshot {
     /// Charge cycle count; `None` if unknown or not reported by the firmware.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub battery_cycle_count: Option<u32>,
+    /// Active Windows power-scheme `PERFEPP` (0 = max performance .. 100 = max efficiency).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_epp_percent: Option<u8>,
+    /// Active Windows power-scheme `PERFBOOSTMODE` (0 = Disabled, 2 = Aggressive, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_boost_mode: Option<u8>,
 }
 
 /// Full daemon status: telemetry plus policy state.
@@ -569,6 +575,8 @@ mod tests {
             battery_full_capacity_mwh: None,
             battery_health_pct: None,
             battery_cycle_count: None,
+            os_epp_percent: None,
+            os_boost_mode: None,
         }
     }
 
@@ -654,6 +662,8 @@ mod tests {
             battery_full_capacity_mwh: Some(47_840),
             battery_health_pct: Some(92.0),
             battery_cycle_count: Some(143),
+            os_epp_percent: Some(50),
+            os_boost_mode: Some(2),
             ..sample_telemetry()
         };
         let v = serde_json::to_value(&with).unwrap();
@@ -661,6 +671,8 @@ mod tests {
         assert_eq!(v["battery_full_capacity_mwh"], 47_840);
         assert_eq!(v["battery_health_pct"], 92.0);
         assert_eq!(v["battery_cycle_count"], 143);
+        assert_eq!(v["os_epp_percent"], 50);
+        assert_eq!(v["os_boost_mode"], 2);
         roundtrip(&with);
         roundtrip(&StatusSnapshot {
             telemetry: with,

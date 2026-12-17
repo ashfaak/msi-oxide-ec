@@ -318,6 +318,8 @@ mod tests {
                 battery_full_capacity_mwh: None,
                 battery_health_pct: None,
                 battery_cycle_count: None,
+                os_epp_percent: None,
+                os_boost_mode: None,
             },
             auto_mode_enabled: true,
             noise_budget: NoiseBudget::Balanced,

@@ -124,6 +124,31 @@ fn battery_health_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String>
     Some(s)
 }
 
+pub fn boost_mode_name(mode: u8) -> &'static str {
+    match mode {
+        0 => "Disabled",
+        1 => "Enabled",
+        2 => "Aggressive",
+        3 => "Efficient Enabled",
+        4 => "Efficient Aggressive",
+        5 => "Aggressive At Guaranteed",
+        6 => "Efficient Aggressive At Guaranteed",
+        _ => "Custom",
+    }
+}
+
+fn os_power_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
+    match (t.os_epp_percent, t.os_boost_mode) {
+        (Some(epp), Some(boost)) => Some(format!(
+            "EPP {epp}%  |  Boost {} ({boost})",
+            boost_mode_name(boost)
+        )),
+        (Some(epp), None) => Some(format!("EPP {epp}%")),
+        (None, Some(boost)) => Some(format!("Boost {} ({boost})", boost_mode_name(boost))),
+        (None, None) => None,
+    }
+}
+
 fn power_line(s: &StatusSnapshot) -> String {
     let t = &s.telemetry;
     let source = if t.ac_online { "AC" } else { "Battery" };
@@ -206,7 +231,10 @@ pub fn render_status(s: &StatusSnapshot) -> String {
     row(&mut out, "Win/Fn Swap", t.fn_swapped.map_or("n/a", on_off));
     row(&mut out, "Power", power_line(s));
     if let Some(health) = battery_health_line(t) {
-        row(&mut out, "Battery Health", health);
+        row(&mut out, "Batt Health", health);
+    }
+    if let Some(os_pwr) = os_power_line(t) {
+        row(&mut out, "OS Power", os_pwr);
     }
     row(&mut out, "CPU Util", format!("{:.1}%", t.cpu_util_pct));
     row(&mut out, "Presence", presence_name(s.presence));
@@ -381,6 +409,8 @@ mod tests {
                 battery_full_capacity_mwh: None,
                 battery_health_pct: None,
                 battery_cycle_count: None,
+                os_epp_percent: None,
+                os_boost_mode: None,
             },
             auto_mode_enabled: false,
             noise_budget: NoiseBudget::Quiet,
@@ -638,18 +668,21 @@ mod tests {
     #[test]
     fn battery_health_row_only_when_present() {
         let mut s = status();
-        assert!(!render_status(&s).contains("Battery Health"));
+        assert!(!render_status(&s).contains("Batt Health"));
+        assert!(!render_status(&s).contains("OS Power"));
 
         s.telemetry.battery_health_pct = Some(74.4);
         s.telemetry.battery_full_capacity_mwh = Some(38_999);
         s.telemetry.battery_design_capacity_mwh = Some(52_440);
         s.telemetry.battery_cycle_count = Some(142);
+        s.telemetry.os_epp_percent = Some(50);
+        s.telemetry.os_boost_mode = Some(2);
         let out = render_status(&s);
         assert!(
-            out.contains("Battery Health")
-                && out.contains("74.4%")
+            out.contains("Batt Health   74.4%")
                 && out.contains("39.0 / 52.4 Wh")
-                && out.contains("142 cycles"),
+                && out.contains("142 cycles")
+                && out.contains("OS Power      EPP 50%  |  Boost Aggressive (2)"),
             "{out}"
         );
     }

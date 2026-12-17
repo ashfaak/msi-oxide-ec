@@ -1002,7 +1002,7 @@ impl TrayApp {
             card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Battery").size(15.0).strong());
-                    ui.add_space(8.0);
+                    ui.add_space(2.0);
                     let src = if st.telemetry.ac_online {
                         "Plugged in"
                     } else {
@@ -1021,6 +1021,7 @@ impl TrayApp {
                 });
 
                 if let Some(health) = format_battery_health(&st.telemetry) {
+                    ui.add_space(2.0);
                     ui.label(egui::RichText::new(health).size(11.5).color(p.text_muted))
                         .on_hover_text(
                             "Full-charge capacity relative to factory design capacity (queried from Windows battery driver).",
@@ -2367,6 +2368,16 @@ fn draw_cpu_card(ui: &mut egui::Ui, p: &ThemePalette, st: &StatusSnapshot) {
             .size(11.5)
             .color(p.text_muted),
         );
+        if let Some(os_pwr) = format_os_power(&st.telemetry) {
+            ui.label(
+                egui::RichText::new(os_pwr)
+                    .size(11.0)
+                    .color(p.text_muted),
+            )
+            .on_hover_text(
+                "Active Windows power-scheme PERFEPP (0% = max performance, 100% = max efficiency) and PERFBOOSTMODE. Managed automatically only when Settings -> Advanced -> Sync Windows power mode is enabled.",
+            );
+        }
     });
 }
 
@@ -2736,6 +2747,25 @@ fn draw_curve_plot(
     }
 }
 
+fn format_os_power(t: &TelemetrySnapshot) -> Option<String> {
+    let boost_label = |b: u8| match b {
+        0 => "Off",
+        1 => "Enabled",
+        2 => "Aggressive",
+        3 => "Eff. Enabled",
+        4 => "Eff. Aggressive",
+        5 => "Aggr. Guar.",
+        6 => "Eff. Aggr. Guar.",
+        _ => "Custom",
+    };
+    match (t.os_epp_percent, t.os_boost_mode) {
+        (Some(epp), Some(b)) => Some(format!("EPP {epp}% • Boost: {}", boost_label(b))),
+        (Some(epp), None) => Some(format!("EPP {epp}%")),
+        (None, Some(b)) => Some(format!("Boost: {}", boost_label(b))),
+        (None, None) => None,
+    }
+}
+
 fn format_battery_health(t: &TelemetrySnapshot) -> Option<String> {
     let pct = t.battery_health_pct?;
     let mut s = format!("Health {pct:.0}%");
@@ -2785,6 +2815,8 @@ mod tests {
                 battery_full_capacity_mwh: None,
                 battery_health_pct: None,
                 battery_cycle_count: None,
+                os_epp_percent: None,
+                os_boost_mode: None,
             },
             auto_mode_enabled,
             noise_budget,
@@ -3014,6 +3046,14 @@ mod tests {
         assert_eq!(
             format_battery_health(&st.telemetry).as_deref(),
             Some("Health 74% (39.0 / 52.4 Wh, 88 cycles)")
+        );
+
+        assert_eq!(format_os_power(&st.telemetry), None);
+        st.telemetry.os_epp_percent = Some(50);
+        st.telemetry.os_boost_mode = Some(2);
+        assert_eq!(
+            format_os_power(&st.telemetry).as_deref(),
+            Some("EPP 50% • Boost: Aggressive")
         );
     }
 }

@@ -32,7 +32,7 @@ Right-clicking the tray icon shows a live status header (including override end 
 
 1. **Dashboard:**
    - Auto-adapting telemetry row, driven by `get_capabilities` and live telemetry:
-     - **1-fan laptops** (unchanged): 2 cards — **CPU** temp, load, active Performance Mode; **Fan** RPM, duty %, live Auto blend %.
+     - **1-fan laptops** (unchanged): 2 cards — **CPU** temp, load, active Performance Mode, live Windows `EPP` / `Boost`; **Fan** RPM, duty %, live Auto blend %.
      - **2-fan laptops** (`has_gpu_fan`, or any `gpu_*` telemetry field present): 3 cards — **CPU**, **GPU** (dGPU temp as `XX°C`, or a muted `Asleep` while the dGPU sleeps; GPU fan RPM and duty %), and **Fans** (CPU fan RPM, live Auto blend %, CPU duty %). If the GPU fan exists but its curve is not writable (shared-curve board, or the daemon downgraded it after the firmware ignored GPU curve writes), the GPU card shows a subtle note: *GPU curve: read-only on this firmware*.
    - **Thermal & Fan Profile** card with the **4-stop stepped slider** (`Quiet` — `Balanced` — `Uncapped` — **`Auto`**), explainable Auto caption, clock-time override end readout (`back to Auto at HH:MM`), `Hold for:` duration chips (`30 min`, `1 hour`, `Until idle`, `Until I change it` — shown when a manual override is active), crimson **Cooler Boost** toggle pill, and **Performance Mode** buttons (`Battery Saver`, `Silent`, `Balanced`, `Performance`) highlighting the live EC state.
    - **Battery** card showing charge %, AC/battery state, signed wattage, **Battery Health** (`Health XX% (full / design Wh)` + cycles when reported), synced **Charge cap** presets (`60%`, `80%`, `100%`) + custom input, and **One-shot top-up** target (`50–100%`, default `100%`) / **Cancel Top-Up**.
