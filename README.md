@@ -13,7 +13,7 @@ Dual-licensed under MIT or Apache-2.0.
 
 ## Verified hardware
 
-Tested on an **MSI Prestige 14Evo A11M** (`MS-14C4`, EC firmware `14C4EMS1.116`) using [`boards/ms-14c4.toml`](boards/ms-14c4.toml). Other models can be added as TOML board profiles.
+Tested on an **MSI Prestige 14Evo A11M** (`MS-14C4`, EC firmware `14C4EMS1.116`) using [`boards/ms-14c4.toml`](boards/ms-14c4.toml). Other MSI models can be onboarded with `msi-ec-daemon probe` and calibrated with `msi-ec tune` — see [`docs/onboarding.md`](docs/onboarding.md).
 
 ## Workspace layout
 
@@ -68,6 +68,8 @@ msi-ec charge-limit top-up             # Top up to 100% once, then auto-revert t
 msi-ec kbd low                         # Keyboard backlight (off | low | med | high | 0..3)
 msi-ec fn-swap toggle                  # Swap Win/Fn keys (RMW verified 0xE8 bit 4)
 msi-ec reload                          # Hot-reload config.toml without restarting service
+msi-ec probe                           # Print draft board profile TOML for this laptop
+msi-ec tune --sweep                    # Calibrate PWM -> RPM and anchor recommendations
 msi-ec verify                          # Audit all 25 live EC registers against daemon state
 msi-ec watch                           # Live refreshing terminal view
 ```
@@ -80,7 +82,5 @@ A **Command Palette** extension (`Win + Alt + Space` → `Oxide`, exposing `Oxid
 
 See [`docs/roadmap.md`](docs/roadmap.md) for the full plan. Next up:
 
-- `MSI_Event` hotkey listener so physical Fn keys cooperate with the daemon
-- `msi-ec probe` and `msi-ec tune` for onboarding and calibrating other MSI laptop models
 - Native Rust tray/GUI curve editor, `ContextHint` app/mic rules, and optional `OsPowerHint` (`PERFEPP`) actuator
 - `msi-ec doctor` diagnostics, CSV/JSONL telemetry recording, and `winget` / installer packaging

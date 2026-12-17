@@ -135,6 +135,19 @@ pub struct OsPowerHint {
     pub boost_enabled: Option<bool>,
 }
 
+/// Wire form of a 7-point fan curve (mirrors `msi_ec_core::FanCurve`, which
+/// converts to and from it). Plain data: the daemon validates it against the
+/// active board before use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FanCurveSpec {
+    /// Temperatures (°C) at which the fan steps up to the next band.
+    pub up_thresholds: [u8; 6],
+    /// Hysteresis (°C) below each up threshold before stepping back down.
+    pub down_deltas: [u8; 6],
+    /// Fan speed for each of the seven bands (board units).
+    pub speeds: [u8; 7],
+}
+
 /// Evidence for a single register write: what was there, what we wanted,
 /// what we read back, and how many retries it took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -324,6 +337,12 @@ pub enum Request {
     CancelTopUp,
     SetKeyboardBacklight { level: u8 },
     SetFnSwap { swapped: bool },
+    /// Read-only hardware probe of the live EC (never writes).
+    ProbeHardware,
+    /// Temporarily apply `curve` (for calibration). The daemon clamps
+    /// `ttl_secs` to `1..=30`; the preview ends on expiry, at CPU >= 90 °C,
+    /// under Bag Guard, or on `set_auto_mode`, and Auto-Mode resumes.
+    PreviewCurve { curve: FanCurveSpec, ttl_secs: u64 },
 }
 
 /// Daemon -> client message.
@@ -339,6 +358,15 @@ pub enum Response {
     ConfigReloaded {
         #[serde(default)]
         note: Option<String>,
+    },
+    /// Result of `probe_hardware`: a draft `boards/<slug>.toml` and a
+    /// Markdown hardware report.
+    ProbeReport {
+        draft_toml: String,
+        markdown: String,
+        firmware: String,
+        board_id: String,
+        fan_count: u8,
     },
     Error(ProtocolError),
 }
@@ -666,10 +694,77 @@ mod tests {
             Request::CancelTopUp,
             Request::SetKeyboardBacklight { level: 3 },
             Request::SetFnSwap { swapped: true },
+            Request::ProbeHardware,
+            Request::PreviewCurve {
+                curve: sample_curve(),
+                ttl_secs: 10,
+            },
         ];
         for r in &all {
             roundtrip(r);
         }
+    }
+
+    fn sample_curve() -> FanCurveSpec {
+        FanCurveSpec {
+            up_thresholds: [40, 50, 60, 70, 85, 90],
+            down_deltas: [4, 4, 4, 4, 4, 3],
+            speeds: [40, 40, 40, 40, 40, 100, 130],
+        }
+    }
+
+    #[test]
+    fn preview_curve_wire_format() {
+        let r = Request::PreviewCurve {
+            curve: sample_curve(),
+            ttl_secs: 10,
+        };
+        let wire = json!({
+            "type": "preview_curve",
+            "curve": {
+                "up_thresholds": [40, 50, 60, 70, 85, 90],
+                "down_deltas": [4, 4, 4, 4, 4, 3],
+                "speeds": [40, 40, 40, 40, 40, 100, 130]
+            },
+            "ttl_secs": 10
+        });
+        assert_eq!(serde_json::to_value(&r).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Request>(wire).unwrap(), r);
+        // Wrong array lengths / missing fields are rejected.
+        assert!(decode_line::<Request>(
+            r#"{"type":"preview_curve","curve":{"up_thresholds":[1,2,3],"down_deltas":[1,1,1,1,1,1],"speeds":[0,0,0,0,0,0,0]},"ttl_secs":5}"#
+        )
+        .is_err());
+        assert!(decode_line::<Request>(r#"{"type":"preview_curve","ttl_secs":5}"#).is_err());
+    }
+
+    #[test]
+    fn probe_wire_format() {
+        assert_eq!(
+            serde_json::to_value(Request::ProbeHardware).unwrap(),
+            json!({"type": "probe_hardware"})
+        );
+        let r = Response::ProbeReport {
+            draft_toml: "board_id = \"MS-14C4\"\n# \"quoted\" \\ path\n".into(),
+            markdown: "## Hardware report\n\n| a | b |\n".into(),
+            firmware: "14C4EMS1.116".into(),
+            board_id: "MS-14C4".into(),
+            fan_count: 1,
+        };
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({
+                "type": "probe_report",
+                "draft_toml": "board_id = \"MS-14C4\"\n# \"quoted\" \\ path\n",
+                "markdown": "## Hardware report\n\n| a | b |\n",
+                "firmware": "14C4EMS1.116",
+                "board_id": "MS-14C4",
+                "fan_count": 1
+            })
+        );
+        // Multi-line payloads still frame as exactly one line.
+        roundtrip(&r);
+        assert!(decode_line::<Response>("{\"type\":\"probe_report\",\"draft_toml\":\"\"}").is_err());
     }
 
     #[test]
@@ -686,6 +781,13 @@ mod tests {
             },
             Response::error(error_codes::BACKEND, "WMI call failed"),
             Response::error(error_codes::INVALID_CONFIG, "expected `=`"),
+            Response::ProbeReport {
+                draft_toml: "fan_count = 2\n".into(),
+                markdown: String::new(),
+                firmware: "17S1IMS1.10A".into(),
+                board_id: "MS-17S1".into(),
+                fan_count: 2,
+            },
         ];
         for r in &all {
             roundtrip(r);

@@ -4,6 +4,8 @@
 //! * `--console [--mock] [--pipe NAME] [--config PATH]`: run in the foreground
 //!   until Ctrl-C, logging to stderr.
 //! * `install` / `uninstall`: register / remove the `msi-oxide-ec` service.
+//! * `probe [--verify-writes] [--out-toml PATH] [--out-md PATH]`: standalone
+//!   hardware probe for bringing up new boards.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,6 +37,23 @@ enum Command {
     Install,
     /// Stop and delete the msi-oxide-ec Windows Service. Requires elevation.
     Uninstall,
+    /// Probe this laptop's EC and print a Markdown hardware report plus a
+    /// draft board profile. Read-only unless --verify-writes. Requires
+    /// elevation (direct MSI_ACPI access); `msi-ec probe` asks the running
+    /// daemon instead and needs no admin rights.
+    Probe {
+        /// Also run a reversible write test on 0xD2 (Shift) and 0x78 (top
+        /// curve point); the original bytes are always restored. Stop the
+        /// msi-oxide-ec service first so it does not race the test.
+        #[arg(long)]
+        verify_writes: bool,
+        /// Write the draft `boards/<board>.toml` here.
+        #[arg(long, value_name = "PATH")]
+        out_toml: Option<PathBuf>,
+        /// Write the Markdown hardware report here.
+        #[arg(long, value_name = "PATH")]
+        out_md: Option<PathBuf>,
+    },
 }
 
 fn main() -> ExitCode {
@@ -47,10 +66,10 @@ mod imp {
     use std::sync::mpsc;
     use std::sync::OnceLock;
 
-    use msi_ec_core::{ControllerConfig, EcBackend, MsiAcpiBackend};
-    use msi_ec_daemon::runtime::{seeded_mock_backend, DaemonRuntime, RuntimeOptions};
+    use msi_ec_core::{run_probe_readonly, run_probe_with_write_check, ControllerConfig, EcBackend, MsiAcpiBackend};
+    use msi_ec_daemon::runtime::{self, seeded_mock_backend, DaemonRuntime, RuntimeOptions};
     use msi_ec_daemon::telemetry::{NativeSensors, OsSensors};
-    use msi_ec_daemon::{logging, service};
+    use msi_ec_daemon::{logging, service, smbios};
     use tracing::{error, info};
     use windows::core::BOOL;
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
@@ -79,6 +98,14 @@ mod imp {
             Some(Command::Uninstall) => {
                 logging::init_console_logging();
                 report(service::uninstall().map_err(|e| e.to_string()))
+            }
+            Some(Command::Probe {
+                verify_writes,
+                out_toml,
+                out_md,
+            }) => {
+                logging::init_console_logging();
+                report(probe(verify_writes, out_toml, out_md))
             }
             None if cli.console => console(cli),
             None => match service::run_dispatcher() {
@@ -111,6 +138,41 @@ mod imp {
         }
     }
 
+    fn probe(verify_writes: bool, out_toml: Option<PathBuf>, out_md: Option<PathBuf>) -> Result<(), String> {
+        let backend = MsiAcpiBackend::connect()
+            .map_err(|e| format!("cannot open MSI_ACPI backend: {e} (run from an elevated prompt)"))?;
+        let smbios = smbios::read_smbios();
+        let report = if verify_writes {
+            info!("probe: read + reversible write test on 0xD2 / 0x78");
+            run_probe_with_write_check(&backend, smbios)
+        } else {
+            run_probe_readonly(&backend, smbios)
+        }
+        .map_err(|e| format!("probe failed: {e}"))?;
+        let draft = report.to_draft_toml();
+        let markdown = report.to_markdown_report();
+        if let Some(p) = &out_toml {
+            std::fs::write(p, &draft).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+            info!("draft board profile written to {}", p.display());
+        }
+        if let Some(p) = &out_md {
+            std::fs::write(p, &markdown).map_err(|e| format!("cannot write {}: {e}", p.display()))?;
+            info!("Markdown report written to {}", p.display());
+        }
+        print!("{markdown}");
+        if out_toml.is_none() {
+            info!(
+                "save the draft with --out-toml boards\\{}.toml, or drop it into {} to test it",
+                report.slug(),
+                runtime::default_boards_dir().display()
+            );
+        }
+        if report.write_checks.iter().any(|c| !c.restored()) {
+            return Err("a probe register did not read back its original value after restore".into());
+        }
+        Ok(())
+    }
+
     fn console(cli: Cli) -> ExitCode {
         logging::init_console_logging();
         let mut opts = RuntimeOptions::default();
@@ -123,6 +185,8 @@ mod imp {
         if cli.mock {
             info!("console mode with MOCK EC backend");
             opts.controller_config = ControllerConfig::IMMEDIATE;
+            // Real hotkeys must not be "adopted" into a fake EC.
+            opts.watch_msi_events = false;
             serve(seeded_mock_backend(), Box::new(NativeSensors::new(false)), opts)
         } else {
             match MsiAcpiBackend::connect() {

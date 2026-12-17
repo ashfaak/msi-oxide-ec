@@ -12,6 +12,7 @@ name = "msi-ec"
 path = "src/main.rs"
 
 [dependencies]
+msi-ec-core.workspace = true
 msi-ec-protocol.workspace = true
 serde_json.workspace = true
 clap.workspace = true
@@ -20,5 +21,4 @@ clap.workspace = true
 windows.workspace = true
 
 [dev-dependencies]
-msi-ec-core.workspace = true
 msi-ec-daemon.workspace = true

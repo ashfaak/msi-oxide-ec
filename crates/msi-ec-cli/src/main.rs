@@ -7,8 +7,10 @@
 mod client;
 mod duration;
 mod format;
+mod tune;
 
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -104,6 +106,31 @@ enum Command {
     },
     /// Re-read the EC and compare every managed register with the expected value.
     Verify,
+    /// Read-only hardware probe: print a draft board profile (TOML) for this
+    /// laptop, or a Markdown hardware report for a GitHub PR.
+    Probe {
+        /// Write the draft `boards/<board>.toml` here.
+        #[arg(long, value_name = "PATH")]
+        out_toml: Option<PathBuf>,
+        /// Write the Markdown hardware report here.
+        #[arg(long, value_name = "PATH")]
+        out_md: Option<PathBuf>,
+        /// Print the Markdown report instead of the draft TOML.
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Sample idle temps (and optionally sweep fan duty) to calibrate config.toml.
+    Tune {
+        /// Run a safe 4-step fan sweep (25%, 40%, 55%, 70%) to measure PWM -> RPM.
+        #[arg(long)]
+        sweep: bool,
+        /// Sample once without writing any test curves to the EC.
+        #[arg(long)]
+        dry_run: bool,
+        /// Write the recommended config.toml snippet to this file.
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+    },
     /// Refresh the status dashboard until Ctrl-C.
     Watch {
         /// Refresh interval (e.g. 2, 5s, 1m).
@@ -256,11 +283,36 @@ enum Plan {
     /// `fn-swap toggle`: read status, then send the opposite state.
     ToggleFnSwap,
     Watch { interval: Duration },
+    /// `probe`: `probe_hardware`, then save / print the results.
+    Probe {
+        out_toml: Option<PathBuf>,
+        out_md: Option<PathBuf>,
+        markdown: bool,
+    },
+    Tune(tune::TuneArgs),
 }
 
 fn plan(cmd: &Command) -> Result<Plan, String> {
     let single = |request: Request, label: String| Ok(Plan::Single { request, label });
     match *cmd {
+        Command::Probe {
+            ref out_toml,
+            ref out_md,
+            markdown,
+        } => Ok(Plan::Probe {
+            out_toml: out_toml.clone(),
+            out_md: out_md.clone(),
+            markdown,
+        }),
+        Command::Tune {
+            sweep,
+            dry_run,
+            ref out,
+        } => Ok(Plan::Tune(tune::TuneArgs {
+            sweep,
+            dry_run,
+            out: out.clone(),
+        })),
         Command::Ping => single(Request::Ping, "ping".into()),
         Command::Status => single(Request::GetStatus, "status".into()),
         Command::Verify => single(Request::VerifyState, "verify".into()),
@@ -408,6 +460,7 @@ fn report(
             | (Request::VerifyState, Response::Verified(_))
             | (Request::PushContextHint(_), Response::HintAccepted)
             | (Request::ReloadConfig, Response::ConfigReloaded { .. })
+            | (Request::ProbeHardware, Response::ProbeReport { .. })
             | (
                 Request::SetAutoMode
                     | Request::SetShiftMode { .. }
@@ -460,6 +513,9 @@ fn report(
                     None => format!("{label}\n"),
                 });
             }
+            Response::ProbeReport { draft_toml, .. } => {
+                emit(draft_toml);
+            }
             Response::Error(e) => eprintln!("error: {} [{}]", e.message, e.code),
         }
     }
@@ -469,6 +525,61 @@ fn report(
     } else {
         0
     }
+}
+
+/// Saves and renders a `probe_hardware` response. Non-probe responses
+/// (errors) go through [`report`].
+fn probe_output(
+    out: &mut dyn Write,
+    json: bool,
+    markdown_only: bool,
+    out_toml: Option<&Path>,
+    out_md: Option<&Path>,
+    pipe: &str,
+    resp: &Response,
+) -> u8 {
+    let Response::ProbeReport {
+        draft_toml,
+        markdown,
+        firmware,
+        board_id,
+        fan_count,
+    } = resp
+    else {
+        return report(out, json, &Request::ProbeHardware, "probe", pipe, resp);
+    };
+    let mut code = 0;
+    let mut saved = Vec::new();
+    for (path, text, what) in [
+        (out_toml, draft_toml, "draft board profile"),
+        (out_md, markdown, "Markdown report"),
+    ] {
+        let Some(path) = path else { continue };
+        match std::fs::write(path, text) {
+            Ok(()) => saved.push(format!("{what} written to {}\n", path.display())),
+            Err(e) => {
+                eprintln!("error: cannot write {what} to {}: {e}", path.display());
+                code = EXIT_FAILURE;
+            }
+        }
+    }
+    if json {
+        emit_to(out, &json_line(resp));
+        return code;
+    }
+    let plural = if *fan_count == 1 { "" } else { "s" };
+    let mut text = format!("Probed {board_id} (EC firmware {firmware}, {fan_count} fan{plural}); nothing was written to the EC.\n");
+    for s in &saved {
+        text.push_str(s);
+    }
+    if markdown_only {
+        text = markdown.clone();
+    } else if out_toml.is_none() {
+        text.push('\n');
+        text.push_str(draft_toml);
+    }
+    emit_to(out, &text);
+    code
 }
 
 fn report_client_error(out: &mut dyn Write, json: bool, e: &ClientError) -> u8 {
@@ -493,6 +604,15 @@ fn run(cli: &Cli, plan: Plan) -> u8 {
     let (json, pipe) = (cli.json, cli.pipe.as_str());
     match plan {
         Plan::Watch { interval } => watch(cli, interval),
+        Plan::Probe {
+            out_toml,
+            out_md,
+            markdown,
+        } => match connect(pipe).and_then(|mut c| c.call(&Request::ProbeHardware)) {
+            Ok(resp) => probe_output(stdout, json, markdown, out_toml.as_deref(), out_md.as_deref(), pipe, &resp),
+            Err(e) => report_client_error(stdout, json, &e),
+        },
+        Plan::Tune(args) => tune::run_tune(stdout, json, pipe, &args),
         Plan::Single { request, label } => {
             match connect(pipe).and_then(|mut c| c.call(&request)) {
                 Ok(resp) => report(stdout, json, &request, &label, pipe, &resp),
@@ -877,6 +997,56 @@ mod tests {
         ] {
             assert_eq!(run(false, &req, empty.clone()).0, 0, "{req:?}");
         }
+    }
+
+    #[test]
+    fn probe_plan_and_output() {
+        assert_eq!(
+            plan_of(&["probe"]),
+            Plan::Probe { out_toml: None, out_md: None, markdown: false }
+        );
+        assert_eq!(
+            plan_of(&["probe", "--out-toml", "a.toml", "--out-md", "r.md", "--markdown"]),
+            Plan::Probe {
+                out_toml: Some("a.toml".into()),
+                out_md: Some("r.md".into()),
+                markdown: true
+            }
+        );
+        let resp = Response::ProbeReport {
+            draft_toml: "board_id = \"MS-14C4\"\n".into(),
+            markdown: "## Hardware report\n".into(),
+            firmware: "14C4EMS1.116".into(),
+            board_id: "MS-14C4".into(),
+            fan_count: 1,
+        };
+        let run = |json: bool, md: bool, t: Option<&Path>, m: Option<&Path>, resp: &Response| {
+            let mut out = Vec::new();
+            let code = probe_output(&mut out, json, md, t, m, PIPE_NAME, resp);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let (code, text) = run(false, false, None, None, &resp);
+        assert_eq!(code, 0);
+        assert!(text.starts_with("Probed MS-14C4 (EC firmware 14C4EMS1.116, 1 fan)"), "{text}");
+        assert!(text.ends_with("board_id = \"MS-14C4\"\n"));
+        assert_eq!(run(false, true, None, None, &resp).1, "## Hardware report\n");
+        let (_, j) = run(true, false, None, None, &resp);
+        assert_eq!(msi_ec_protocol::decode_line::<Response>(&j).unwrap(), resp);
+
+        let dir = std::env::temp_dir().join(format!("msi-ec-cli-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (t, m) = (dir.join("ms-14c4.toml"), dir.join("report.md"));
+        let (code, text) = run(false, false, Some(&t), Some(&m), &resp);
+        assert_eq!(code, 0);
+        assert!(text.contains("draft board profile written to") && !text.contains("board_id ="), "{text}");
+        assert_eq!(std::fs::read_to_string(&t).unwrap(), "board_id = \"MS-14C4\"\n");
+        assert_eq!(std::fs::read_to_string(&m).unwrap(), "## Hardware report\n");
+        // Unwritable path: still prints, exits 1.
+        let bad = dir.join("missing-dir").join("x.toml");
+        assert_eq!(run(false, false, Some(&bad), None, &resp).0, EXIT_FAILURE);
+        let _ = std::fs::remove_dir_all(&dir);
+        // Daemon errors map like every other command.
+        assert_eq!(run(false, false, None, None, &Response::error("backend", "x")).0, EXIT_FAILURE);
     }
 
     #[test]

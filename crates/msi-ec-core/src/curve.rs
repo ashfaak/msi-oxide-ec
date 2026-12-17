@@ -79,22 +79,50 @@ impl FanCurve {
     /// In [`DownThresholdMode::Absolute`] the down register receives
     /// `up - delta` (saturating at 0).
     pub fn encode_for_board(&self, board: &BoardProfile) -> Vec<(u8, u8)> {
+        self.encode_with(
+            &board.up_threshold_regs,
+            &board.down_threshold_regs,
+            &board.curve_speed_regs,
+            board.down_threshold_mode,
+        )
+    }
+
+    /// Like [`Self::encode_for_board`] but for the board's second (GPU) fan
+    /// bank. `None` on single-fan boards.
+    pub fn encode_for_gpu_fan(&self, board: &BoardProfile) -> Option<Vec<(u8, u8)>> {
+        board.gpu_fan.as_ref().map(|g| {
+            self.encode_with(
+                &g.up_threshold_regs,
+                &g.down_threshold_regs,
+                &g.curve_speed_regs,
+                board.down_threshold_mode,
+            )
+        })
+    }
+
+    /// Encodes against an explicit register bank.
+    pub fn encode_with(
+        &self,
+        up_regs: &[u8; 6],
+        down_regs: &[u8; 6],
+        speed_regs: &[u8; 7],
+        mode: DownThresholdMode,
+    ) -> Vec<(u8, u8)> {
         let mut out = Vec::with_capacity(19);
-        out.extend(board.up_threshold_regs.iter().copied().zip(self.up_thresholds));
+        out.extend(up_regs.iter().copied().zip(self.up_thresholds));
         out.extend(
-            board
-                .down_threshold_regs
+            down_regs
                 .iter()
                 .zip(self.down_deltas.iter().zip(&self.up_thresholds))
                 .map(|(&reg, (&d, &up))| {
-                    let v = match board.down_threshold_mode {
+                    let v = match mode {
                         DownThresholdMode::Offset => d,
                         DownThresholdMode::Absolute => up.saturating_sub(d),
                     };
                     (reg, v)
                 }),
         );
-        out.extend(board.curve_speed_regs.iter().copied().zip(self.speeds));
+        out.extend(speed_regs.iter().copied().zip(self.speeds));
         out
     }
 
@@ -140,9 +168,39 @@ impl FanCurve {
     }
 }
 
+impl From<FanCurve> for msi_ec_protocol::FanCurveSpec {
+    fn from(c: FanCurve) -> Self {
+        Self {
+            up_thresholds: c.up_thresholds,
+            down_deltas: c.down_deltas,
+            speeds: c.speeds,
+        }
+    }
+}
+
+/// Structural conversion only: call [`FanCurve::validate_for_board`] before
+/// writing a curve that arrived over IPC.
+impl From<msi_ec_protocol::FanCurveSpec> for FanCurve {
+    fn from(s: msi_ec_protocol::FanCurveSpec) -> Self {
+        Self {
+            up_thresholds: s.up_thresholds,
+            down_deltas: s.down_deltas,
+            speeds: s.speeds,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_spec_roundtrip() {
+        let c = sample();
+        let spec: msi_ec_protocol::FanCurveSpec = c.into();
+        assert_eq!(spec.speeds, c.speeds);
+        assert_eq!(FanCurve::from(spec), c);
+    }
 
     fn sample() -> FanCurve {
         FanCurve {

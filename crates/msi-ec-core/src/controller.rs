@@ -60,6 +60,14 @@ pub struct ExpectedState {
     pub fn_swapped: Option<bool>,
 }
 
+/// Live sensors of the second (GPU) fan bank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GpuFanTelemetry {
+    pub temp_c: u8,
+    pub fan_pct: u8,
+    pub fan_rpm: u16,
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     last_write: Option<Instant>,
@@ -449,6 +457,47 @@ impl<B: EcBackend> EcController<B> {
         let mut st = self.lock();
         let mut ops = Vec::with_capacity(pairs.len() + 1);
 
+        let mode_reg = self.board.fan_mode_reg;
+        let advanced = self.board.fan_modes.encode(FanMode::Advanced);
+        let current_mode = self.backend.read_byte(mode_reg)?;
+        if current_mode != advanced {
+            ops.push(self.write_confirm_locked(&mut st, mode_reg, current_mode, advanced)?);
+        }
+        for (reg, val) in pairs {
+            ops.push(self.write_verified_locked(&mut st, reg, val)?);
+        }
+        Ok(VerificationReceipt::from_operations(ops))
+    }
+
+    // -- second (GPU) fan --------------------------------------------------------
+
+    /// Live GPU-fan sensors; [`EcError::Unsupported`] on single-fan boards.
+    pub fn read_gpu_fan_telemetry(&self) -> Result<GpuFanTelemetry> {
+        let g = self.board.gpu_fan.ok_or(EcError::Unsupported("second (GPU) fan"))?;
+        let _g = self.lock();
+        let temp_c = self.backend.read_byte(g.temp_reg)?;
+        let fan_pct = self.backend.read_byte(g.fan_pct_reg)?;
+        let hi = self.backend.read_byte(g.rpm_high_reg)?;
+        let lo = self.backend.read_byte(g.rpm_low_reg)?;
+        Ok(GpuFanTelemetry {
+            temp_c,
+            fan_pct,
+            fan_rpm: Self::rpm_from_raw(g.rpm_multiplier, u16::from_be_bytes([hi, lo])),
+        })
+    }
+
+    /// Validates `curve` against the GPU fan's speed limits, switches the fan
+    /// to [`FanMode::Advanced`] if needed (the mode register is shared), then
+    /// writes and verifies all 19 GPU curve registers.
+    /// [`EcError::Unsupported`] on single-fan boards; nothing is written.
+    pub fn apply_gpu_fan_curve(&self, curve: &FanCurve) -> Result<VerificationReceipt> {
+        let g = self.board.gpu_fan.ok_or(EcError::Unsupported("second (GPU) fan"))?;
+        curve.validate(g.min_speed, g.max_speed)?;
+        let pairs = curve
+            .encode_for_gpu_fan(&self.board)
+            .ok_or(EcError::Unsupported("second (GPU) fan"))?;
+        let mut st = self.lock();
+        let mut ops = Vec::with_capacity(pairs.len() + 1);
         let mode_reg = self.board.fan_mode_reg;
         let advanced = self.board.fan_modes.encode(FanMode::Advanced);
         let current_mode = self.backend.read_byte(mode_reg)?;
@@ -1007,6 +1056,44 @@ mod tests {
             h.join().unwrap();
         }
         assert_eq!(mock.peek(0x50), 0xFF);
+    }
+
+    #[test]
+    fn gpu_fan_unsupported_on_single_fan_board() {
+        let c = ctl();
+        assert!(matches!(c.read_gpu_fan_telemetry(), Err(EcError::Unsupported(_))));
+        assert!(matches!(c.apply_gpu_fan_curve(&curve()), Err(EcError::Unsupported(_))));
+        assert!(c.backend().write_log().is_empty());
+    }
+
+    #[test]
+    fn gpu_fan_telemetry_and_curve_on_dual_fan_board() {
+        let mut board = BoardProfile::from_toml_str(&crate::board::tests::dual_fan_toml()).unwrap();
+        board.down_threshold_mode = crate::board::DownThresholdMode::Absolute;
+        let g = board.gpu_fan.unwrap();
+        let mock = MockEcBackend::default();
+        mock.poke(board.fan_mode_reg, board.fan_modes.auto);
+        mock.poke(g.temp_reg, 71);
+        mock.poke(g.fan_pct_reg, 55);
+        mock.poke(g.rpm_high_reg, 0x00);
+        mock.poke(g.rpm_low_reg, 0x96);
+        let c = EcController::with_config(mock, board.clone(), ControllerConfig::IMMEDIATE);
+        assert_eq!(
+            c.read_gpu_fan_telemetry().unwrap(),
+            GpuFanTelemetry { temp_c: 71, fan_pct: 55, fan_rpm: 3186 }
+        );
+        let r = c.apply_gpu_fan_curve(&curve()).unwrap();
+        assert!(r.verified);
+        assert_eq!(r.operations.len(), 20, "mode switch + 19 GPU regs");
+        assert_eq!(c.read_fan_mode().unwrap(), FanMode::Advanced);
+        // Absolute mode: down register holds up - delta.
+        assert_eq!(c.backend().peek(g.down_threshold_regs[0]), 50 - 4);
+        assert_eq!(c.backend().peek(g.curve_speed_regs[6]), 150);
+        // The CPU curve block was not touched.
+        assert!(c.backend().write_log().iter().all(|(r, _)| !board.curve_regs().any(|x| x == *r)));
+        let mut bad = curve();
+        bad.speeds[6] = 151;
+        assert!(matches!(c.apply_gpu_fan_curve(&bad), Err(EcError::InvalidCurve(_))));
     }
 
     #[test]

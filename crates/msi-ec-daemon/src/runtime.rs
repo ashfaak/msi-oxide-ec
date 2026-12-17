@@ -21,11 +21,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use msi_ec_core::{
-    AutoModeEngine, BoardProfile, ControllerConfig, DaemonConfig, EcBackend, EcController, EcError,
-    ExpectedState, MockEcBackend, PolicyDecision, SystemSignals,
+    run_probe_readonly, AutoModeEngine, BoardProfile, BoardRegistry, ControllerConfig, DaemonConfig,
+    EcBackend, EcController, EcError, ExpectedState, FanCurve, MockEcBackend, PolicyDecision,
+    SmbiosInfo, SystemSignals,
 };
 use msi_ec_protocol::{
-    error_codes, FanMode, NoiseBudget, OverrideDuration, OverrideSpec, PresenceState,
+    error_codes, FanCurveSpec, FanMode, NoiseBudget, OverrideDuration, OverrideSpec, PresenceState,
     RegisterVerification, Request, Response, ShiftMode, StatusSnapshot, VerificationReceipt,
     PIPE_NAME,
 };
@@ -34,6 +35,7 @@ use tracing::{debug, error, info, warn};
 use crate::pipe::{PipeServer, RequestHandler};
 use crate::presence::PresenceTracker;
 use crate::telemetry::{OsSample, OsSensors};
+use crate::wmi_events::MsiEventWatcher;
 
 /// Default policy tick interval.
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(2);
@@ -45,6 +47,10 @@ pub const DEFAULT_COOLER_BOOST_DURATION: OverrideDuration = OverrideDuration::Fo
 /// Top-up revert target when neither the request, the EC (already at 100%),
 /// nor `default_charge_limit_pct` supplies one.
 pub const DEFAULT_TOP_UP_REVERT_PCT: u8 = 60;
+/// Maximum TTL (seconds) allowed for `Request::PreviewCurve`.
+pub const PREVIEW_MAX_TTL_SECS: u64 = 30;
+/// CPU temperature (°C) at or above which `PreviewCurve` is refused / aborted.
+pub const PREVIEW_ABORT_TEMP_C: u8 = 90;
 
 /// Errors that stop the daemon from starting.
 #[derive(Debug, thiserror::Error)]
@@ -77,6 +83,38 @@ pub fn default_config_path() -> PathBuf {
 /// `%ProgramData%\msi-oxide-ec\logs`.
 pub fn default_log_dir() -> PathBuf {
     data_dir().join("logs")
+}
+
+/// `%ProgramData%\msi-oxide-ec\boards`: user board profiles (`*.toml`),
+/// searched before the embedded ones.
+pub fn default_boards_dir() -> PathBuf {
+    data_dir().join("boards")
+}
+
+/// Loads the [`BoardRegistry`] (logging skipped files) and picks the profile
+/// matching `fw`, or fails with [`EcError::FirmwareMismatch`].
+pub fn resolve_board(boards_dir: Option<&Path>, fw: &str) -> Result<BoardProfile, EcError> {
+    let registry = BoardRegistry::load(boards_dir);
+    for (path, e) in registry.load_errors() {
+        warn!(path = %path.display(), "skipping board profile: {e}");
+    }
+    match registry.find_for_firmware(fw) {
+        Some(b) => {
+            info!(
+                board = %b.board_id,
+                model = %b.model,
+                firmware = %fw,
+                source = if registry.is_external(b) { "external file" } else { "embedded" },
+                "board profile selected"
+            );
+            Ok(b.clone())
+        }
+        None => Err(EcError::FirmwareMismatch {
+            board: "any known board".into(),
+            expected: registry.known_prefixes(),
+            actual: fw.to_owned(),
+        }),
+    }
 }
 
 /// Loads and validates the config at `path`. If the file does not exist, a
@@ -144,6 +182,13 @@ pub struct RuntimeOptions {
     pub config_path: PathBuf,
     pub tick_interval: Duration,
     pub controller_config: ControllerConfig,
+    /// Extra board profiles (`*.toml`) searched before the embedded ones;
+    /// `None` uses only the embedded profiles.
+    pub boards_dir: Option<PathBuf>,
+    /// Subscribe to `ROOT\WMI` `MSI_Event` to adopt hardware hotkey changes.
+    pub watch_msi_events: bool,
+    /// SMBIOS identity for `probe_hardware`; `None` reads WMI on first use.
+    pub smbios: Option<SmbiosInfo>,
 }
 
 impl Default for RuntimeOptions {
@@ -153,6 +198,29 @@ impl Default for RuntimeOptions {
             config_path: default_config_path(),
             tick_interval: DEFAULT_TICK_INTERVAL,
             controller_config: ControllerConfig::HARDWARE,
+            boards_dir: Some(default_boards_dir()),
+            watch_msi_events: true,
+            smbios: None,
+        }
+    }
+}
+
+impl RuntimeOptions {
+    /// Hermetic options for tests and `--mock`: embedded boards only, no
+    /// WMI event subscription, fixed SMBIOS identity, no write pacing.
+    pub fn hermetic(pipe_name: impl Into<String>, config_path: PathBuf, tick_interval: Duration) -> Self {
+        Self {
+            pipe_name: pipe_name.into(),
+            config_path,
+            tick_interval,
+            controller_config: ControllerConfig::IMMEDIATE,
+            boards_dir: None,
+            watch_msi_events: false,
+            smbios: Some(SmbiosInfo {
+                manufacturer: "Micro-Star International Co., Ltd.".into(),
+                model: "Prestige 14Evo A11M".into(),
+                board_id: "MS-14C4".into(),
+            }),
         }
     }
 }
@@ -191,6 +259,12 @@ struct State {
     top_up_active: bool,
     /// Limit restored when the top-up ends.
     top_up_revert_pct: Option<u8>,
+    /// An `MSI_Event` fired: on the next tick, adopt hardware-key changes
+    /// (Cooler Boost, keyboard backlight, Win/Fn swap) instead of undoing them.
+    hotkey_pending: bool,
+    /// Temporary fan curve preview (for `msi-ec tune --sweep`), auto-reverted
+    /// on TTL expiry or thermal safety abort.
+    preview_curve: Option<(FanCurve, Instant)>,
     wake_pending: bool,
     shutdown: bool,
 }
@@ -199,6 +273,8 @@ struct Shared<B: EcBackend> {
     controller: EcController<B>,
     /// Source for `reload_config`.
     config_path: PathBuf,
+    /// SMBIOS identity for `probe_hardware` (lazily read from WMI).
+    smbios: Mutex<Option<SmbiosInfo>>,
     state: Mutex<State>,
     wake: Condvar,
     epoch: Instant,
@@ -360,12 +436,107 @@ impl<B: EcBackend> Shared<B> {
         st.engine.config().default_charge_limit_pct.unwrap_or(DEFAULT_TOP_UP_REVERT_PCT)
     }
 
+    /// After an `MSI_Event`, treats EC changes to the hotkey-owned settings
+    /// as user intent rather than drift:
+    ///
+    /// * Cooler Boost turned on by the hardware key: a
+    ///   [`DEFAULT_COOLER_BOOST_DURATION`] override is installed; turned off:
+    ///   any Cooler Boost override is cleared (thermal safety still applies).
+    /// * Keyboard backlight / Win/Fn swap: `expected` adopts the new value.
+    ///
+    /// No-op unless an event is pending. Never writes to the EC.
+    fn adopt_hardware_hotkeys_locked(&self, st: &mut State) {
+        if !std::mem::take(&mut st.hotkey_pending) {
+            return;
+        }
+        match self.controller.read_cooler_boost() {
+            Ok(on) if st.expected.cooler_boost.is_some_and(|e| e != on) => {
+                let now = self.now();
+                if on {
+                    info!(
+                        "Cooler Boost turned ON by hardware key: adopting it as a {:?} override",
+                        DEFAULT_COOLER_BOOST_DURATION
+                    );
+                    merge_override(&mut st.engine, now, DEFAULT_COOLER_BOOST_DURATION, |s| {
+                        s.cooler_boost = Some(true)
+                    });
+                } else {
+                    info!("Cooler Boost turned OFF by hardware key: clearing the Cooler Boost override");
+                    if let Some(mut spec) = st.engine.active_override().cloned() {
+                        spec.cooler_boost = None;
+                        if spec.mode.is_none() && spec.budget.is_none() {
+                            st.engine.clear_override();
+                        } else {
+                            st.engine.set_override(now, spec);
+                        }
+                    }
+                }
+                st.expected.cooler_boost = Some(on);
+            }
+            Ok(_) => {}
+            Err(e) => warn!("hotkey adoption: reading Cooler Boost failed: {e}"),
+        }
+        if let Some(want) = st.expected.keyboard_backlight {
+            match self.controller.read_keyboard_backlight() {
+                Ok(Some(level)) if level != want => {
+                    info!(from = want, to = level, "keyboard backlight changed by hardware key: adopted");
+                    st.expected.keyboard_backlight = Some(level);
+                }
+                Ok(_) => {}
+                Err(e) => debug!("hotkey adoption: keyboard backlight unreadable: {e}"),
+            }
+        }
+        if let Some(want) = st.expected.fn_swapped {
+            match self.controller.read_fn_swap() {
+                Ok(Some(swapped)) if swapped != want => {
+                    info!(swapped, "Win/Fn swap changed by hardware key: adopted");
+                    st.expected.fn_swapped = Some(swapped);
+                }
+                Ok(_) => {}
+                Err(e) => debug!("hotkey adoption: Win/Fn swap unreadable: {e}"),
+            }
+        }
+    }
+
+    fn notify_hardware_hotkey_event(&self) {
+        let mut st = self.lock_state();
+        debug!("MSI_Event: hardware hotkey pressed; adopting EC changes on the next tick");
+        st.hotkey_pending = true;
+        self.wake(&mut st);
+    }
+
+    fn smbios(&self) -> SmbiosInfo {
+        let mut s = self.smbios.lock().unwrap_or_else(|p| p.into_inner());
+        s.get_or_insert_with(crate::smbios::read_smbios).clone()
+    }
+
+    /// Read-only probe of the live EC (serialised with policy traffic).
+    fn probe_hardware(&self) -> Response {
+        info!("IPC: probe_hardware");
+        let smbios = self.smbios();
+        let _st = self.lock_state();
+        match run_probe_readonly(self.controller.backend(), smbios) {
+            Ok(r) => Response::ProbeReport {
+                draft_toml: r.to_draft_toml(),
+                markdown: r.to_markdown_report(),
+                firmware: r.firmware.clone(),
+                board_id: r.board_id(),
+                fan_count: r.fan_count(),
+            },
+            Err(e) => {
+                warn!("probe_hardware failed: {e}");
+                ec_error_response(&e)
+            }
+        }
+    }
+
     /// One policy step: sample, decide, write what changed (or drifted),
     /// record the intended state. Returns the write receipt and decision.
     fn tick_locked(&self, st: &mut State) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
         let os = st.sensors.sample();
         st.last_os = os;
         self.check_top_up_locked(st, os);
+        self.adopt_hardware_hotkeys_locked(st);
         let low_load = st.engine.config().low_load_cpu_pct;
         st.presence.set_ac_online(os.ac_online);
         st.presence.set_cpu_idle(os.cpu_util_pct < low_load);
@@ -393,8 +564,28 @@ impl<B: EcBackend> Shared<B> {
         if resumed {
             info!("resume / S0ix exit: re-applying full EC state");
         }
-        let reapply = resumed || std::mem::take(&mut st.force_reapply);
+        let mut reapply = resumed || std::mem::take(&mut st.force_reapply);
 
+        let mut active_preview: Option<FanCurve> = None;
+        if let Some((preview, deadline)) = st.preview_curve {
+            if Instant::now() >= deadline {
+                info!("preview curve TTL expired; restoring Auto-Mode curve");
+                st.preview_curve = None;
+                reapply = true;
+            } else if telem.cpu_temp_c >= PREVIEW_ABORT_TEMP_C || d.bag_guard {
+                info!(
+                    temp = telem.cpu_temp_c,
+                    bag_guard = d.bag_guard,
+                    "preview curve aborted for thermal/bag safety; restoring Auto-Mode curve"
+                );
+                st.preview_curve = None;
+                reapply = true;
+            } else {
+                active_preview = Some(preview);
+            }
+        }
+
+        let target_curve = active_preview.unwrap_or(d.curve);
         let shift_drift = !d.should_write_shift && telem.shift_mode != d.shift_mode;
         let curve_drift = !d.should_write_curve && telem.fan_mode != FanMode::Advanced;
         let boost_drift = telem.cooler_boost != d.cooler_boost;
@@ -412,8 +603,10 @@ impl<B: EcBackend> Shared<B> {
             if d.should_write_shift || reapply || shift_drift {
                 ops.push(self.controller.set_shift_mode(d.shift_mode)?);
             }
-            if d.should_write_curve || reapply || curve_drift {
+            if active_preview.is_none() && (d.should_write_curve || reapply || curve_drift) {
                 ops.extend(self.controller.apply_fan_curve(&d.curve)?.operations);
+            } else if active_preview.is_some() && (reapply || curve_drift) {
+                ops.extend(self.controller.apply_fan_curve(&target_curve)?.operations);
             }
             if reapply || boost_drift {
                 ops.push(self.controller.set_cooler_boost(d.cooler_boost)?);
@@ -424,7 +617,7 @@ impl<B: EcBackend> Shared<B> {
         st.expected.shift_mode = Some(d.shift_mode);
         st.expected.fan_mode = Some(FanMode::Advanced);
         st.expected.cooler_boost = Some(d.cooler_boost);
-        st.expected.fan_curve = Some(d.curve);
+        st.expected.fan_curve = Some(target_curve);
         st.last_decision = Some(d.clone());
         if let Err(e) = result {
             st.force_reapply = true;
@@ -445,6 +638,9 @@ impl<B: EcBackend> Shared<B> {
         mutate: impl FnOnce(&mut AutoModeEngine, f64),
     ) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
         let mut st = self.lock_state();
+        // Adopt a pending hardware-key change first, so this explicit
+        // request is applied on top of it rather than undone by it.
+        self.adopt_hardware_hotkeys_locked(&mut st);
         mutate(&mut st.engine, self.now());
         let (written, d) = self.tick_locked(&mut st)?;
         let e = &st.expected;
@@ -665,6 +861,12 @@ impl<B: EcBackend> Shared<B> {
             },
             Request::SetAutoMode => {
                 info!("IPC: set_auto_mode");
+                {
+                    let mut st = self.lock_state();
+                    if st.preview_curve.take().is_some() {
+                        st.force_reapply = true;
+                    }
+                }
                 applied(self.apply_now(Audit::Full, |e, _| e.clear_override()), &|_| None)
             }
             Request::SetShiftMode { mode, duration } => {
@@ -757,6 +959,57 @@ impl<B: EcBackend> Shared<B> {
                     }
                 }
             }
+            Request::ProbeHardware => self.probe_hardware(),
+            Request::PreviewCurve { curve, ttl_secs } => self.preview_curve(curve, ttl_secs),
+        }
+    }
+
+    fn preview_curve(&self, curve: FanCurveSpec, ttl_secs: u64) -> Response {
+        let fan_curve = FanCurve::from(curve);
+        if let Err(e) = fan_curve.validate_for_board(self.controller.board()) {
+            return Response::error(error_codes::INVALID_ARGUMENT, e.to_string());
+        }
+        let ttl = ttl_secs.clamp(1, PREVIEW_MAX_TTL_SECS);
+        let mut st = self.lock_state();
+        if st.in_standby || st.presence.state() == PresenceState::BagGuard {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "cannot preview curve during standby or Bag Guard",
+            );
+        }
+        let os = st.sensors.sample();
+        let telem = match self.controller.read_telemetry_ec(
+            os.ac_online,
+            os.battery_pct,
+            os.charge_rate_mw,
+            os.cpu_util_pct,
+        ) {
+            Ok(t) => t,
+            Err(e) => return ec_error_response(&e),
+        };
+        if telem.cpu_temp_c >= PREVIEW_ABORT_TEMP_C {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                format!(
+                    "CPU temperature {} °C >= {} °C safety limit; preview refused",
+                    telem.cpu_temp_c, PREVIEW_ABORT_TEMP_C
+                ),
+            );
+        }
+        match self.controller.apply_fan_curve(&fan_curve) {
+            Ok(r) => {
+                st.preview_curve = Some((fan_curve, Instant::now() + Duration::from_secs(ttl)));
+                st.expected.fan_mode = Some(FanMode::Advanced);
+                st.expected.fan_curve = Some(fan_curve);
+                let receipt = r.with_note(format!("preview curve active for {ttl}s"));
+                st.last_receipt = Some(receipt.clone());
+                info!(ttl_secs = ttl, "IPC: preview_curve applied");
+                Response::Applied(receipt)
+            }
+            Err(e) => {
+                warn!("preview_curve failed: {e}");
+                ec_error_response(&e)
+            }
         }
     }
 
@@ -787,6 +1040,9 @@ impl<B: EcBackend> Shared<B> {
             }
             st.wake_pending = false;
             if Self::should_pause_for_standby(&st) {
+                // Standby hands the EC to firmware and resume re-applies
+                // everything; a hotkey seen now must not be adopted later.
+                st.hotkey_pending = false;
                 if !st.in_standby {
                     self.enter_standby_locked(&mut st);
                 } else {
@@ -834,6 +1090,7 @@ pub struct DaemonRuntime<B: EcBackend + 'static> {
     shared: Arc<Shared<B>>,
     pipe: Option<PipeServer>,
     ticker: Option<JoinHandle<()>>,
+    events: Option<MsiEventWatcher>,
     stopped: bool,
 }
 
@@ -852,11 +1109,14 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
     /// and the pipe server.
     ///
     /// Startup safety (before Auto-Mode gets control):
-    /// 1. EC firmware must match the embedded MS-14C4 profile.
+    /// 1. The EC firmware selects a profile from the [`BoardRegistry`]
+    ///    (`opts.boards_dir` files first, then embedded profiles); no match
+    ///    is a [`EcError::FirmwareMismatch`].
     /// 2. Cooler Boost off.
     /// 3. `safe_fallback_curve` applied (verified).
     pub fn start(backend: B, sensors: Box<dyn OsSensors>, opts: RuntimeOptions) -> Result<Self, DaemonError> {
-        let board = BoardProfile::ms_14c4();
+        let fw = backend.read_firmware_version()?;
+        let board = resolve_board(opts.boards_dir.as_deref(), &fw)?;
         let config = load_or_create_config(&opts.config_path, &board)?;
         let controller = EcController::with_config(backend, board, opts.controller_config);
 
@@ -870,6 +1130,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         let shared = Arc::new(Shared {
             controller,
             config_path: opts.config_path.clone(),
+            smbios: Mutex::new(opts.smbios.clone()),
             state: Mutex::new(State {
                 engine: AutoModeEngine::new(config.clone()),
                 presence: PresenceTracker::new(),
@@ -889,6 +1150,8 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 force_reapply: false,
                 top_up_active: false,
                 top_up_revert_pct: None,
+                hotkey_pending: false,
+                preview_curve: None,
                 wake_pending: false,
                 shutdown: false,
             }),
@@ -915,8 +1178,14 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             shared,
             pipe: None,
             ticker: Some(ticker),
+            events: None,
             stopped: false,
         };
+        if opts.watch_msi_events {
+            // Best-effort: never fails startup (see `wmi_events`).
+            let s = Arc::clone(&rt.shared);
+            rt.events = MsiEventWatcher::start(Arc::new(move || s.notify_hardware_hotkey_event()));
+        }
 
         let h = Arc::clone(&rt.shared);
         let handler: RequestHandler = Arc::new(move |req| h.handle(req));
@@ -951,6 +1220,13 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         self.shared.wake(&mut st);
     }
 
+    /// A hardware hotkey (`MSI_Event`) fired: the next tick adopts the
+    /// changed Cooler Boost / keyboard backlight / Win/Fn state instead of
+    /// reverting it, and the ticker is woken so that happens immediately.
+    pub fn notify_hardware_hotkey_event(&self) {
+        self.shared.notify_hardware_hotkey_event();
+    }
+
     /// Current presence classification.
     pub fn presence(&self) -> PresenceState {
         self.shared.lock_state().presence.state()
@@ -972,6 +1248,9 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         }
         self.stopped = true;
         info!("daemon shutting down");
+        if let Some(mut w) = self.events.take() {
+            w.stop();
+        }
         if let Some(mut p) = self.pipe.take() {
             p.shutdown();
         }
@@ -1016,12 +1295,11 @@ mod tests {
     }
 
     fn start(tag: &str, mock: MockEcBackend) -> DaemonRuntime<Arc<MockEcBackend>> {
-        let opts = RuntimeOptions {
-            pipe_name: format!(r"\\.\pipe\msi-oxide-ec-unit-{tag}-{}", std::process::id()),
-            config_path: temp_config(tag),
-            tick_interval: Duration::from_secs(3600),
-            controller_config: ControllerConfig::IMMEDIATE,
-        };
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-{tag}-{}", std::process::id()),
+            temp_config(tag),
+            Duration::from_secs(3600),
+        );
         let _ = std::fs::remove_file(&opts.config_path);
         DaemonRuntime::start(Arc::new(mock), Box::new(FixedSensors::default()), opts).unwrap()
     }
@@ -1046,12 +1324,11 @@ mod tests {
     fn refuses_wrong_firmware() {
         let mock = seeded_mock_backend();
         mock.set_firmware("16V5EMS1.107");
-        let opts = RuntimeOptions {
-            pipe_name: format!(r"\\.\pipe\msi-oxide-ec-unit-fw-{}", std::process::id()),
-            config_path: temp_config("fw"),
-            tick_interval: Duration::from_secs(3600),
-            controller_config: ControllerConfig::IMMEDIATE,
-        };
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-fw-{}", std::process::id()),
+            temp_config("fw"),
+            Duration::from_secs(3600),
+        );
         let r = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts);
         assert!(matches!(r, Err(DaemonError::Ec(EcError::FirmwareMismatch { .. }))));
     }
@@ -1061,12 +1338,11 @@ mod tests {
         let mock = Arc::new(seeded_mock_backend());
         let b = BoardProfile::ms_14c4();
         mock.poke(b.cooler_boost_reg, b.cooler_boost_mask | 0x02);
-        let opts = RuntimeOptions {
-            pipe_name: format!(r"\\.\pipe\msi-oxide-ec-unit-seq-{}", std::process::id()),
-            config_path: temp_config("seq"),
-            tick_interval: Duration::from_secs(3600),
-            controller_config: ControllerConfig::IMMEDIATE,
-        };
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-seq-{}", std::process::id()),
+            temp_config("seq"),
+            Duration::from_secs(3600),
+        );
         let mut rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(FixedSensors::default()), opts).unwrap();
         // Cooler boost off first (RMW preserved bit 1), then the safe curve.
         let log = mock.write_log();
@@ -1219,12 +1495,11 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, text).unwrap();
         }
-        let opts = RuntimeOptions {
-            pipe_name: format!(r"\\.\pipe\msi-oxide-ec-unit-{tag}-{}", std::process::id()),
-            config_path: path.clone(),
-            tick_interval: Duration::from_secs(3600),
-            controller_config: ControllerConfig::IMMEDIATE,
-        };
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-{tag}-{}", std::process::id()),
+            path.clone(),
+            Duration::from_secs(3600),
+        );
         let rt = DaemonRuntime::start(Arc::new(seeded_mock_backend()), Box::new(sensors), opts).unwrap();
         (rt, path)
     }
@@ -1461,14 +1736,206 @@ mod tests {
     }
 
     #[test]
+    fn hardware_cooler_boost_key_is_adopted_not_reverted() {
+        let (rt, _) = start_with_sensors("hotkey-boost", SharedSensors::default(), None);
+        let m = Arc::clone(rt.controller().backend());
+        let b = BoardProfile::ms_14c4();
+        assert!(status_of(&rt).auto_mode_enabled);
+
+        // Without an MSI_Event, a changed bit is drift and gets corrected.
+        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) | b.cooler_boost_mask);
+        tick(&rt);
+        assert!(!rt.controller().read_cooler_boost().unwrap(), "drift corrected");
+
+        // Hardware key ON + MSI_Event: adopted as a 300 s override, no write.
+        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) | b.cooler_boost_mask);
+        m.clear_write_log();
+        rt.notify_hardware_hotkey_event();
+        tick(&rt);
+        assert!(rt.controller().read_cooler_boost().unwrap(), "hardware key press kept");
+        assert!(
+            !m.write_log().iter().any(|(r, _)| *r == b.cooler_boost_reg),
+            "{:x?}",
+            m.write_log()
+        );
+        {
+            let st = rt.shared.lock_state();
+            let o = st.engine.active_override().expect("override installed");
+            assert_eq!(o.cooler_boost, Some(true));
+            assert_eq!(o.duration, OverrideDuration::ForSecs(300));
+            assert_eq!(st.expected.cooler_boost, Some(true));
+        }
+        let s = status_of(&rt);
+        assert!(!s.auto_mode_enabled);
+        assert!(s.active_override_remaining_secs.unwrap() <= 300);
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        assert!(v.verified, "{v:?}");
+
+        // Hardware key OFF + MSI_Event: the Cooler Boost override is cleared.
+        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask);
+        rt.notify_hardware_hotkey_event();
+        tick(&rt);
+        assert!(!rt.controller().read_cooler_boost().unwrap());
+        assert!(rt.shared.lock_state().engine.active_override().is_none());
+        assert!(status_of(&rt).auto_mode_enabled);
+
+        // OFF while a shift override is active keeps the shift override.
+        applied(rt.handle_request(Request::SetShiftMode { mode: ShiftMode::Silent, duration: None }));
+        applied(rt.handle_request(Request::SetCoolerBoost { enabled: true, duration: None }));
+        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask);
+        rt.notify_hardware_hotkey_event();
+        tick(&rt);
+        assert!(!rt.controller().read_cooler_boost().unwrap());
+        let st = rt.shared.lock_state();
+        let o = st.engine.active_override().unwrap();
+        assert_eq!((o.mode, o.cooler_boost), (Some(ShiftMode::Silent), None));
+    }
+
+    #[test]
+    fn hotkey_event_is_adopted_before_an_ipc_request() {
+        let (rt, _) = start_with_sensors("hotkey-ipc", SharedSensors::default(), None);
+        let m = Arc::clone(rt.controller().backend());
+        let b = BoardProfile::ms_14c4();
+        m.poke(b.cooler_boost_reg, m.peek(b.cooler_boost_reg) | b.cooler_boost_mask);
+        {
+            // Event pending but the ticker has not run yet.
+            let mut st = rt.shared.lock_state();
+            st.hotkey_pending = true;
+        }
+        // An unrelated IPC request must not revert the key press.
+        applied(rt.handle_request(Request::SetShiftMode { mode: ShiftMode::Silent, duration: None }));
+        assert!(rt.controller().read_cooler_boost().unwrap());
+        let st = rt.shared.lock_state();
+        let o = st.engine.active_override().unwrap();
+        assert_eq!((o.mode, o.cooler_boost), (Some(ShiftMode::Silent), Some(true)));
+    }
+
+    #[test]
+    fn hardware_backlight_and_fn_swap_keys_are_adopted() {
+        let (rt, _) = start_with_sensors("hotkey-prefs", SharedSensors::default(), None);
+        let m = Arc::clone(rt.controller().backend());
+        applied(rt.handle_request(Request::SetKeyboardBacklight { level: 2 }));
+        applied(rt.handle_request(Request::SetFnSwap { swapped: false }));
+
+        // Fn+F-key changes both; without an event verify_state flags them.
+        m.poke(0xD3, 0x80 + 1);
+        m.poke(0xE8, 0x10);
+        tick(&rt);
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        assert_eq!(v.operations.iter().filter(|o| !o.is_ok()).count(), 2);
+
+        m.clear_write_log();
+        rt.notify_hardware_hotkey_event();
+        tick(&rt);
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        assert!(v.verified, "{v:?}");
+        {
+            let st = rt.shared.lock_state();
+            assert_eq!(st.expected.keyboard_backlight, Some(1));
+            assert_eq!(st.expected.fn_swapped, Some(true));
+        }
+        assert!(
+            !m.write_log().iter().any(|(r, _)| [0xD3, 0xE8].contains(r)),
+            "adoption never writes: {:x?}",
+            m.write_log()
+        );
+        assert_eq!((m.peek(0xD3), m.peek(0xE8)), (0x81, 0x10));
+
+        // Untracked preferences stay untracked.
+        let (rt2, _) = start_with_sensors("hotkey-untracked", SharedSensors::default(), None);
+        rt2.controller().backend().poke(0xD3, 0x83);
+        rt2.notify_hardware_hotkey_event();
+        tick(&rt2);
+        assert_eq!(rt2.shared.lock_state().expected.keyboard_backlight, None);
+    }
+
+    #[test]
+    fn standby_discards_pending_hotkey_event() {
+        let (rt, _) = start_with_sensors("hotkey-standby", SharedSensors::default(), None);
+        rt.notify(PresenceEvent::DisplayOn(false));
+        rt.notify_hardware_hotkey_event();
+        // The ticker thread processes the wake while the display is off.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while rt.shared.lock_state().hotkey_pending || !rt.shared.lock_state().in_standby {
+            assert!(Instant::now() < deadline, "ticker did not process the event");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn probe_hardware_over_ipc_is_read_only() {
+        let rt = start("probe", seeded_mock_backend());
+        let m = Arc::clone(rt.controller().backend());
+        let snap = m.snapshot();
+        m.clear_write_log();
+        let Response::ProbeReport { draft_toml, markdown, firmware, board_id, fan_count } =
+            rt.handle_request(Request::ProbeHardware)
+        else {
+            panic!()
+        };
+        assert!(m.write_log().is_empty(), "probe must not write");
+        assert_eq!(m.snapshot(), snap);
+        assert_eq!(firmware, "14C4EMS1.116");
+        assert_eq!(board_id, "MS-14C4");
+        assert_eq!(fan_count, 1);
+        let b = BoardProfile::from_toml_str(&draft_toml).unwrap();
+        assert_eq!(b.board_id, "MS-14C4");
+        assert_eq!(b.model, "Prestige 14Evo A11M");
+        assert!(markdown.contains("## Hardware report"));
+        // Fits one protocol frame with room to spare.
+        let line = msi_ec_protocol::encode_line(&Response::ProbeReport {
+            draft_toml,
+            markdown,
+            firmware,
+            board_id,
+            fan_count,
+        })
+        .unwrap();
+        assert!(line.len() < msi_ec_protocol::MAX_LINE_BYTES / 2, "{}", line.len());
+    }
+
+    #[test]
+    fn board_registry_selects_external_profiles() {
+        let dir = std::env::temp_dir().join(format!("msi-oxide-ec-rt-boards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = msi_ec_core::board::MS_14C4_TOML
+            .replace("MS-14C4", "MS-TEST")
+            .replace("14C4EMS1.", "TESTEMS1.");
+        std::fs::write(dir.join("ms-test.toml"), toml).unwrap();
+        assert_eq!(resolve_board(Some(&dir), "TESTEMS1.100").unwrap().board_id, "MS-TEST");
+        assert_eq!(resolve_board(Some(&dir), "14C4EMS1.116").unwrap().board_id, "MS-14C4");
+        assert_eq!(resolve_board(None, "14C4EMS1.116").unwrap().board_id, "MS-14C4");
+        match resolve_board(Some(&dir), "16V5EMS1.107") {
+            Err(EcError::FirmwareMismatch { expected, .. }) => {
+                assert!(expected.contains(&"TESTEMS1.".to_string()) && expected.contains(&"14C4EMS1.".to_string()))
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // The daemon starts on a board known only from the external file.
+        let mock = seeded_mock_backend();
+        mock.set_firmware("TESTEMS1.100");
+        let mut opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-extboard-{}", std::process::id()),
+            temp_config("extboard"),
+            Duration::from_secs(3600),
+        );
+        opts.boards_dir = Some(dir.clone());
+        let rt = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts).unwrap();
+        assert_eq!(rt.controller().board().board_id, "MS-TEST");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn standby_pauses_polling_and_hands_fan_to_ec_auto() {
         let mock = seeded_mock_backend();
-        let opts = RuntimeOptions {
-            pipe_name: format!(r"\\.\pipe\msi-oxide-ec-test-standby-{}", std::process::id()),
-            config_path: temp_config("standby"),
-            tick_interval: Duration::from_millis(20),
-            controller_config: ControllerConfig::IMMEDIATE,
-        };
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-test-standby-{}", std::process::id()),
+            temp_config("standby"),
+            Duration::from_millis(20),
+        );
         let rt = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts).unwrap();
         // Wait for at least one active tick to set Advanced mode.
         std::thread::sleep(Duration::from_millis(50));
@@ -1494,5 +1961,55 @@ mod tests {
         rt.notify(PresenceEvent::DisplayOn(true));
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Advanced);
+    }
+
+    #[test]
+    fn preview_curve_applies_expires_and_aborts_on_heat() {
+        let mock = seeded_mock_backend();
+        let b = BoardProfile::ms_14c4();
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-test-preview-{}", std::process::id()),
+            temp_config("preview"),
+            Duration::from_millis(20),
+        );
+        let rt = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts).unwrap();
+
+        // 1. Invalid curve -> INVALID_ARGUMENT.
+        let bad = FanCurveSpec {
+            up_thresholds: [60, 50, 70, 75, 80, 90],
+            down_deltas: [4, 4, 4, 4, 4, 3],
+            speeds: [0, 30, 30, 30, 30, 100, 130],
+        };
+        let Response::Error(e) = rt.handle_request(Request::PreviewCurve { curve: bad, ttl_secs: 5 }) else {
+            panic!("expected invalid curve error");
+        };
+        assert_eq!(e.code, error_codes::INVALID_ARGUMENT);
+
+        // 2. Valid preview curve applies and persists across ticks before TTL expires.
+        let preview = msi_ec_core::tune::build_sweep_curve(42);
+        let Response::Applied(r) = rt.handle_request(Request::PreviewCurve {
+            curve: preview.into(),
+            ttl_secs: 1,
+        }) else {
+            panic!("expected applied");
+        };
+        assert!(r.verified);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(rt.controller().read_fan_curve().unwrap(), preview);
+
+        // 3. After TTL expires (1s), ticker restores Auto-Mode curve.
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_ne!(rt.controller().read_fan_curve().unwrap(), preview);
+
+        // 4. Thermal safety abort at >= 90 °C restores Auto-Mode immediately.
+        let Response::Applied(_) = rt.handle_request(Request::PreviewCurve {
+            curve: preview.into(),
+            ttl_secs: 10,
+        }) else {
+            panic!("expected applied");
+        };
+        rt.controller().backend().poke(b.cpu_temp_reg, 91);
+        std::thread::sleep(Duration::from_millis(80));
+        assert_ne!(rt.controller().read_fan_curve().unwrap(), preview);
     }
 }

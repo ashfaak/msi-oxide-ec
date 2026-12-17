@@ -180,6 +180,7 @@ Clients should treat unknown codes as generic errors.
 | `cancel_top_up`      | `{"type":"cancel_top_up"}`                                              | `applied`        |
 | `set_keyboard_backlight` | `{"type":"set_keyboard_backlight","level":2}`                       | `applied`        |
 | `set_fn_swap`        | `{"type":"set_fn_swap","swapped":true}`                                 | `applied`        |
+| `probe_hardware`     | `{"type":"probe_hardware"}`                                             | `probe_report`   |
 
 * `set_auto_mode` cancels any active override and hands control back to the
   automatic policy.
@@ -245,6 +246,31 @@ If the file is missing, is not valid TOML, has unknown keys, or fails
 validation, the daemon answers `invalid_config`. The running configuration is
 left unchanged.
 
+### `probe_hardware` (Phase 8)
+
+A read-only probe of the live EC; it never writes. The daemon reads the
+standard MSI CPU and GPU fan banks plus the control registers (`0xD2`,
+`0xD4`, `0x98`, `0xD7`, `0xD3`, `0xE8`, `0x2C`–`0x2F`, `0xBF`), and reads the
+SMBIOS identity (`Win32_BaseBoard` / `Win32_ComputerSystem`). It answers:
+
+```json
+{"type":"probe_report","draft_toml":"board_id = \"MS-14C4\"\n...","markdown":"## Hardware report: ...","firmware":"14C4EMS1.116","board_id":"MS-14C4","fan_count":1}
+```
+
+`draft_toml` always parses and validates as a board profile. Mode encodings
+(`[shift_modes]`, `[fan_modes]`) are MSI defaults and are marked for review.
+`markdown` is a hardware summary you can paste into a GitHub PR. The
+reversible write test (`--verify-writes`) is only available from the elevated
+`msi-ec-daemon probe` command, never over IPC.
+
+### `preview_curve`
+
+```json
+{"type":"preview_curve","curve":{"up_thresholds":[40,50,60,70,85,90],"down_deltas":[4,4,4,4,4,3],"speeds":[40,40,40,40,40,100,130]},"ttl_secs":10}
+```
+
+Temporarily applies a validated fan curve for `ttl_secs` (clamped to `1..=30` seconds), used by `msi-ec tune --sweep`. Refused during standby, `BagGuard`, or when CPU temperature is `>= 90 °C`. Automatically reverts to Auto-Mode when the TTL expires, when `set_auto_mode` is called, or if CPU temperature reaches `90 °C`.
+
 Any request can return `error` instead.
 
 ## Responses
@@ -257,6 +283,7 @@ Any request can return `error` instead.
 | `verified`      | `{"type":"verified","verified":false,"operations":[...],"note":"1 register(s) differ from expected state"}` |
 | `hint_accepted` | `{"type":"hint_accepted"}`                                   |
 | `config_reloaded` | `{"type":"config_reloaded","note":"reloaded ..."}` (`note` optional) |
+| `probe_report`  | `{"type":"probe_report","draft_toml":"...","markdown":"...","firmware":"...","board_id":"...","fan_count":1}` |
 | `error`         | `{"type":"error","code":"bad_request","message":"..."}`      |
 
 The payload's fields sit at the top level, next to `"type"`.

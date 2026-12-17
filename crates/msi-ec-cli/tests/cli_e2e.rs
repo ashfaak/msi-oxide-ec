@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
-use msi_ec_core::{BoardProfile, ControllerConfig, MockEcBackend};
+use msi_ec_core::{BoardProfile, MockEcBackend};
 use msi_ec_daemon::runtime::{seeded_mock_backend, DaemonRuntime, RuntimeOptions};
 use msi_ec_daemon::telemetry::{FixedSensors, OsSample};
 use msi_ec_protocol::{decode_line, NoiseBudget, Response, ShiftMode, StatusSnapshot, PROTOCOL_VERSION};
@@ -103,14 +103,9 @@ fn start_daemon(tag: &str) -> (DaemonRuntime<Arc<MockEcBackend>>, Arc<MockEcBack
         charge_rate_mw: 1_000,
         cpu_util_pct: 12.0,
     });
-    let opts = RuntimeOptions {
-        pipe_name: pipe.clone(),
-        config_path,
-        // Long tick: nothing but our own requests touches the EC, so the
-        // register-poking assertions below are race-free.
-        tick_interval: Duration::from_secs(600),
-        controller_config: ControllerConfig::IMMEDIATE,
-    };
+    // Long tick: nothing but our own requests touches the EC, so the
+    // register-poking assertions below are race-free.
+    let opts = RuntimeOptions::hermetic(pipe.clone(), config_path, Duration::from_secs(600));
     let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).expect("daemon starts");
     (rt, mock, pipe)
 }
@@ -431,4 +426,24 @@ fn unreachable_daemon_and_bad_pipe_name() {
     // Not a local pipe path: rejected before any I/O.
     msi_ec(r"C:\Windows\win.ini", &["ping"]).failed_with(2).err_has("invalid pipe name");
     msi_ec(r"\\otherhost\pipe\msi-oxide-ec", &["ping"]).failed_with(2);
+}
+
+#[test]
+fn probe_and_tune_dry_run_against_mock_daemon() {
+    let (mut rt, _mock, pipe) = start_daemon("probe-tune");
+
+    msi_ec(&pipe, &["probe"])
+        .ok()
+        .has("board_id = \"MS-14C4\"")
+        .has("down_threshold_mode = \"offset\"")
+        .has("[charge_limit]");
+
+    msi_ec(&pipe, &["tune", "--dry-run"])
+        .ok()
+        .has("Acoustic calibration summary")
+        .has("quiet_max_rpm")
+        .has("[quiet_anchor]")
+        .has("[max_anchor]");
+
+    rt.shutdown();
 }

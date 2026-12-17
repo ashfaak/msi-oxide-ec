@@ -1,7 +1,7 @@
 //! Board profiles: data-only register maps loaded from `boards/*.toml`.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 use msi_ec_protocol::{FanMode, ShiftMode};
 use serde::{Deserialize, Serialize};
@@ -150,6 +150,83 @@ impl FnSwapConfig {
     }
 }
 
+/// Second (GPU) fan bank on dual-fan boards: live sensors plus its own
+/// 7-point curve. Shares `down_threshold_mode`, the fan mode register and
+/// Cooler Boost with the CPU fan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecondaryFanConfig {
+    pub temp_reg: u8,
+    pub fan_pct_reg: u8,
+    pub rpm_high_reg: u8,
+    pub rpm_low_reg: u8,
+    pub rpm_multiplier: u32,
+    pub up_threshold_regs: [u8; 6],
+    pub down_threshold_regs: [u8; 6],
+    pub curve_speed_regs: [u8; 7],
+    pub min_speed: u8,
+    pub max_speed: u8,
+}
+
+impl SecondaryFanConfig {
+    /// The 19 curve registers in canonical order (up, down, speeds).
+    pub fn curve_regs(&self) -> impl Iterator<Item = u8> + '_ {
+        self.up_threshold_regs
+            .iter()
+            .chain(self.down_threshold_regs.iter())
+            .chain(self.curve_speed_regs.iter())
+            .copied()
+    }
+}
+
+/// A single on/off feature stored as bits of one register (read-modify-write
+/// within `mask`), e.g. the webcam or USB power share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BitfieldFeatureConfig {
+    pub reg: u8,
+    pub mask: u8,
+    pub enabled_bits: u8,
+    pub disabled_bits: u8,
+}
+
+impl BitfieldFeatureConfig {
+    pub fn bits(&self, enabled: bool) -> u8 {
+        if enabled {
+            self.enabled_bits
+        } else {
+            self.disabled_bits
+        }
+    }
+
+    /// Full byte after applying `enabled` to `current` (unmasked bits kept).
+    pub fn encode(&self, current: u8, enabled: bool) -> u8 {
+        (current & !self.mask) | (self.bits(enabled) & self.mask)
+    }
+
+    pub fn decode(&self, raw: u8) -> Option<bool> {
+        match raw & self.mask {
+            b if b == self.enabled_bits => Some(true),
+            b if b == self.disabled_bits => Some(false),
+            _ => None,
+        }
+    }
+
+    fn validate(&self, name: &str) -> Result<()> {
+        let bad = |m: String| Err(EcError::InvalidBoard(m));
+        if self.mask == 0 {
+            return bad(format!("{name}: mask must be non-zero"));
+        }
+        if (self.enabled_bits | self.disabled_bits) & !self.mask != 0 {
+            return bad(format!("{name}: enabled_bits / disabled_bits must lie within mask"));
+        }
+        if self.enabled_bits == self.disabled_bits {
+            return bad(format!("{name}: enabled_bits and disabled_bits must differ"));
+        }
+        Ok(())
+    }
+}
+
 /// A complete, data-only description of one laptop board's EC register map.
 ///
 /// Field names match `boards/<board>.toml` 1:1; unknown keys are rejected so
@@ -196,6 +273,13 @@ pub struct BoardProfile {
     pub keyboard_backlight: Option<KeyboardBacklightConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fn_swap: Option<FnSwapConfig>,
+    /// Second fan bank (dual-fan gaming boards).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_fan: Option<SecondaryFanConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webcam: Option<BitfieldFeatureConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usb_share: Option<BitfieldFeatureConfig>,
 }
 
 impl BoardProfile {
@@ -331,7 +415,51 @@ impl BoardProfile {
             }
             named.push(("fn_swap.reg", f.reg));
         }
-        let mut owner: std::collections::HashMap<u8, &str> = std::collections::HashMap::new();
+        if let Some(w) = &self.webcam {
+            w.validate("webcam")?;
+            named.push(("webcam.reg", w.reg));
+        }
+        if let Some(u) = &self.usb_share {
+            u.validate("usb_share")?;
+            named.push(("usb_share.reg", u.reg));
+        }
+        if let Some(g) = &self.gpu_fan {
+            if g.min_speed > g.max_speed {
+                return bad(format!(
+                    "gpu_fan: min_speed {} > max_speed {}",
+                    g.min_speed, g.max_speed
+                ));
+            }
+            if g.rpm_multiplier == 0 {
+                return bad("gpu_fan: rpm_multiplier must be non-zero".into());
+            }
+            // The GPU curve block must be internally distinct and disjoint
+            // from the CPU curve block.
+            for reg in g.curve_regs() {
+                if !seen.insert(reg) {
+                    return bad(format!(
+                        "gpu_fan curve register 0x{reg:02X} listed twice or overlaps the CPU fan curve"
+                    ));
+                }
+            }
+            named.extend([
+                ("gpu_fan.temp_reg", g.temp_reg),
+                ("gpu_fan.fan_pct_reg", g.fan_pct_reg),
+                ("gpu_fan.rpm_high_reg", g.rpm_high_reg),
+                ("gpu_fan.rpm_low_reg", g.rpm_low_reg),
+            ]);
+        }
+        if !(1..=2).contains(&self.fan_count) {
+            return bad(format!("fan_count {} must be 1 or 2", self.fan_count));
+        }
+        if (self.fan_count == 2) != self.gpu_fan.is_some() {
+            return bad(format!(
+                "fan_count = {} but the [gpu_fan] table is {}",
+                self.fan_count,
+                if self.gpu_fan.is_some() { "present" } else { "missing" }
+            ));
+        }
+        let mut owner: HashMap<u8, &str> = HashMap::new();
         for (name, reg) in named {
             if seen.contains(&reg) {
                 return bad(format!("{name} 0x{reg:02X} overlaps a fan curve register"));
@@ -352,8 +480,118 @@ impl BoardProfile {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+/// All known board profiles: external `*.toml` files from a directory first
+/// (sorted by file name), then the embedded built-ins.
+///
+/// An external profile with the same `board_id` as a built-in replaces it,
+/// and because externals are searched first they also win any firmware
+/// prefix overlap, so users can test or override boards without a rebuild.
+#[derive(Debug, Clone, Default)]
+pub struct BoardRegistry {
+    profiles: Vec<BoardProfile>,
+    /// Files that failed to load: `(path, error)`. Never fatal.
+    errors: Vec<(PathBuf, String)>,
+    /// Number of leading entries in `profiles` that came from files.
+    external: usize,
+}
+
+impl BoardRegistry {
+    /// Just the profiles compiled into the binary.
+    pub fn builtin() -> Self {
+        Self {
+            profiles: vec![BoardProfile::ms_14c4()],
+            errors: Vec::new(),
+            external: 0,
+        }
+    }
+
+    /// Built-ins plus every `*.toml` in `dir`. A missing directory is not an
+    /// error; unreadable or invalid files are recorded in
+    /// [`Self::load_errors`] and skipped.
+    pub fn load(dir: Option<&Path>) -> Self {
+        let mut external: Vec<BoardProfile> = Vec::new();
+        let mut errors = Vec::new();
+        if let Some(dir) = dir {
+            match std::fs::read_dir(dir) {
+                Ok(entries) => {
+                    let mut paths: Vec<PathBuf> = entries
+                        .filter_map(|e| e.ok().map(|e| e.path()))
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("toml"))
+                        })
+                        .collect();
+                    paths.sort();
+                    for p in paths {
+                        match BoardProfile::from_path(&p) {
+                            Ok(b) => {
+                                if let Some(prev) = external.iter().position(|x| x.board_id == b.board_id) {
+                                    errors.push((
+                                        p.clone(),
+                                        format!(
+                                            "duplicate board_id {:?}; this file replaces the earlier one",
+                                            b.board_id
+                                        ),
+                                    ));
+                                    external.remove(prev);
+                                }
+                                external.push(b);
+                            }
+                            Err(e) => errors.push((p, e.to_string())),
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push((dir.to_owned(), e.to_string())),
+            }
+        }
+        let n = external.len();
+        let mut profiles = external;
+        for b in Self::builtin().profiles {
+            if !profiles[..n].iter().any(|x| x.board_id == b.board_id) {
+                profiles.push(b);
+            }
+        }
+        Self {
+            profiles,
+            errors,
+            external: n,
+        }
+    }
+
+    /// The first profile whose firmware prefixes match `fw`.
+    pub fn find_for_firmware(&self, fw: &str) -> Option<&BoardProfile> {
+        self.profiles.iter().find(|b| b.matches_firmware(fw))
+    }
+
+    /// Whether `profile` (a reference returned by this registry) came from a file.
+    pub fn is_external(&self, profile: &BoardProfile) -> bool {
+        self.profiles[..self.external].iter().any(|p| std::ptr::eq(p, profile))
+    }
+
+    pub fn profiles(&self) -> &[BoardProfile] {
+        &self.profiles
+    }
+
+    pub fn load_errors(&self) -> &[(PathBuf, String)] {
+        &self.errors
+    }
+
+    /// Every firmware prefix the registry knows, for error messages.
+    pub fn known_prefixes(&self) -> Vec<String> {
+        self.profiles
+            .iter()
+            .flat_map(|p| p.firmware_prefixes.iter().cloned())
+            .collect()
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -541,5 +779,144 @@ mod tests {
     fn loads_from_repo_file() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../boards/ms-14c4.toml");
         assert_eq!(BoardProfile::from_path(path).unwrap(), BoardProfile::ms_14c4());
+    }
+
+    const GPU_FAN: &str = r#"
+[gpu_fan]
+temp_reg = 0x80
+fan_pct_reg = 0x89
+rpm_high_reg = 0xCA
+rpm_low_reg = 0xCB
+rpm_multiplier = 478000
+up_threshold_regs = [0x82, 0x83, 0x84, 0x85, 0x86, 0x87]
+down_threshold_regs = [0x92, 0x93, 0x94, 0x95, 0x96, 0x97]
+curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
+min_speed = 0
+max_speed = 150
+"#;
+
+    const EXTRAS: &str = r#"
+[webcam]
+reg = 0x2E
+mask = 0x02
+enabled_bits = 0x02
+disabled_bits = 0x00
+
+[usb_share]
+reg = 0xBF
+mask = 0x20
+enabled_bits = 0x20
+disabled_bits = 0x00
+"#;
+
+    pub(crate) fn dual_fan_toml() -> String {
+        MS_14C4_TOML.replace("fan_count = 1", "fan_count = 2") + GPU_FAN + EXTRAS
+    }
+
+    #[test]
+    fn ms_14c4_has_no_phase8_sections() {
+        let b = BoardProfile::ms_14c4();
+        assert_eq!((b.gpu_fan, b.webcam, b.usb_share), (None, None, None));
+        // Serialising omits them, so the round trip stays identical.
+        let text = toml::to_string(&b).unwrap();
+        assert!(!text.contains("gpu_fan") && !text.contains("webcam") && !text.contains("usb_share"));
+        assert_eq!(BoardProfile::from_toml_str(&text).unwrap(), b);
+    }
+
+    #[test]
+    fn dual_fan_and_bitfield_sections_parse() {
+        let b = BoardProfile::from_toml_str(&dual_fan_toml()).unwrap();
+        let g = b.gpu_fan.unwrap();
+        assert_eq!(g.temp_reg, 0x80);
+        assert_eq!(g.curve_regs().count(), 19);
+        let w = b.webcam.unwrap();
+        assert_eq!(w.decode(0x03), Some(true));
+        assert_eq!(w.decode(0x01), Some(false));
+        assert_eq!(w.encode(0xF0, true), 0xF2);
+        assert_eq!(b.usb_share.unwrap().encode(0xFF, false), 0xDF);
+    }
+
+    #[test]
+    fn rejects_bad_phase8_sections() {
+        let base = dual_fan_toml();
+        let invalid = |from: &str, to: &str| {
+            let text = base.replace(from, to);
+            assert_ne!(text, base, "{from:?} not found");
+            assert!(
+                matches!(BoardProfile::from_toml_str(&text), Err(EcError::InvalidBoard(_))),
+                "{from:?} -> {to:?} should be rejected"
+            );
+        };
+        // GPU curve overlapping the CPU curve or itself.
+        invalid("0x8A, 0x8B", "0x72, 0x8B");
+        invalid("0x8A, 0x8B", "0x8B, 0x8B");
+        // GPU sensors overlapping other named registers.
+        invalid("temp_reg = 0x80", "temp_reg = 0x68");
+        invalid("fan_pct_reg = 0x89", "fan_pct_reg = 0xD2");
+        invalid("rpm_low_reg = 0xCB", "rpm_low_reg = 0x2E");
+        // Bitfields.
+        invalid("reg = 0x2E", "reg = 0xBF");
+        invalid("reg = 0xBF", "reg = 0x98");
+        invalid("mask = 0x02", "mask = 0x00");
+        invalid("enabled_bits = 0x02", "enabled_bits = 0x04");
+        invalid("enabled_bits = 0x20", "enabled_bits = 0x00");
+        // fan_count must agree with [gpu_fan].
+        invalid("fan_count = 2", "fan_count = 1");
+        invalid("fan_count = 2", "fan_count = 3");
+        let no_gpu = MS_14C4_TOML.replace("fan_count = 1", "fan_count = 2");
+        assert!(BoardProfile::from_toml_str(&no_gpu).is_err());
+        invalid("min_speed = 0\nmax_speed = 150\n\n[webcam]", "min_speed = 160\nmax_speed = 150\n\n[webcam]");
+        let typo = base.replace("fan_pct_reg = 0x89", "fan_pct = 0x89");
+        assert!(matches!(BoardProfile::from_toml_str(&typo), Err(EcError::BoardParse(_))));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("msi-oxide-ec-boards-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn registry_builtin_and_missing_dir() {
+        let r = BoardRegistry::builtin();
+        assert_eq!(r.find_for_firmware("14C4EMS1.116").unwrap().board_id, "MS-14C4");
+        assert!(r.find_for_firmware("16V5EMS1.107").is_none());
+        let r = BoardRegistry::load(Some(Path::new(r"Z:\definitely\missing\boards")));
+        assert_eq!(r.profiles().len(), 1);
+        assert!(r.load_errors().is_empty());
+        assert!(!r.is_external(r.find_for_firmware("14C4EMS1.1").unwrap()));
+        assert_eq!(BoardRegistry::load(None).profiles(), BoardRegistry::builtin().profiles());
+    }
+
+    #[test]
+    fn registry_external_files_take_precedence() {
+        let d = temp_dir("prec");
+        // Override of the built-in board (same board_id, different model).
+        std::fs::write(
+            d.join("ms-14c4.toml"),
+            MS_14C4_TOML.replace("Prestige 14Evo A11M", "Overridden"),
+        )
+        .unwrap();
+        // A brand-new dual-fan board.
+        std::fs::write(
+            d.join("ms-16v5.toml"),
+            dual_fan_toml().replace("MS-14C4", "MS-16V5").replace("14C4EMS1.", "16V5EMS1."),
+        )
+        .unwrap();
+        std::fs::write(d.join("broken.toml"), "board_id = ").unwrap();
+        std::fs::write(d.join("notes.txt"), "ignored").unwrap();
+
+        let r = BoardRegistry::load(Some(&d));
+        assert_eq!(r.profiles().len(), 2, "override replaces the built-in");
+        let b = r.find_for_firmware("14C4EMS1.116").unwrap();
+        assert_eq!(b.model, "Overridden");
+        assert!(r.is_external(b));
+        let g = r.find_for_firmware("16V5EMS1.107").unwrap();
+        assert_eq!(g.fan_count, 2);
+        assert_eq!(r.load_errors().len(), 1);
+        assert!(r.load_errors()[0].0.ends_with("broken.toml"));
+        assert!(r.known_prefixes().contains(&"16V5EMS1.".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

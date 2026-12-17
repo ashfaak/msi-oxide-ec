@@ -10,6 +10,8 @@
 //! * [`controller`] – [`EcController`]: pacing, read-back verification, retries.
 //! * [`config`] – [`DaemonConfig`]: TOML-serializable Auto-Mode tuning.
 //! * [`auto_mode`] – [`AutoModeEngine`]: pure, deterministic policy state machine.
+//! * [`probe`] – read-only hardware probe for onboarding new boards.
+//! * [`tune`] – pure acoustic calibration math behind `msi-ec tune`.
 
 pub mod acpi_abi;
 pub mod auto_mode;
@@ -19,19 +21,23 @@ pub mod config;
 pub mod controller;
 pub mod curve;
 pub mod error;
+pub mod probe;
+pub mod tune;
 #[cfg(windows)]
 pub mod wmi_backend;
 
 pub use auto_mode::{AutoModeEngine, PolicyDecision, SystemSignals};
 pub use backend::{EcBackend, MockEcBackend};
 pub use board::{
-    BoardProfile, ChargeLimitConfig, DownThresholdMode, FanModeValues, FnSwapConfig,
-    KeyboardBacklightConfig, ShiftModeValues,
+    BitfieldFeatureConfig, BoardProfile, BoardRegistry, ChargeLimitConfig, DownThresholdMode,
+    FanModeValues, FnSwapConfig, KeyboardBacklightConfig, SecondaryFanConfig, ShiftModeValues,
 };
 pub use config::{blend_curves, DaemonConfig};
-pub use controller::{ControllerConfig, EcController, ExpectedState};
+pub use controller::{ControllerConfig, EcController, ExpectedState, GpuFanTelemetry};
+pub use probe::{run_probe_readonly, run_probe_with_write_check, FanBankProbe, ProbeReport, SmbiosInfo, WriteCheck};
 pub use curve::FanCurve;
 pub use error::{EcError, Result};
+pub use tune::{build_sweep_curve, compute_calibration, CalibrationResult, RpmSample};
 #[cfg(windows)]
 pub use wmi_backend::MsiAcpiBackend;
 

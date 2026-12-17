@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use msi_ec_core::{BoardProfile, ControllerConfig, MockEcBackend};
+use msi_ec_core::{BoardProfile, MockEcBackend};
 use msi_ec_daemon::pipe::PipeServer;
 use msi_ec_daemon::runtime::{seeded_mock_backend, DaemonRuntime, RuntimeOptions};
 use msi_ec_daemon::telemetry::{FixedSensors, OsSample};
@@ -98,12 +98,7 @@ fn start_daemon(tag: &str) -> (DaemonRuntime<Arc<MockEcBackend>>, Arc<MockEcBack
         charge_rate_mw: 1_000,
         cpu_util_pct: 12.0,
     });
-    let opts = RuntimeOptions {
-        pipe_name: pipe.clone(),
-        config_path: config_path.clone(),
-        tick_interval: Duration::from_millis(200),
-        controller_config: ControllerConfig::IMMEDIATE,
-    };
+    let opts = RuntimeOptions::hermetic(pipe.clone(), config_path.clone(), Duration::from_millis(200));
     let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).expect("daemon starts");
     assert!(config_path.exists(), "default config auto-created");
     (rt, mock, pipe)

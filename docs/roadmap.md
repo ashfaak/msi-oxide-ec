@@ -16,8 +16,8 @@
 - [x] **Battery Charge Limit (`0xD7`, `0x80 + %`):** `msi-ec charge-limit <50..100>`, `top-up` (one-shot 100% → auto-revert when full or unplugged), and `cancel-top-up`.
 - [x] **Keyboard Backlight (`0xD3`, `0x80..0x83`):** `msi-ec kbd <off|low|med|high|0..3>` with verified read-back *(optional auto-dim on low battery/lid-closed queued)*.
 - [x] **Win / Fn Key Swap (`0xE8`, bit 4):** `msi-ec fn-swap <on|off|toggle>` with verified RMW bit preservation.
-- [ ] **Hardware Fn-Key Event Listener (`root\WMI` → `MSI_Event`):**
-  - Subscribe to MSI's WMI event class so physical Fn hotkeys (Cooler Boost, webcam, profile key) update daemon state cooperatively instead of being overwritten on the next policy tick.
+- [x] **Hardware Fn-Key Event Listener (`root\WMI` → `MSI_Event`):**
+  - Subscribes to `MSI_Event` in `ROOT\WMI` so physical Fn hotkeys (Cooler Boost, keyboard backlight, Win/Fn swap) are adopted cooperatively instead of being overwritten on the next policy tick.
 - *Optional `MS-14C4` read-only probe (`14C4EMS1.116`):* `0x2E`/`0x2F` (`0x0B`), `0x2C` (`0x00`), `0x2D` (`0x04`), `0xBF` (`0x00`), `Get_MasterBattery` (`01 11 ...`) are readable via `MSI_ACPI`.
 
 ### Additional EC Features *(Probed Per Board)*
@@ -34,17 +34,13 @@
 
 ---
 
-## Phase C — Multi-Model Onboarding & Profile Tuning Module
+## Phase C — Multi-Model Onboarding & Profile Tuning Module *(Completed)*
 
-- **Guided Board Onboarding (`msi-ec probe` / `msi-ec-daemon --probe`):**
-  - Reads SMBIOS board/model + `MSI_ACPI` `Get_EC` firmware string.
-  - Safely probes single- vs. dual-fan registers and detects `offset` vs. `absolute` down-threshold encoding.
-  - Probes optional feature registers (`0xD7`, `0xD3`, `0xE8`, `0x2E`, `0xBF`, `0x2C`) read-only first, with opt-in reversible single-byte verification.
-  - Generates a draft `boards/<board_id>.toml` and a GitHub PR-ready hardware compatibility report.
-- **Interactive Anchor & Fan Calibration Wizard (`msi-ec tune`):**
-  - Sweeps fan duty points briefly to characterize the laptop's real **PWM % → RPM** curve so `quiet_max_rpm` and `balanced_max_rpm` match actual acoustics.
-  - Measures the idle thermal floor and recommends wide low-end hysteresis to eliminate fan pulsing.
-  - Guided `quiet_anchor` / `max_anchor` tuning with live preview and automatic rollback if unconfirmed.
+- [x] **Multi-Model `BoardRegistry` & Optional Dual-Fan Schema:** Embedded profiles + `C:\ProgramData\msi-oxide-ec\boards\*.toml` overrides, optional `[gpu_fan]`, `[webcam]`, and `[usb_share]`.
+- [x] **Guided Board Onboarding (`msi-ec probe` / `msi-ec-daemon probe`):**
+  - Reads SMBIOS board/model + `MSI_ACPI` `Get_EC` firmware string, detects single- vs. dual-fan and `offset` vs. `absolute` down-thresholds, probes optional registers, and emits a validated draft `boards/<board_id>.toml` + GitHub PR Markdown report.
+- [x] **Interactive Anchor & Fan Calibration (`msi-ec tune --sweep`):**
+  - Safely sweeps `25% / 40% / 55% / 70%` via TTL-bounded `preview_curve` (with `85 °C` thermal backstop), measures PWM → RPM and idle baseline, and outputs `config.toml` anchor/RPM recommendations.
 
 ---
 
