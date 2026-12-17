@@ -349,13 +349,15 @@ fn main() -> ExitCode {
 
     let native_options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("MSI Oxide EC")
-            .with_inner_size([760.0, 560.0]),
+            .with_title("Oxide EC")
+            .with_icon(Arc::new(icon::build_window_icon()))
+            .with_inner_size([780.0, 580.0])
+            .with_min_inner_size([680.0, 500.0]),
         ..Default::default()
     };
 
     let res = eframe::run_native(
-        "MSI Oxide EC",
+        "Oxide EC",
         native_options,
         Box::new(move |cc| Ok(Box::new(TrayApp::new(cc, shared, tray, start_minimized)))),
     );
