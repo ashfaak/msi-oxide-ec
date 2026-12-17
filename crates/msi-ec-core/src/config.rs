@@ -119,6 +119,19 @@ pub struct DaemonConfig {
     /// `UntilIdle` override expires.
     pub until_idle_settle_secs: f64,
 
+    // --- Keyboard backlight ----------------------------------------------
+    /// Opt-in: drop the keyboard backlight to `kbd_battery_level` while on
+    /// battery.
+    #[serde(default)]
+    pub kbd_auto_dim_on_battery: bool,
+    /// Backlight level used on battery when `kbd_auto_dim_on_battery` is
+    /// set (`0` = off). Must not exceed the board's `max_level`.
+    #[serde(default)]
+    pub kbd_battery_level: u8,
+    /// Opt-in: turn the keyboard backlight off while the lid is closed.
+    #[serde(default)]
+    pub kbd_dim_on_lid_close: bool,
+
     // --- Curves (tables last) ---------------------------------------------
     /// Quietest curve (`blend_t = 0.0`). Wide low-end hysteresis.
     pub quiet_anchor: FanCurve,
@@ -136,6 +149,86 @@ pub struct DaemonConfig {
     /// GPU-fan safe fallback curve. `None` → `safe_fallback_curve`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_safe_fallback_curve: Option<FanCurve>,
+    /// Recurring scheduled top-up. `None` → no schedule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_up_schedule: Option<TopUpSchedule>,
+}
+
+/// Day of the week, as used by [`TopUpSchedule::days`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl Weekday {
+    /// Maps Win32 `SYSTEMTIME::wDayOfWeek` (`0` = Sunday ..= `6` = Saturday).
+    pub fn from_win32_day_of_week(w: u16) -> Option<Self> {
+        Some(match w {
+            0 => Weekday::Sun,
+            1 => Weekday::Mon,
+            2 => Weekday::Tue,
+            3 => Weekday::Wed,
+            4 => Weekday::Thu,
+            5 => Weekday::Fri,
+            6 => Weekday::Sat,
+            _ => return None,
+        })
+    }
+
+    /// The preceding day (`Mon.prev() == Sun`).
+    pub fn prev(self) -> Self {
+        match self {
+            Weekday::Mon => Weekday::Sun,
+            Weekday::Tue => Weekday::Mon,
+            Weekday::Wed => Weekday::Tue,
+            Weekday::Thu => Weekday::Wed,
+            Weekday::Fri => Weekday::Thu,
+            Weekday::Sat => Weekday::Fri,
+            Weekday::Sun => Weekday::Sat,
+        }
+    }
+}
+
+/// A recurring top-up: at `hour:minute` (local time) on `days`, raise the
+/// charge limit to `target_pct`, then revert to `revert_pct` (or the
+/// current limit).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TopUpSchedule {
+    pub enabled: bool,
+    pub hour: u8,
+    pub minute: u8,
+    /// Empty means every day.
+    pub days: Vec<Weekday>,
+    pub target_pct: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revert_pct: Option<u8>,
+}
+
+impl Default for TopUpSchedule {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hour: 6,
+            minute: 0,
+            days: vec![
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri,
+            ],
+            target_pct: 100,
+            revert_pct: None,
+        }
+    }
 }
 
 /// Newest `config.toml` schema version this build understands.
@@ -206,6 +299,10 @@ impl Default for DaemonConfig {
             balanced_max_rpm: 4200,
             until_idle_settle_secs: 15.0,
 
+            kbd_auto_dim_on_battery: false,
+            kbd_battery_level: 0,
+            kbd_dim_on_lid_close: false,
+
             // Proven Prestige 14Evo quiet curve; wide low-end hysteresis
             // stops the fan pulsing around the first threshold.
             quiet_anchor: FanCurve {
@@ -228,6 +325,7 @@ impl Default for DaemonConfig {
             gpu_quiet_anchor: None,
             gpu_max_anchor: None,
             gpu_safe_fallback_curve: None,
+            top_up_schedule: None,
         }
     }
 }
@@ -515,6 +613,48 @@ impl DaemonConfig {
         }
         if !(self.quiet_max_blend_t.is_finite() && (0.0..=1.0).contains(&self.quiet_max_blend_t)) {
             return bad("quiet_max_blend_t must be in 0.0..=1.0");
+        }
+
+        // Keyboard backlight.
+        if let Some(k) = &board.keyboard_backlight {
+            if self.kbd_battery_level > k.max_level {
+                return bad(format!(
+                    "kbd_battery_level {} exceeds the board's max_level {}",
+                    self.kbd_battery_level, k.max_level
+                ));
+            }
+        }
+
+        // Scheduled top-up.
+        if let Some(s) = &self.top_up_schedule {
+            if s.hour > 23 || s.minute > 59 {
+                return bad(format!(
+                    "top_up_schedule time {:02}:{:02} is invalid (hour 0..=23, minute 0..=59)",
+                    s.hour, s.minute
+                ));
+            }
+            if let Some(cl) = &board.charge_limit {
+                if !cl.contains(s.target_pct) {
+                    return bad(format!(
+                        "top_up_schedule.target_pct {} outside the board's {}..={}",
+                        s.target_pct, cl.min_pct, cl.max_pct
+                    ));
+                }
+                if let Some(r) = s.revert_pct {
+                    if !cl.contains(r) {
+                        return bad(format!(
+                            "top_up_schedule.revert_pct {r} outside the board's {}..={}",
+                            cl.min_pct, cl.max_pct
+                        ));
+                    }
+                    if s.target_pct <= r {
+                        return bad(format!(
+                            "top_up_schedule.target_pct ({}) must be > revert_pct ({r})",
+                            s.target_pct
+                        ));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -867,6 +1007,194 @@ mod tests {
                 ..x.quiet_anchor
             })
         });
+    }
+
+    #[test]
+    fn weekday_from_win32_and_prev() {
+        use Weekday::*;
+        let expected = [Sun, Mon, Tue, Wed, Thu, Fri, Sat];
+        for (w, d) in expected.iter().enumerate() {
+            assert_eq!(Weekday::from_win32_day_of_week(w as u16), Some(*d));
+        }
+        assert_eq!(Weekday::from_win32_day_of_week(7), None);
+        assert_eq!(Weekday::from_win32_day_of_week(u16::MAX), None);
+        assert_eq!(Mon.prev(), Sun);
+        assert_eq!(Sun.prev(), Sat);
+        assert_eq!(Thu.prev(), Wed);
+        // prev() walks the whole week back to the start.
+        let mut d = Wed;
+        for _ in 0..7 {
+            d = d.prev();
+        }
+        assert_eq!(d, Wed);
+    }
+
+    #[test]
+    fn keyboard_and_schedule_defaults() {
+        let c = DaemonConfig::default();
+        assert!(!c.kbd_auto_dim_on_battery);
+        assert_eq!(c.kbd_battery_level, 0);
+        assert!(!c.kbd_dim_on_lid_close);
+        assert_eq!(c.top_up_schedule, None);
+        let text = c.to_toml_string().unwrap();
+        assert!(!text.contains("top_up_schedule"), "{text}");
+        // Older files without the keys get the defaults.
+        let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
+        assert!(!old.kbd_auto_dim_on_battery);
+        assert_eq!(old.top_up_schedule, None);
+
+        let s = TopUpSchedule::default();
+        assert!(!s.enabled);
+        assert_eq!(
+            (s.hour, s.minute, s.target_pct, s.revert_pct),
+            (6, 0, 100, None)
+        );
+        assert_eq!(
+            s.days,
+            [
+                Weekday::Mon,
+                Weekday::Tue,
+                Weekday::Wed,
+                Weekday::Thu,
+                Weekday::Fri
+            ]
+        );
+    }
+
+    #[test]
+    fn top_up_schedule_toml_roundtrip() {
+        let c = DaemonConfig {
+            kbd_auto_dim_on_battery: true,
+            kbd_battery_level: 1,
+            kbd_dim_on_lid_close: true,
+            top_up_schedule: Some(TopUpSchedule {
+                enabled: true,
+                hour: 5,
+                minute: 30,
+                days: vec![Weekday::Sat, Weekday::Sun],
+                target_pct: 90,
+                revert_pct: Some(60),
+            }),
+            gpu_max_anchor: Some(DaemonConfig::default().max_anchor),
+            ..Default::default()
+        };
+        let text = c.to_toml_string().unwrap();
+        assert!(text.contains("[top_up_schedule]"), "{text}");
+        assert!(text.contains("kbd_battery_level = 1"), "{text}");
+        assert_eq!(DaemonConfig::from_toml_str(&text).unwrap(), c);
+        c.validate(&board()).unwrap();
+
+        // Partial table: missing keys take TopUpSchedule's defaults.
+        let p = DaemonConfig::from_toml_str(
+            "kbd_auto_dim_on_battery = true\n\n[top_up_schedule]\nenabled = true\ndays = [\"mon\", \"sun\"]\n",
+        )
+        .unwrap();
+        assert!(p.kbd_auto_dim_on_battery);
+        let s = p.top_up_schedule.clone().unwrap();
+        assert!(s.enabled);
+        assert_eq!(s.days, [Weekday::Mon, Weekday::Sun]);
+        assert_eq!(
+            (s.hour, s.minute, s.target_pct, s.revert_pct),
+            (6, 0, 100, None)
+        );
+        p.validate(&board()).unwrap();
+
+        // Empty days (= every day) round-trip.
+        let every = DaemonConfig {
+            top_up_schedule: Some(TopUpSchedule {
+                days: vec![],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            DaemonConfig::from_toml_str(&every.to_toml_string().unwrap()).unwrap(),
+            every
+        );
+
+        // Unknown keys and bad day names are rejected.
+        assert!(DaemonConfig::from_toml_str("[top_up_schedule]\nhours = 5\n").is_err());
+        assert!(DaemonConfig::from_toml_str("[top_up_schedule]\ndays = [\"monday\"]\n").is_err());
+    }
+
+    #[test]
+    fn top_up_schedule_validation() {
+        let b = board(); // charge limit 50..=100
+        let with = |f: &dyn Fn(&mut TopUpSchedule)| {
+            let mut s = TopUpSchedule::default();
+            f(&mut s);
+            DaemonConfig {
+                top_up_schedule: Some(s),
+                ..Default::default()
+            }
+        };
+        with(&|_| {}).validate(&b).unwrap();
+        with(&|s| {
+            s.hour = 23;
+            s.minute = 59;
+            s.target_pct = 80;
+            s.revert_pct = Some(50);
+        })
+        .validate(&b)
+        .unwrap();
+
+        for bad in [
+            with(&|s| s.hour = 24),
+            with(&|s| s.minute = 60),
+            with(&|s| s.target_pct = 40),
+            with(&|s| s.target_pct = 101),
+            with(&|s| s.revert_pct = Some(40)),
+            with(&|s| {
+                s.target_pct = 80;
+                s.revert_pct = Some(80);
+            }),
+            with(&|s| {
+                s.target_pct = 70;
+                s.revert_pct = Some(80);
+            }),
+        ] {
+            assert!(
+                matches!(bad.validate(&b), Err(EcError::InvalidConfig(_))),
+                "{:?}",
+                bad.top_up_schedule
+            );
+        }
+
+        // Without a charge-limit register only the time is checked.
+        let mut no_cl = board();
+        no_cl.charge_limit = None;
+        with(&|s| {
+            s.target_pct = 40;
+            s.revert_pct = Some(90);
+        })
+        .validate(&no_cl)
+        .unwrap();
+        assert!(with(&|s| s.hour = 24).validate(&no_cl).is_err());
+    }
+
+    #[test]
+    fn kbd_battery_level_validated_against_board() {
+        let b = board(); // max_level 3
+        for lvl in 0..=3 {
+            DaemonConfig {
+                kbd_battery_level: lvl,
+                ..Default::default()
+            }
+            .validate(&b)
+            .unwrap();
+        }
+        let too_bright = DaemonConfig {
+            kbd_battery_level: 4,
+            ..Default::default()
+        };
+        assert!(matches!(
+            too_bright.validate(&b),
+            Err(EcError::InvalidConfig(m)) if m.contains("kbd_battery_level")
+        ));
+        // Boards without a backlight don't constrain the level.
+        let mut no_kbd = board();
+        no_kbd.keyboard_backlight = None;
+        too_bright.validate(&no_kbd).unwrap();
     }
 
     #[test]

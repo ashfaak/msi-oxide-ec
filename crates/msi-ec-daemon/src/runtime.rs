@@ -36,9 +36,10 @@ use crate::os_power::{NoopOsPowerActuator, OsPowerActuator, WindowsOsPowerActuat
 use crate::pipe::{PipeServer, RequestHandler};
 use crate::presence::PresenceTracker;
 use crate::state_store::{
-    self, PersistedState, PersistedTopUp, DEFAULT_TOP_UP_UNPLUG_DEBOUNCE, STATE_SCHEMA_VERSION,
+    self, LocalWallClock, PersistedState, PersistedTopUp, DEFAULT_TOP_UP_UNPLUG_DEBOUNCE,
+    STATE_SCHEMA_VERSION,
 };
-use crate::telemetry::{OsSample, OsSensors};
+use crate::telemetry::{BatteryHealth, OsSample, OsSensors};
 use crate::wmi_events::MsiEventWatcher;
 
 /// Default policy tick interval.
@@ -272,6 +273,26 @@ pub enum PresenceEvent {
 // Shared state
 // ---------------------------------------------------------------------------
 
+/// An active keyboard backlight auto-dim (battery and/or lid closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KbdAutoDimState {
+    /// Level restored once neither trigger holds any more.
+    saved_level: u8,
+    /// Level the daemon last wrote; a different EC value at restore time
+    /// means the user changed it (Fn key / other tool), so it is kept.
+    written_level: u8,
+    on_battery: bool,
+    on_lid_closed: bool,
+}
+
+/// Copies the cached battery wear data into a telemetry snapshot.
+fn apply_battery_health(t: &mut msi_ec_protocol::TelemetrySnapshot, h: BatteryHealth) {
+    t.battery_design_capacity_mwh = h.design_capacity_mwh;
+    t.battery_full_capacity_mwh = h.full_capacity_mwh;
+    t.battery_health_pct = h.health_pct;
+    t.battery_cycle_count = h.cycle_count;
+}
+
 struct State {
     engine: AutoModeEngine,
     presence: PresenceTracker,
@@ -312,6 +333,16 @@ struct State {
     /// The last GPU curve write failed verification: retry next tick.
     gpu_write_pending: bool,
     os_power: Box<dyn OsPowerActuator>,
+    /// Local date (`YYYY-MM-DD`) the scheduled top-up last fired (persisted).
+    last_scheduled_top_up_date: Option<String>,
+    /// Local wall clock for the top-up schedule (injectable for tests).
+    clock: Box<dyn Fn() -> LocalWallClock + Send>,
+    /// Active keyboard backlight auto-dim, if any.
+    kbd_auto_dim: Option<KbdAutoDimState>,
+    /// AC / lid state seen by the previous auto-dim check (`None` = not yet
+    /// seen, so the first observation never counts as a transition).
+    last_ac_for_kbd: Option<bool>,
+    last_lid_for_kbd: Option<bool>,
     wake_pending: bool,
     shutdown: bool,
 }
@@ -433,6 +464,9 @@ impl<B: EcBackend> Shared<B> {
         st.last_os = os;
         st.presence.set_ac_online(os.ac_online);
         self.check_top_up_locked(st, os);
+        self.maybe_trigger_scheduled_top_up_locked(st, os);
+        let lid_open = st.presence.lid_open();
+        self.update_kbd_auto_dim_locked(st, os.ac_online, lid_open);
         if !Self::should_pause_for_standby(st) {
             return;
         }
@@ -545,26 +579,36 @@ impl<B: EcBackend> Shared<B> {
         })
     }
 
-    /// Writes (`Some`) or deletes (`None`) the persisted top-up. A no-op
-    /// without a state path.
-    fn persist_top_up(&self, top_up: Option<PersistedTopUp>) -> Result<(), String> {
+    /// Writes the persisted top-up and last scheduled top-up date; deletes
+    /// `state.json` when both are `None`. A no-op without a state path.
+    fn persist_top_up_state(
+        &self,
+        top_up: Option<PersistedTopUp>,
+        last_scheduled_top_up_date: Option<&str>,
+    ) -> Result<(), String> {
         let Some(path) = self.state_path.as_deref() else {
             return Ok(());
         };
-        match top_up {
-            Some(t) => state_store::save(
-                path,
-                &PersistedState {
-                    schema_version: STATE_SCHEMA_VERSION,
-                    board_id: self.controller.board().board_id.clone(),
-                    top_up: Some(t),
-                },
-                self.lock_state_acl,
-            ),
-            None => {
-                state_store::remove(path);
-                Ok(())
-            }
+        if top_up.is_none() && last_scheduled_top_up_date.is_none() {
+            state_store::remove(path);
+            return Ok(());
+        }
+        state_store::save(
+            path,
+            &PersistedState {
+                schema_version: STATE_SCHEMA_VERSION,
+                board_id: self.controller.board().board_id.clone(),
+                top_up,
+                last_scheduled_top_up_date: last_scheduled_top_up_date.map(str::to_owned),
+            },
+            self.lock_state_acl,
+        )
+    }
+
+    /// Persists "no active top-up" (keeping the last scheduled date).
+    fn persist_no_top_up_locked(&self, st: &State) {
+        if let Err(e) = self.persist_top_up_state(None, st.last_scheduled_top_up_date.as_deref()) {
+            warn!("cannot update persisted top-up state: {e}");
         }
     }
 
@@ -578,7 +622,7 @@ impl<B: EcBackend> Shared<B> {
         st.top_up_started_at_unix = None;
         st.top_up_ac_offline_since = None;
         st.state_warning = None;
-        let _ = self.persist_top_up(None);
+        self.persist_no_top_up_locked(st);
     }
 
     /// Startup: resumes a top-up persisted by a previous run.
@@ -612,8 +656,13 @@ impl<B: EcBackend> Shared<B> {
             state_store::remove(path);
             return;
         }
+        // Remembered even when the top-up itself is dropped, so a restart
+        // inside the schedule window does not fire it a second time.
+        st.last_scheduled_top_up_date = persisted.last_scheduled_top_up_date.clone();
         let (Some(top_up), Some(cl)) = (persisted.top_up, board.charge_limit) else {
-            state_store::remove(path);
+            if persisted.top_up.is_some() || st.last_scheduled_top_up_date.is_none() {
+                self.persist_no_top_up_locked(st);
+            }
             return;
         };
         let target = top_up.target_pct.clamp(cl.min_pct, cl.max_pct);
@@ -632,7 +681,7 @@ impl<B: EcBackend> Shared<B> {
                     target,
                     "persisted top-up not resumed: EC no longer holds its target (EC untouched)"
                 );
-                state_store::remove(path);
+                self.persist_no_top_up_locked(st);
                 return;
             }
             Err(e) => return untrusted(st, format!("cannot read the EC charge limit: {e}")),
@@ -642,7 +691,7 @@ impl<B: EcBackend> Shared<B> {
                 Ok(_) => {
                     info!("persisted top-up expired ({why}): charge limit restored to {revert}%");
                     st.expected.charge_limit_pct = Some(revert);
-                    state_store::remove(path);
+                    self.persist_no_top_up_locked(st);
                 }
                 // State kept: the next start retries the revert.
                 Err(e) => untrusted(
@@ -709,6 +758,8 @@ impl<B: EcBackend> Shared<B> {
                         "keyboard backlight changed by hardware key: adopted"
                     );
                     st.expected.keyboard_backlight = Some(level);
+                    // The user picked a level: never "restore" over it.
+                    st.kbd_auto_dim = None;
                 }
                 Ok(_) => {}
                 Err(e) => debug!("hotkey adoption: keyboard backlight unreadable: {e}"),
@@ -821,17 +872,21 @@ impl<B: EcBackend> Shared<B> {
         let os = st.sensors.sample();
         st.last_os = os;
         self.check_top_up_locked(st, os);
+        self.maybe_trigger_scheduled_top_up_locked(st, os);
         self.adopt_hardware_hotkeys_locked(st);
+        let lid_open = st.presence.lid_open();
+        self.update_kbd_auto_dim_locked(st, os.ac_online, lid_open);
         let low_load = st.engine.config().low_load_cpu_pct;
         st.presence.set_ac_online(os.ac_online);
         st.presence.set_cpu_idle(os.cpu_util_pct < low_load);
 
-        let telem = self.controller.read_telemetry_ec(
+        let mut telem = self.controller.read_telemetry_ec(
             os.ac_online,
             os.battery_pct,
             os.charge_rate_mw,
             os.cpu_util_pct,
         )?;
+        apply_battery_health(&mut telem, os.battery_health);
         let signals = SystemSignals {
             cpu_temp_c: telem.cpu_temp_c,
             fan_rpm: telem.fan_rpm,
@@ -977,12 +1032,13 @@ impl<B: EcBackend> Shared<B> {
     fn status(&self) -> Result<StatusSnapshot, EcError> {
         let st = self.lock_state();
         let os = st.last_os;
-        let telemetry = self.controller.read_telemetry_ec(
+        let mut telemetry = self.controller.read_telemetry_ec(
             os.ac_online,
             os.battery_pct,
             os.charge_rate_mw,
             os.cpu_util_pct,
         )?;
+        apply_battery_health(&mut telemetry, os.battery_health);
         let d = st.last_decision.as_ref();
         Ok(StatusSnapshot {
             telemetry,
@@ -1183,9 +1239,8 @@ impl<B: EcBackend> Shared<B> {
             None if st.top_up_active && st.top_up_revert_pct.is_some() => {
                 st.top_up_revert_pct.unwrap_or(DEFAULT_TOP_UP_REVERT_PCT)
             }
-            None => match self.controller.read_charge_limit() {
-                Ok(Some(cur)) if cur < target => cur,
-                Ok(_) | Err(EcError::UnknownRegisterValue { .. }) => Self::fallback_revert_pct(&st),
+            None => match self.default_revert_pct(&st, target) {
+                Ok(p) => p,
                 Err(e) => return ec_error_response(&e),
             },
         };
@@ -1195,21 +1250,58 @@ impl<B: EcBackend> Shared<B> {
                 "top-up target {target}% must be greater than revert limit {revert}%"
             )));
         }
-        // Write-ahead: persist before raising the limit, so a crash can never
-        // leave a raised limit that no restarted daemon knows to revert.
-        let previous = Self::current_top_up(&st);
+        match self.begin_top_up_locked(&mut st, target, revert) {
+            Ok(v) => {
+                let note = format!(
+                    "top-up started: charge limit {target}%; auto-reverts to {revert}% \
+                     when the battery reaches {complete}% or AC is unplugged"
+                );
+                info!("{note}");
+                self.preference_applied(&mut st, v, note)
+            }
+            Err(r) => r,
+        }
+    }
+
+    /// Revert limit for a top-up to `target` when none is given: the
+    /// current EC limit if it is below `target`, else the config fallback.
+    fn default_revert_pct(&self, st: &State, target: u8) -> Result<u8, EcError> {
+        match self.controller.read_charge_limit() {
+            Ok(Some(cur)) if cur < target => Ok(cur),
+            Ok(_) | Err(EcError::UnknownRegisterValue { .. }) => Ok(Self::fallback_revert_pct(st)),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Starts (or restarts) a top-up with validated `target` > `revert`.
+    ///
+    /// Write-ahead: the state is persisted before the limit is raised, so a
+    /// crash can never leave a raised limit that no restarted daemon knows
+    /// to revert. If the EC write fails, the earlier persisted state
+    /// (nothing, or a still-running top-up) is restored. `Err` carries the
+    /// IPC error response.
+    #[allow(clippy::result_large_err)]
+    fn begin_top_up_locked(
+        &self,
+        st: &mut State,
+        target: u8,
+        revert: u8,
+    ) -> Result<RegisterVerification, Response> {
+        let previous = Self::current_top_up(st);
         let started_at_unix = state_store::now_unix_secs();
         let next = PersistedTopUp {
             target_pct: target,
             revert_pct: revert,
             started_at_unix,
         };
-        if let Err(e) = self.persist_top_up(Some(next)) {
-            warn!("start_top_up: {e}; charge limit unchanged");
-            return Response::error(
+        if let Err(e) =
+            self.persist_top_up_state(Some(next), st.last_scheduled_top_up_date.as_deref())
+        {
+            warn!("start top-up: {e}; charge limit unchanged");
+            return Err(Response::error(
                 error_codes::INTERNAL,
                 format!("cannot persist top-up state ({e}); charge limit unchanged"),
-            );
+            ));
         }
         st.state_warning = None;
         match self.controller.set_charge_limit(target) {
@@ -1220,22 +1312,211 @@ impl<B: EcBackend> Shared<B> {
                 st.top_up_started_at_unix = Some(started_at_unix);
                 st.top_up_ac_offline_since = None;
                 st.expected.charge_limit_pct = Some(target);
-                let note = format!(
-                    "top-up started: charge limit {target}%; auto-reverts to {revert}% \
-                     when the battery reaches {complete}% or AC is unplugged"
-                );
-                info!("{note}");
-                self.preference_applied(&mut st, v, note)
+                Ok(v)
             }
             Err(e) => {
-                warn!("start_top_up failed: {e}");
-                // Roll back to whatever was persisted before (nothing, or the
-                // still-running earlier top-up).
-                if let Err(re) = self.persist_top_up(previous) {
-                    warn!("start_top_up: rolling back persisted state failed: {re}");
+                warn!("start top-up failed: {e}");
+                if let Err(re) =
+                    self.persist_top_up_state(previous, st.last_scheduled_top_up_date.as_deref())
+                {
+                    warn!("start top-up: rolling back persisted state failed: {re}");
                 }
-                ec_error_response(&e)
+                Err(ec_error_response(&e))
             }
+        }
+    }
+
+    /// Fires the configured recurring top-up once per scheduled day: when
+    /// the schedule window is open (see
+    /// [`state_store::scheduled_top_up_due_date`]), AC is online, no top-up
+    /// is running, the board has a charge limit and the battery is below
+    /// the completion threshold. The fired date is persisted with the
+    /// write-ahead state; a failed start forgets it so the next tick
+    /// inside the window retries.
+    fn maybe_trigger_scheduled_top_up_locked(&self, st: &mut State, os: OsSample) {
+        let Some(schedule) = st.engine.config().top_up_schedule.clone() else {
+            return;
+        };
+        if !os.ac_online || st.top_up_active {
+            return;
+        }
+        let Some(cl) = self.controller.board().charge_limit else {
+            return;
+        };
+        let now = (st.clock)();
+        let Some(date) = state_store::scheduled_top_up_due_date(
+            &schedule,
+            now,
+            st.last_scheduled_top_up_date.as_deref(),
+        ) else {
+            return;
+        };
+        let target = schedule.target_pct.clamp(cl.min_pct, cl.max_pct);
+        let complete = if target >= cl.max_pct {
+            st.engine.config().top_up_complete_pct
+        } else {
+            target
+        };
+        if os.battery_pct >= complete {
+            debug!(
+                battery = os.battery_pct,
+                complete, "scheduled top-up due but the battery is already charged"
+            );
+            return;
+        }
+        let revert = match schedule.revert_pct {
+            Some(p) => p,
+            None => match self.default_revert_pct(st, target) {
+                Ok(p) => p,
+                Err(e) => {
+                    warn!("scheduled top-up: cannot read the charge limit (will retry): {e}");
+                    return;
+                }
+            },
+        }
+        .clamp(cl.min_pct, cl.max_pct);
+        if target <= revert {
+            debug!(
+                target,
+                revert, "scheduled top-up skipped: target is not above the revert limit"
+            );
+            return;
+        }
+        let prev_date = st.last_scheduled_top_up_date.replace(date.clone());
+        match self.begin_top_up_locked(st, target, revert) {
+            Ok(v) => {
+                let note = format!(
+                    "scheduled top-up ({date}) started: charge limit {target}%; auto-reverts \
+                     to {revert}% when the battery reaches {complete}% or AC is unplugged"
+                );
+                info!("{note}");
+                st.last_receipt =
+                    Some(VerificationReceipt::from_operations(vec![v]).with_note(note));
+            }
+            Err(_) => {
+                st.last_scheduled_top_up_date = prev_date;
+                self.persist_no_top_up_locked(st);
+                warn!("scheduled top-up ({date}) could not start; will retry inside the window");
+            }
+        }
+    }
+
+    /// Event-driven keyboard backlight auto-dim (opt-in via
+    /// `kbd_auto_dim_on_battery` / `kbd_dim_on_lid_close`).
+    ///
+    /// Only AC-online → battery and lid-open → closed *transitions* dim, so
+    /// starting the daemon on battery or with the lid closed never does. The
+    /// pre-dim level is restored once both triggers have cleared, but only
+    /// if the EC still holds the level the daemon wrote: a manual change in
+    /// between (Fn key, IPC, another tool) wins.
+    fn update_kbd_auto_dim_locked(&self, st: &mut State, ac_online: bool, lid_open: bool) {
+        let Some(kb) = self.controller.board().keyboard_backlight else {
+            return;
+        };
+        let cfg = st.engine.config();
+        let dim_on_battery = cfg.kbd_auto_dim_on_battery;
+        let dim_on_lid = cfg.kbd_dim_on_lid_close;
+        let battery_level = cfg.kbd_battery_level.min(kb.max_level);
+        let prev_ac = st.last_ac_for_kbd.replace(ac_online);
+        let prev_lid = st.last_lid_for_kbd.replace(lid_open);
+
+        let mut on_battery = st.kbd_auto_dim.is_some_and(|s| s.on_battery);
+        let mut on_lid_closed = st.kbd_auto_dim.is_some_and(|s| s.on_lid_closed);
+        let mut dim = false;
+        match (prev_ac, ac_online) {
+            (Some(true), false) if dim_on_battery => {
+                on_battery = true;
+                dim = true;
+            }
+            (Some(false), true) => on_battery = false,
+            _ => {}
+        }
+        match (prev_lid, lid_open) {
+            (Some(true), false) if dim_on_lid => {
+                on_lid_closed = true;
+                dim = true;
+            }
+            (Some(false), true) => on_lid_closed = false,
+            _ => {}
+        }
+
+        if dim {
+            let current = match self.controller.read_keyboard_backlight() {
+                Ok(Some(l)) => l,
+                Ok(None) => return,
+                Err(e) => {
+                    warn!("keyboard auto-dim: reading the backlight failed: {e}");
+                    return;
+                }
+            };
+            let mut s = st.kbd_auto_dim.unwrap_or(KbdAutoDimState {
+                saved_level: current,
+                written_level: current,
+                on_battery: false,
+                on_lid_closed: false,
+            });
+            s.on_battery = on_battery;
+            s.on_lid_closed = on_lid_closed;
+            let target = if on_lid_closed { 0 } else { battery_level };
+            if current > target {
+                match self.controller.set_keyboard_backlight(target) {
+                    Ok(_) => {
+                        info!(
+                            from = current,
+                            to = target,
+                            on_battery,
+                            lid_closed = on_lid_closed,
+                            "keyboard backlight auto-dimmed"
+                        );
+                        s.written_level = target;
+                        st.expected.keyboard_backlight = Some(target);
+                    }
+                    Err(e) => warn!("keyboard auto-dim: writing level {target} failed: {e}"),
+                }
+            } else {
+                // Already at or below the target: nothing to write, and the
+                // current level is what a restore must find untouched.
+                s.written_level = current;
+            }
+            st.kbd_auto_dim = Some(s);
+            return;
+        }
+
+        let Some(mut s) = st.kbd_auto_dim else {
+            return;
+        };
+        if on_battery || on_lid_closed {
+            s.on_battery = on_battery;
+            s.on_lid_closed = on_lid_closed;
+            st.kbd_auto_dim = Some(s);
+            return;
+        }
+        st.kbd_auto_dim = None;
+        match self.controller.read_keyboard_backlight() {
+            Ok(Some(cur)) if cur == s.written_level => {
+                if cur == s.saved_level {
+                    return;
+                }
+                match self.controller.set_keyboard_backlight(s.saved_level) {
+                    Ok(_) => {
+                        info!(
+                            level = s.saved_level,
+                            "keyboard backlight auto-dim restored"
+                        );
+                        st.expected.keyboard_backlight = Some(s.saved_level);
+                    }
+                    Err(e) => warn!(
+                        "keyboard auto-dim: restoring level {} failed: {e}",
+                        s.saved_level
+                    ),
+                }
+            }
+            Ok(cur) => info!(
+                ec = ?cur,
+                dimmed_to = s.written_level,
+                "keyboard backlight changed while dimmed: keeping the user's level"
+            ),
+            Err(e) => warn!("keyboard auto-dim: reading the backlight failed, not restoring: {e}"),
         }
     }
 
@@ -1370,6 +1651,8 @@ impl<B: EcBackend> Shared<B> {
                 match self.controller.set_keyboard_backlight(level) {
                     Ok(v) => {
                         st.expected.keyboard_backlight = Some(level);
+                        // An explicit level ends any auto-dim (no restore).
+                        st.kbd_auto_dim = None;
                         self.preference_applied(
                             &mut st,
                             v,
@@ -1582,6 +1865,11 @@ impl<B: EcBackend> Shared<B> {
                     // the debounce): a forgotten 100% limit is exactly what
                     // it must avoid.
                     self.check_top_up_locked(&mut st, os);
+                    // A scheduled top-up still fires while the display is
+                    // off (e.g. an early-morning charge on a docked laptop).
+                    self.maybe_trigger_scheduled_top_up_locked(&mut st, os);
+                    let lid_open = st.presence.lid_open();
+                    self.update_kbd_auto_dim_locked(&mut st, os.ac_online, lid_open);
                     let shift = if os.ac_online {
                         ShiftMode::Silent
                     } else {
@@ -1739,6 +2027,11 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 } else {
                     Box::new(WindowsOsPowerActuator::new())
                 },
+                last_scheduled_top_up_date: None,
+                clock: Box::new(state_store::local_wall_clock),
+                kbd_auto_dim: None,
+                last_ac_for_kbd: None,
+                last_lid_for_kbd: None,
                 wake_pending: false,
                 shutdown: false,
             }),
@@ -1807,8 +2100,17 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             PresenceEvent::UserPresent(v) => st.presence.set_user_present(v),
             PresenceEvent::SessionLocked(v) => st.presence.set_session_locked(v),
             PresenceEvent::PowerStatusChanged => {}
-            PresenceEvent::ResumeAutomatic => st.presence.on_resume_automatic(),
+            PresenceEvent::ResumeAutomatic => {
+                st.presence.on_resume_automatic();
+                // A wake (e.g. a scheduled wake timer) inside the schedule
+                // window starts the top-up before the system sleeps again.
+                let os = st.sensors.sample();
+                st.last_os = os;
+                self.shared
+                    .maybe_trigger_scheduled_top_up_locked(&mut st, os);
+            }
         }
+        // Sets `wake_pending` so the ticker runs at once.
         self.shared.wake(&mut st);
     }
 
@@ -2569,6 +2871,7 @@ mod tests {
                 revert_pct,
                 started_at_unix: started_at,
             }),
+            last_scheduled_top_up_date: None,
         }
     }
 
@@ -3447,6 +3750,7 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
                     revert_pct: 60,
                     started_at_unix: state_store::now_unix_secs(),
                 }),
+                last_scheduled_top_up_date: None,
             },
             false,
         )
@@ -3467,5 +3771,241 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
         let fm_raw = mock.read_byte(b.fan_mode_reg).unwrap();
         assert_eq!(b.fan_modes.decode(fm_raw), Some(FanMode::Auto));
         assert!(!sp.exists());
+    }
+
+    #[test]
+    fn scheduled_top_up_fires_once_in_window_and_dedupes() {
+        let dir =
+            std::env::temp_dir().join(format!("msi-oxide-ec-sched-topup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let state_path = dir.join("state.json");
+
+        let cfg = DaemonConfig {
+            top_up_schedule: Some(msi_ec_core::TopUpSchedule {
+                enabled: true,
+                hour: 6,
+                minute: 30,
+                days: vec![msi_ec_core::Weekday::Mon],
+                target_pct: 100,
+                revert_pct: Some(60),
+            }),
+            ..Default::default()
+        };
+        std::fs::write(&cfg_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let sensors = SharedSensors(Arc::new(Mutex::new(OsSample {
+            ac_online: true,
+            battery_pct: 60,
+            ..Default::default()
+        })));
+        let clock_val = Arc::new(Mutex::new(state_store::LocalWallClock {
+            year: 2026,
+            month: 3,
+            day: 2,
+            weekday: msi_ec_core::Weekday::Mon,
+            hour: 6,
+            minute: 15,
+        }));
+        let mock = Arc::new(seeded_mock_backend());
+        let mut opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-sched-{}", std::process::id()),
+            cfg_path,
+            Duration::from_secs(3600),
+        );
+        opts.state_path = Some(state_path.clone());
+        let mut rt =
+            DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors.clone()), opts.clone())
+                .unwrap();
+        {
+            let mut st = rt.shared.lock_state();
+            let c = Arc::clone(&clock_val);
+            st.clock = Box::new(move || *c.lock().unwrap());
+        }
+
+        // Before 06:30: nothing fires.
+        tick(&rt);
+        assert!(!status_of(&rt).top_up_active);
+
+        // Inside [06:30, 07:00): triggers scheduled top-up and persists date.
+        *clock_val.lock().unwrap() = state_store::LocalWallClock {
+            year: 2026,
+            month: 3,
+            day: 2,
+            weekday: msi_ec_core::Weekday::Mon,
+            hour: 6,
+            minute: 40,
+        };
+        tick(&rt);
+        let st_snap = status_of(&rt);
+        assert!(st_snap.top_up_active);
+        assert_eq!(st_snap.telemetry.charge_limit_pct, Some(100));
+
+        // Cancelling does not re-trigger on the same day, even across restart.
+        let _ = rt.handle_request(Request::CancelTopUp);
+        assert!(!status_of(&rt).top_up_active);
+        tick(&rt);
+        assert!(!status_of(&rt).top_up_active);
+        rt.shutdown();
+
+        let mut rt2 = DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).unwrap();
+        {
+            let mut st = rt2.shared.lock_state();
+            let c = Arc::clone(&clock_val);
+            st.clock = Box::new(move || *c.lock().unwrap());
+        }
+        tick(&rt2);
+        assert!(!status_of(&rt2).top_up_active);
+        rt2.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn start_kbd_test(
+        tag: &str,
+        initial_os: OsSample,
+        initial_kbd: u8,
+        dim_on_battery: bool,
+        dim_on_lid: bool,
+    ) -> (
+        DaemonRuntime<Arc<MockEcBackend>>,
+        SharedSensors,
+        Arc<MockEcBackend>,
+    ) {
+        let cfg_path = temp_config(tag);
+        let _ = std::fs::remove_file(&cfg_path);
+        if let Some(p) = cfg_path.parent() {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let cfg = DaemonConfig {
+            kbd_auto_dim_on_battery: dim_on_battery,
+            kbd_battery_level: 0,
+            kbd_dim_on_lid_close: dim_on_lid,
+            ..Default::default()
+        };
+        std::fs::write(&cfg_path, cfg.to_toml_string().unwrap()).unwrap();
+
+        let b = BoardProfile::ms_14c4();
+        let mock = Arc::new(seeded_mock_backend());
+        mock.poke(
+            b.keyboard_backlight.unwrap().reg,
+            b.keyboard_backlight.unwrap().encode(initial_kbd),
+        );
+        let sensors = SharedSensors(Arc::new(Mutex::new(initial_os)));
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-{tag}-{}", std::process::id()),
+            cfg_path,
+            Duration::from_secs(3600),
+        );
+        let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors.clone()), opts).unwrap();
+        (rt, sensors, mock)
+    }
+
+    #[test]
+    fn kbd_auto_dim_dims_on_battery_and_restores_on_ac() {
+        let (rt, sensors, _) = start_kbd_test(
+            "kbd-ac-bat",
+            OsSample {
+                ac_online: true,
+                battery_pct: 80,
+                ..Default::default()
+            },
+            3,
+            true,
+            false,
+        );
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(3));
+
+        // AC -> Battery dims to 0.
+        sensors.set(|o| o.ac_online = false);
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(0));
+
+        // Battery -> AC restores 3.
+        sensors.set(|o| o.ac_online = true);
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(3));
+    }
+
+    #[test]
+    fn kbd_auto_dim_skips_restore_after_manual_fn_change() {
+        let (rt, sensors, mock) = start_kbd_test(
+            "kbd-fn",
+            OsSample {
+                ac_online: true,
+                battery_pct: 80,
+                ..Default::default()
+            },
+            3,
+            true,
+            false,
+        );
+        sensors.set(|o| o.ac_online = false);
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(0));
+
+        // User presses Fn key on battery to set level 2.
+        let k = rt.controller().board().keyboard_backlight.unwrap();
+        mock.poke(k.reg, k.encode(2));
+
+        // Battery -> AC must NOT overwrite the user's manual level 2.
+        sensors.set(|o| o.ac_online = true);
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(2));
+    }
+
+    #[test]
+    fn kbd_auto_dim_holds_until_both_battery_and_lid_clear() {
+        let (rt, sensors, _) = start_kbd_test(
+            "kbd-both",
+            OsSample {
+                ac_online: true,
+                battery_pct: 80,
+                ..Default::default()
+            },
+            2,
+            true,
+            true,
+        );
+
+        // AC -> Battery dims to 0.
+        sensors.set(|o| o.ac_online = false);
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(0));
+
+        // Lid closes while display stays on (docked/test) -> stays 0.
+        {
+            let mut st = rt.shared.lock_state();
+            st.presence.set_lid_open(false);
+        }
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(0));
+
+        // AC returns while lid is still closed -> stays 0.
+        sensors.set(|o| o.ac_online = true);
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(0));
+
+        // Lid opens while AC is online -> both reasons cleared -> restores 2.
+        rt.notify(PresenceEvent::LidOpen(true));
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(2));
+    }
+
+    #[test]
+    fn kbd_auto_dim_does_not_dim_on_startup_while_on_battery() {
+        let (rt, _, _) = start_kbd_test(
+            "kbd-startup-bat",
+            OsSample {
+                ac_online: false,
+                battery_pct: 80,
+                ..Default::default()
+            },
+            2,
+            true,
+            false,
+        );
+        tick(&rt);
+        assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(2));
     }
 }

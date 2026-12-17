@@ -105,6 +105,7 @@ fn start_daemon(
         battery_pct: 90,
         charge_rate_mw: 1_000,
         cpu_util_pct: 12.0,
+        battery_health: Default::default(),
     });
     let opts = RuntimeOptions::hermetic(
         pipe.clone(),

@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve};
+use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve, TopUpSchedule, Weekday};
 use msi_ec_protocol::{
     BoardCapabilities, ContextHint, FanCurveSpec, FanTarget, NoiseBudget, OverrideDuration,
-    Request, Response, ShiftMode, StatusSnapshot, WIRE_PROTOCOL_VERSION,
+    Request, Response, ShiftMode, StatusSnapshot, TelemetrySnapshot, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::icon::{build_tray_icon, TrayVisualState};
@@ -1020,6 +1020,13 @@ impl TrayApp {
                     );
                 });
 
+                if let Some(health) = format_battery_health(&st.telemetry) {
+                    ui.label(egui::RichText::new(health).size(11.5).color(p.text_muted))
+                        .on_hover_text(
+                            "Full-charge capacity relative to factory design capacity (queried from Windows battery driver).",
+                        );
+                }
+
                 ui.add_space(6.0);
                 let Some((charge_lo, charge_hi)) = charge_range else {
                     ui.label(
@@ -1906,6 +1913,130 @@ impl TrayApp {
 
                     ui.add_space(6.0);
                     ui.label(
+                        egui::RichText::new("Scheduled One-Shot Top-Up")
+                            .size(12.5)
+                            .strong()
+                            .color(p.text_muted),
+                    );
+                    let mut sched_enabled = self
+                        .daemon_cfg
+                        .top_up_schedule
+                        .as_ref()
+                        .is_some_and(|s| s.enabled);
+                    if ui
+                        .checkbox(
+                            &mut sched_enabled,
+                            "Enable scheduled top-up on AC (triggers once per day in a 30-min window)",
+                        )
+                        .on_hover_text(
+                            "config.toml: [top_up_schedule] — starts a one-shot top-up at the scheduled local time if plugged in.",
+                        )
+                        .changed()
+                    {
+                        let s = self
+                            .daemon_cfg
+                            .top_up_schedule
+                            .get_or_insert_with(TopUpSchedule::default);
+                        s.enabled = sched_enabled;
+                    }
+                    if let Some(sched) = &mut self.daemon_cfg.top_up_schedule {
+                        if sched.enabled {
+                            let (c_lo, c_hi) = self
+                                .shared
+                                .lock()
+                                .unwrap()
+                                .capabilities
+                                .as_ref()
+                                .and_then(|c| c.charge_limit_range)
+                                .unwrap_or((50, 100));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Time:");
+                                ui.add(
+                                    egui::DragValue::new(&mut sched.hour)
+                                        .range(0..=23)
+                                        .custom_formatter(|v, _| format!("{:02}", v as u8)),
+                                );
+                                ui.label(":");
+                                ui.add(
+                                    egui::DragValue::new(&mut sched.minute)
+                                        .range(0..=59)
+                                        .custom_formatter(|v, _| format!("{:02}", v as u8)),
+                                );
+                                ui.add_space(8.0);
+                                ui.label("Target:");
+                                ui.add(
+                                    egui::DragValue::new(&mut sched.target_pct)
+                                        .range(c_lo..=c_hi)
+                                        .suffix("%"),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Days:")
+                                    .on_hover_text("Leave all unchecked to run every day.");
+                                for (day, label) in [
+                                    (Weekday::Mon, "Mon"),
+                                    (Weekday::Tue, "Tue"),
+                                    (Weekday::Wed, "Wed"),
+                                    (Weekday::Thu, "Thu"),
+                                    (Weekday::Fri, "Fri"),
+                                    (Weekday::Sat, "Sat"),
+                                    (Weekday::Sun, "Sun"),
+                                ] {
+                                    let mut on = sched.days.contains(&day);
+                                    if ui.selectable_label(on, label).clicked() {
+                                        on = !on;
+                                        if on {
+                                            sched.days.push(day);
+                                        } else {
+                                            sched.days.retain(|d| *d != day);
+                                        }
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    let kbd_max_cap = self
+                        .shared
+                        .lock()
+                        .unwrap()
+                        .capabilities
+                        .as_ref()
+                        .and_then(|c| c.keyboard_backlight_max);
+                    if kbd_max_cap.is_some() {
+                        let max_lvl = kbd_max_cap.unwrap_or(3);
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("Keyboard Backlight Auto-Dim")
+                                .size(12.5)
+                                .strong()
+                                .color(p.text_muted),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut self.daemon_cfg.kbd_auto_dim_on_battery,
+                                "Auto-dim on battery",
+                            )
+                            .on_hover_text(
+                                "config.toml: kbd_auto_dim_on_battery — dims keyboard backlight on AC->Battery and restores on AC unless changed manually.",
+                            );
+                            ui.label("Battery level:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.daemon_cfg.kbd_battery_level)
+                                    .range(0..=max_lvl),
+                            );
+                        });
+                        ui.checkbox(
+                            &mut self.daemon_cfg.kbd_dim_on_lid_close,
+                            "Turn off keyboard backlight when lid closes",
+                        )
+                        .on_hover_text(
+                            "config.toml: kbd_dim_on_lid_close — turns off keyboard backlight when lid closes and restores when opened.",
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.label(
                         egui::RichText::new("Fan & Blend Limits")
                             .size(12.5)
                             .strong()
@@ -2605,6 +2736,26 @@ fn draw_curve_plot(
     }
 }
 
+fn format_battery_health(t: &TelemetrySnapshot) -> Option<String> {
+    let pct = t.battery_health_pct?;
+    let mut s = format!("Health {pct:.0}%");
+    if let (Some(full), Some(design)) = (t.battery_full_capacity_mwh, t.battery_design_capacity_mwh)
+    {
+        s.push_str(&format!(
+            " ({:.1} / {:.1} Wh",
+            f64::from(full) / 1000.0,
+            f64::from(design) / 1000.0
+        ));
+        if let Some(cycles) = t.battery_cycle_count {
+            s.push_str(&format!(", {cycles} cycles"));
+        }
+        s.push(')');
+    } else if let Some(cycles) = t.battery_cycle_count {
+        s.push_str(&format!(" ({cycles} cycles)"));
+    }
+    Some(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2630,6 +2781,10 @@ mod tests {
                 gpu_temp_c: None,
                 gpu_fan_pct: None,
                 gpu_fan_rpm: None,
+                battery_design_capacity_mwh: None,
+                battery_full_capacity_mwh: None,
+                battery_health_pct: None,
+                battery_cycle_count: None,
             },
             auto_mode_enabled,
             noise_budget,
@@ -2845,5 +3000,20 @@ mod tests {
         assert!(protocol_mismatch_note(Some(WIRE_PROTOCOL_VERSION + 1))
             .unwrap()
             .contains("newer"));
+    }
+
+    #[test]
+    fn battery_health_formatting() {
+        let mut st = sample_status(true, NoiseBudget::Balanced);
+        assert_eq!(format_battery_health(&st.telemetry), None);
+
+        st.telemetry.battery_health_pct = Some(74.4);
+        st.telemetry.battery_full_capacity_mwh = Some(38_999);
+        st.telemetry.battery_design_capacity_mwh = Some(52_440);
+        st.telemetry.battery_cycle_count = Some(88);
+        assert_eq!(
+            format_battery_health(&st.telemetry).as_deref(),
+            Some("Health 74% (39.0 / 52.4 Wh, 88 cycles)")
+        );
     }
 }

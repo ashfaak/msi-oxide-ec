@@ -119,6 +119,7 @@ fn start_daemon(
         battery_pct: 90,
         charge_rate_mw: 1_000,
         cpu_util_pct: 12.0,
+        battery_health: Default::default(),
     });
     // Long tick: nothing but our own requests touches the EC, so the
     // register-poking assertions below are race-free.

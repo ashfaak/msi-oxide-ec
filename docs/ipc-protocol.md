@@ -133,6 +133,15 @@ and older clients ignore them:
 |---------------|-------|-----------------------------------------------------------------------------|
 | `gpu_temp_c`  | `u8`  | single-fan board, **or the dGPU is asleep** (EC register reads `0x00` / `0xFF`) |
 | `gpu_fan_pct` | `u8`  | single-fan board                                                            |
+
+**Battery health fields (Phase 13).** Optional cached Windows battery driver metrics (queried via `SetupDi*` + `IOCTL_BATTERY_QUERY_INFORMATION` every 30 min, omitted when unavailable):
+
+| Field                        | Type  | Meaning                                                   |
+|------------------------------|-------|-----------------------------------------------------------|
+| `battery_design_capacity_mwh`| `u32` | Factory design capacity (mWh)                             |
+| `battery_full_capacity_mwh`  | `u32` | Current full-charge capacity (mWh)                        |
+| `battery_health_pct`         | `f32` | `100.0 * full / design` (may exceed `100.0` when new)     |
+| `battery_cycle_count`        | `u32` | Charge cycle count (omitted when `0` / unsupported)       |
 | `gpu_fan_rpm` | `u16` | single-fan board                                                            |
 
 The GPU temperature comes from the EC only (never NVML), so polling never

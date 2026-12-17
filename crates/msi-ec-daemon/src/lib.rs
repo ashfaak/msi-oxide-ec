@@ -38,5 +38,6 @@ pub use presence::PresenceTracker;
 #[cfg(windows)]
 pub use runtime::{DaemonError, DaemonRuntime, PresenceEvent, RuntimeOptions};
 pub use telemetry::{
-    CpuLoadSampler, FixedSensors, NativeSensors, OsSample, OsSensors, PowerSampler,
+    aggregate_battery_health, read_battery_health, BatteryHealth, CpuLoadSampler, FixedSensors,
+    NativeSensors, OsSample, OsSensors, PowerSampler,
 };

@@ -378,6 +378,10 @@ impl<B: EcBackend> EcController<B> {
             gpu_temp_c,
             gpu_fan_pct,
             gpu_fan_rpm,
+            battery_design_capacity_mwh: None,
+            battery_full_capacity_mwh: None,
+            battery_health_pct: None,
+            battery_cycle_count: None,
         })
     }
 
@@ -841,6 +845,10 @@ mod tests {
                 gpu_temp_c: None,
                 gpu_fan_pct: None,
                 gpu_fan_rpm: None,
+                battery_design_capacity_mwh: None,
+                battery_full_capacity_mwh: None,
+                battery_health_pct: None,
+                battery_cycle_count: None,
             }
         );
         // Undecodable preference bytes read as None without failing telemetry.

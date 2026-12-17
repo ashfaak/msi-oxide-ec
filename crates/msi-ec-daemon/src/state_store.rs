@@ -14,6 +14,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use msi_ec_core::{TopUpSchedule, Weekday};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -40,6 +41,118 @@ pub struct PersistedState {
     pub board_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_up: Option<PersistedTopUp>,
+    /// Local date (`"YYYY-MM-DD"`) the scheduled top-up last fired, so a
+    /// restart inside the schedule window does not fire it twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scheduled_top_up_date: Option<String>,
+}
+
+/// Length of the window after the scheduled time in which a scheduled
+/// top-up may still fire (minutes).
+pub const SCHEDULE_WINDOW_MINS: u32 = 30;
+
+/// Local wall-clock time, as used by the top-up schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalWallClock {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub weekday: Weekday,
+    pub hour: u8,
+    pub minute: u8,
+}
+
+/// Current local wall-clock time (`GetLocalTime`).
+#[cfg(windows)]
+pub fn local_wall_clock() -> LocalWallClock {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: `GetLocalTime` returns a plain `SYSTEMTIME` value.
+    let t = unsafe { GetLocalTime() };
+    LocalWallClock {
+        year: t.wYear,
+        month: (t.wMonth as u8).clamp(1, 12),
+        day: (t.wDay as u8).clamp(1, 31),
+        weekday: Weekday::from_win32_day_of_week(t.wDayOfWeek).unwrap_or(Weekday::Mon),
+        hour: (t.wHour as u8).min(23),
+        minute: (t.wMinute as u8).min(59),
+    }
+}
+
+/// Non-Windows stub: a fixed `2026-01-01 Thu 00:00`.
+#[cfg(not(windows))]
+pub fn local_wall_clock() -> LocalWallClock {
+    LocalWallClock {
+        year: 2026,
+        month: 1,
+        day: 1,
+        weekday: Weekday::Thu,
+        hour: 0,
+        minute: 0,
+    }
+}
+
+fn is_leap_year(y: u16) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+fn days_in_month(y: u16, m: u8) -> u8 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(y) => 29,
+        2 => 28,
+        _ => 31,
+    }
+}
+
+/// The calendar day before `(y, m, d)`.
+fn previous_day(y: u16, m: u8, d: u8) -> (u16, u8, u8) {
+    if d > 1 {
+        (y, m, d - 1)
+    } else if m > 1 {
+        (y, m - 1, days_in_month(y, m - 1))
+    } else {
+        (y.saturating_sub(1), 12, 31)
+    }
+}
+
+/// If `schedule` is due at `now` and has not fired yet for its scheduled
+/// day, returns that day's date (`"YYYY-MM-DD"`), which the caller records
+/// as the new `last_fired_date`.
+///
+/// A schedule is due during `[scheduled, scheduled + 30 min)`; a window that
+/// starts late in the evening and crosses midnight is attributed to the
+/// previous day (date and weekday). An empty `days` list means every day.
+pub fn scheduled_top_up_due_date(
+    schedule: &TopUpSchedule,
+    now: LocalWallClock,
+    last_fired_date: Option<&str>,
+) -> Option<String> {
+    if !schedule.enabled {
+        return None;
+    }
+    const DAY_MINS: u32 = 24 * 60;
+    let now_mins = u32::from(now.hour) * 60 + u32::from(now.minute);
+    let sched_mins = u32::from(schedule.hour) * 60 + u32::from(schedule.minute);
+    let ((y, m, d), weekday) =
+        if now_mins >= sched_mins && now_mins - sched_mins < SCHEDULE_WINDOW_MINS {
+            ((now.year, now.month, now.day), now.weekday)
+        } else if sched_mins + SCHEDULE_WINDOW_MINS > DAY_MINS
+            && now_mins < sched_mins
+            && now_mins + DAY_MINS - sched_mins < SCHEDULE_WINDOW_MINS
+        {
+            (
+                previous_day(now.year, now.month, now.day),
+                now.weekday.prev(),
+            )
+        } else {
+            return None;
+        };
+    if !(schedule.days.is_empty() || schedule.days.contains(&weekday)) {
+        return None;
+    }
+    let date = format!("{y:04}-{m:02}-{d:02}");
+    (last_fired_date != Some(date.as_str())).then_some(date)
 }
 
 /// An active one-shot top-up.
@@ -239,7 +352,168 @@ mod tests {
                 revert_pct: 60,
                 started_at_unix: 1_700_000_000,
             }),
+            last_scheduled_top_up_date: None,
         }
+    }
+
+    #[test]
+    fn last_scheduled_date_is_optional_and_roundtrips() {
+        // Pre-Phase-13 files (no field) still load.
+        let old: PersistedState = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "board_id": "MS-14C4"
+        }))
+        .unwrap();
+        assert_eq!(old.last_scheduled_top_up_date, None);
+
+        let s = PersistedState {
+            top_up: None,
+            last_scheduled_top_up_date: Some("2026-03-02".into()),
+            ..sample()
+        };
+        let v = serde_json::to_value(&s).unwrap();
+        assert_eq!(v["last_scheduled_top_up_date"], "2026-03-02");
+        assert!(v.get("top_up").is_none());
+        let p = temp_state("sched-date");
+        save(&p, &s, false).unwrap();
+        assert_eq!(load(&p).unwrap(), Some(s));
+        remove(&p);
+    }
+
+    fn sched(hour: u8, minute: u8, days: Vec<Weekday>) -> TopUpSchedule {
+        TopUpSchedule {
+            enabled: true,
+            hour,
+            minute,
+            days,
+            target_pct: 100,
+            revert_pct: None,
+        }
+    }
+
+    /// Tuesday 2026-03-03 at `hour:minute`.
+    fn at(hour: u8, minute: u8) -> LocalWallClock {
+        LocalWallClock {
+            year: 2026,
+            month: 3,
+            day: 3,
+            weekday: Weekday::Tue,
+            hour,
+            minute,
+        }
+    }
+
+    #[test]
+    fn schedule_window_bounds() {
+        let s = sched(6, 0, vec![]);
+        let due = |c| scheduled_top_up_due_date(&s, c, None);
+        assert_eq!(due(at(6, 0)).as_deref(), Some("2026-03-03"), "exact match");
+        assert_eq!(due(at(6, 15)).as_deref(), Some("2026-03-03"), "+15 min");
+        assert_eq!(due(at(6, 29)).as_deref(), Some("2026-03-03"), "+29 min");
+        assert_eq!(due(at(6, 30)), None, "+30 min is outside");
+        assert_eq!(due(at(5, 59)), None, "before");
+        assert_eq!(due(at(18, 0)), None);
+
+        let disabled = TopUpSchedule {
+            enabled: false,
+            ..s.clone()
+        };
+        assert_eq!(scheduled_top_up_due_date(&disabled, at(6, 0), None), None);
+    }
+
+    #[test]
+    fn schedule_midnight_rollover_uses_previous_day() {
+        let s = sched(23, 50, vec![Weekday::Sat]);
+        // Sunday 2026-03-01 00:10 -> fired for Saturday 2026-02-28.
+        let now = LocalWallClock {
+            year: 2026,
+            month: 3,
+            day: 1,
+            weekday: Weekday::Sun,
+            hour: 0,
+            minute: 10,
+        };
+        assert_eq!(
+            scheduled_top_up_due_date(&s, now, None).as_deref(),
+            Some("2026-02-28")
+        );
+        // Only Sunday selected: the window belongs to Saturday, so no.
+        assert_eq!(
+            scheduled_top_up_due_date(&sched(23, 50, vec![Weekday::Sun]), now, None),
+            None
+        );
+        // 00:20 is 30 min after 23:50: outside.
+        assert_eq!(
+            scheduled_top_up_due_date(&s, LocalWallClock { minute: 20, ..now }, None),
+            None
+        );
+        // Year and leap-year rollover.
+        let ny = LocalWallClock {
+            year: 2026,
+            month: 1,
+            day: 1,
+            weekday: Weekday::Thu,
+            hour: 0,
+            minute: 5,
+        };
+        assert_eq!(
+            scheduled_top_up_due_date(&sched(23, 45, vec![]), ny, None).as_deref(),
+            Some("2025-12-31")
+        );
+        let leap = LocalWallClock {
+            year: 2028,
+            month: 3,
+            day: 1,
+            weekday: Weekday::Wed,
+            hour: 0,
+            minute: 0,
+        };
+        assert_eq!(
+            scheduled_top_up_due_date(&sched(23, 59, vec![Weekday::Tue]), leap, None).as_deref(),
+            Some("2028-02-29")
+        );
+        assert_eq!(previous_day(2100, 3, 1), (2100, 2, 28));
+        assert_eq!(previous_day(2000, 3, 1), (2000, 2, 29));
+        assert_eq!(previous_day(2026, 5, 1), (2026, 4, 30));
+    }
+
+    #[test]
+    fn schedule_weekday_filter_daily_and_dedupe() {
+        let weekdays = sched(6, 0, vec![Weekday::Mon, Weekday::Wed]);
+        assert_eq!(scheduled_top_up_due_date(&weekdays, at(6, 5), None), None);
+        let wed = LocalWallClock {
+            day: 4,
+            weekday: Weekday::Wed,
+            ..at(6, 5)
+        };
+        assert_eq!(
+            scheduled_top_up_due_date(&weekdays, wed, None).as_deref(),
+            Some("2026-03-04")
+        );
+
+        // `days: []` = every day.
+        let daily = sched(6, 0, vec![]);
+        for (day, wd) in [(2, Weekday::Mon), (7, Weekday::Sat), (8, Weekday::Sun)] {
+            let c = LocalWallClock {
+                day,
+                weekday: wd,
+                ..at(6, 0)
+            };
+            assert!(
+                scheduled_top_up_due_date(&daily, c, None).is_some(),
+                "{wd:?}"
+            );
+        }
+
+        // Already fired today: deduped; yesterday's date does not block.
+        assert_eq!(
+            scheduled_top_up_due_date(&daily, at(6, 10), Some("2026-03-03")),
+            None
+        );
+        assert_eq!(
+            scheduled_top_up_due_date(&daily, at(6, 10), Some("2026-03-02")).as_deref(),
+            Some("2026-03-03")
+        );
     }
 
     #[test]

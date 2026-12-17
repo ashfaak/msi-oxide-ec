@@ -104,6 +104,26 @@ fn row(out: &mut String, label: &str, value: impl std::fmt::Display) {
     let _ = writeln!(out, "  {label:<LABEL_WIDTH$}{value}");
 }
 
+fn battery_health_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
+    let pct = t.battery_health_pct?;
+    let mut s = format!("{pct:.1}%");
+    if let (Some(full), Some(design)) = (t.battery_full_capacity_mwh, t.battery_design_capacity_mwh)
+    {
+        s.push_str(&format!(
+            "  ({:.1} / {:.1} Wh",
+            f64::from(full) / 1000.0,
+            f64::from(design) / 1000.0
+        ));
+        if let Some(cycles) = t.battery_cycle_count {
+            s.push_str(&format!(", {cycles} cycles"));
+        }
+        s.push(')');
+    } else if let Some(cycles) = t.battery_cycle_count {
+        s.push_str(&format!("  ({cycles} cycles)"));
+    }
+    Some(s)
+}
+
 fn power_line(s: &StatusSnapshot) -> String {
     let t = &s.telemetry;
     let source = if t.ac_online { "AC" } else { "Battery" };
@@ -185,6 +205,9 @@ pub fn render_status(s: &StatusSnapshot) -> String {
     );
     row(&mut out, "Win/Fn Swap", t.fn_swapped.map_or("n/a", on_off));
     row(&mut out, "Power", power_line(s));
+    if let Some(health) = battery_health_line(t) {
+        row(&mut out, "Battery Health", health);
+    }
     row(&mut out, "CPU Util", format!("{:.1}%", t.cpu_util_pct));
     row(&mut out, "Presence", presence_name(s.presence));
     row(&mut out, "Budget", budget_name(s.noise_budget));
@@ -354,6 +377,10 @@ mod tests {
                 gpu_temp_c: None,
                 gpu_fan_pct: None,
                 gpu_fan_rpm: None,
+                battery_design_capacity_mwh: None,
+                battery_full_capacity_mwh: None,
+                battery_health_pct: None,
+                battery_cycle_count: None,
             },
             auto_mode_enabled: false,
             noise_budget: NoiseBudget::Quiet,
@@ -606,5 +633,24 @@ mod tests {
         for m in ShiftMode::ALL {
             assert!(!shift_name(m).is_empty());
         }
+    }
+
+    #[test]
+    fn battery_health_row_only_when_present() {
+        let mut s = status();
+        assert!(!render_status(&s).contains("Battery Health"));
+
+        s.telemetry.battery_health_pct = Some(74.4);
+        s.telemetry.battery_full_capacity_mwh = Some(38_999);
+        s.telemetry.battery_design_capacity_mwh = Some(52_440);
+        s.telemetry.battery_cycle_count = Some(142);
+        let out = render_status(&s);
+        assert!(
+            out.contains("Battery Health")
+                && out.contains("74.4%")
+                && out.contains("39.0 / 52.4 Wh")
+                && out.contains("142 cycles"),
+            "{out}"
+        );
     }
 }

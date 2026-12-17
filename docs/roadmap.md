@@ -101,9 +101,9 @@
 - [x] **12b — Verified dual-fan curve writes:** Per-fan anchor curves (`gpu_quiet_anchor`, `gpu_max_anchor` in `config.toml`) driven by one shared `blend_t = max(cpu_pressure, gpu_pressure)` (shared MSI heatpipes), global Cooler Boost & Fan Mode, with graceful read-only fallback if firmware ignores GPU curve writes.
 - [x] **12c — Community board catalog:** GitHub "Submit `msi-ec probe` report" issue template ([`.github/ISSUE_TEMPLATE/board-probe.yml`](../.github/ISSUE_TEMPLATE/board-probe.yml)) and verified `boards/*.toml` library.
 
-### Phase 13 — Focused Hardware & UX Polish
-- **Battery Health / Wear %:** Read design vs. full-charge capacity via `MSI_ACPI` `Get_MasterBattery` (confirmed readable on `MS-14C4`) with `ROOT\WMI` `BatteryStaticData` / `BatteryFullChargedCapacity` fallback, displayed in the Battery card.
-- **Scheduled One-Shot Top-Up:** Time/weekday schedule (e.g. morning commute 100% top-up) built on Phase 11a's crash-safe `state.json`.
-- **Event-Driven Keyboard Backlight Auto-Dim:** Auto-dim/off on battery, low battery, or lid close, restoring the previous level on AC.
-- **Hardware-Verified Optional Toggles:** Expose Webcam kill-switch and USB Power Share in Device Controls once verified on real hardware via `BoardCapabilities`.
+### Phase 13 — Focused Hardware & UX Polish *(Completed)*
+- [x] **Battery Health / Wear %:** Read factory design vs. full-charge capacity (and cycle count when reported) via `SetupDi*` + `IOCTL_BATTERY_QUERY_INFORMATION` (cached every 30 min off-thread), surfaced in `msi-ec status` and the tray Battery card.
+- [x] **Scheduled One-Shot Top-Up:** Time/weekday schedule (`[top_up_schedule]` in `config.toml` + tray Settings editor) built on Phase 11a's crash-safe `state.json` with 30-min trigger window and per-date deduplication.
+- [x] **Event-Driven Keyboard Backlight Auto-Dim:** Opt-in `kbd_auto_dim_on_battery` / `kbd_dim_on_lid_close` transitions that restore on AC/lid-open only if the user hasn't manually changed the backlight.
+- **Hardware-Verified Optional Toggles *(Queued)*:** Expose Webcam kill-switch and USB Power Share in Device Controls once verified on real hardware via `BoardCapabilities`.
 - **Explicitly Cut:** AC/battery display refresh-rate switching (`ChangeDisplaySettingsEx`) — Windows 11 DRR handles it natively, Session-0 cannot call it directly, and Optimus/MUX setups fight it.

@@ -245,6 +245,18 @@ pub struct TelemetrySnapshot {
     /// Second (GPU) fan speed (RPM); `None` on single-fan boards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpu_fan_rpm: Option<u16>,
+    /// Sum of the batteries' design capacity (mWh); `None` if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_design_capacity_mwh: Option<u32>,
+    /// Sum of the batteries' full-charge capacity (mWh); `None` if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_full_capacity_mwh: Option<u32>,
+    /// `full / design * 100` (may exceed 100 on new cells); `None` if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_health_pct: Option<f32>,
+    /// Charge cycle count; `None` if unknown or not reported by the firmware.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battery_cycle_count: Option<u32>,
 }
 
 /// Full daemon status: telemetry plus policy state.
@@ -553,6 +565,10 @@ mod tests {
             gpu_temp_c: None,
             gpu_fan_pct: None,
             gpu_fan_rpm: None,
+            battery_design_capacity_mwh: None,
+            battery_full_capacity_mwh: None,
+            battery_health_pct: None,
+            battery_cycle_count: None,
         }
     }
 
@@ -629,6 +645,67 @@ mod tests {
             (None, None, None)
         );
         roundtrip(&without);
+    }
+
+    #[test]
+    fn battery_health_roundtrip() {
+        let with = TelemetrySnapshot {
+            battery_design_capacity_mwh: Some(52_000),
+            battery_full_capacity_mwh: Some(47_840),
+            battery_health_pct: Some(92.0),
+            battery_cycle_count: Some(143),
+            ..sample_telemetry()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["battery_design_capacity_mwh"], 52_000);
+        assert_eq!(v["battery_full_capacity_mwh"], 47_840);
+        assert_eq!(v["battery_health_pct"], 92.0);
+        assert_eq!(v["battery_cycle_count"], 143);
+        roundtrip(&with);
+        roundtrip(&StatusSnapshot {
+            telemetry: with,
+            ..sample_status()
+        });
+
+        // Partially known (e.g. no cycle count from the firmware).
+        let partial = TelemetrySnapshot {
+            battery_design_capacity_mwh: Some(52_000),
+            battery_full_capacity_mwh: Some(53_000),
+            battery_health_pct: Some(101.92),
+            ..sample_telemetry()
+        };
+        let v = serde_json::to_value(&partial).unwrap();
+        assert!(v.get("battery_cycle_count").is_none());
+        roundtrip(&partial);
+    }
+
+    #[test]
+    fn battery_health_omitted_is_backward_compatible() {
+        let without = sample_telemetry();
+        let v = serde_json::to_value(&without).unwrap();
+        for k in [
+            "battery_design_capacity_mwh",
+            "battery_full_capacity_mwh",
+            "battery_health_pct",
+            "battery_cycle_count",
+        ] {
+            assert!(v.get(k).is_none(), "{k}");
+        }
+        // A pre-Phase-13 daemon payload parses with every field `None`.
+        let back: TelemetrySnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(back, without);
+        assert_eq!(
+            (
+                back.battery_design_capacity_mwh,
+                back.battery_full_capacity_mwh,
+                back.battery_health_pct,
+                back.battery_cycle_count
+            ),
+            (None, None, None, None)
+        );
+        let status: StatusSnapshot =
+            serde_json::from_value(serde_json::to_value(sample_status()).unwrap()).unwrap();
+        assert_eq!(status.telemetry.battery_health_pct, None);
     }
 
     #[test]

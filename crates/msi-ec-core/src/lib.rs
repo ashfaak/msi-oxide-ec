@@ -33,7 +33,7 @@ pub use board::{
     FanModeValues, FnSwapConfig, KeyboardBacklightConfig, RpmFormula, SecondaryFanConfig,
     ShiftModeValues,
 };
-pub use config::{blend_curves, DaemonConfig};
+pub use config::{blend_curves, DaemonConfig, TopUpSchedule, Weekday};
 pub use controller::{
     decode_gpu_temp, ControllerConfig, EcController, ExpectedState, GpuFanTelemetry,
 };
