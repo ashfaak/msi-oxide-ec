@@ -14,21 +14,78 @@ use msi_ec_protocol::{
 use crate::icon::{build_tray_icon, TrayVisualState};
 use crate::pipe_client;
 use crate::rules::{SessionContext, TrayRulesConfig};
+use crate::sensors::{format_end_clock, list_running_gui_apps, local_time_hm};
 
 pub const DAEMON_CONFIG_PATH: &str = r"C:\ProgramData\msi-oxide-ec\config.toml";
-
-const BG_CANVAS: egui::Color32 = egui::Color32::from_rgb(20, 23, 31); // #14171F
-const BG_CARD: egui::Color32 = egui::Color32::from_rgb(28, 33, 44); // #1C212C
-const BG_WELL: egui::Color32 = egui::Color32::from_rgb(24, 28, 38); // #181C26
-const BORDER_SUBTLE: egui::Color32 = egui::Color32::from_rgb(42, 49, 64); // #2A3140
-const TEXT_PRIMARY: egui::Color32 = egui::Color32::from_rgb(230, 236, 245); // #E6ECF5
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(139, 149, 168); // #8B95A8
 
 const COL_QUIET: egui::Color32 = egui::Color32::from_rgb(32, 178, 140); // #20B28C
 const COL_BALANCED: egui::Color32 = egui::Color32::from_rgb(56, 152, 236); // #3898EC
 const COL_UNCAPPED: egui::Color32 = egui::Color32::from_rgb(245, 158, 11); // #F59E0B
 const COL_AUTO: egui::Color32 = egui::Color32::from_rgb(34, 211, 238); // #22D3EE
 const COL_BOOST: egui::Color32 = egui::Color32::from_rgb(239, 68, 68); // #EF4444
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeMode {
+    System,
+    Dark,
+    Light,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ThemePalette {
+    is_light: bool,
+    canvas: egui::Color32,
+    card: egui::Color32,
+    well: egui::Color32,
+    border: egui::Color32,
+    text_primary: egui::Color32,
+    text_muted: egui::Color32,
+    grid: egui::Color32,
+    widget_inactive: egui::Color32,
+    widget_hovered: egui::Color32,
+    widget_active: egui::Color32,
+}
+
+impl ThemePalette {
+    fn dark() -> Self {
+        Self {
+            is_light: false,
+            canvas: egui::Color32::from_rgb(20, 23, 31),
+            card: egui::Color32::from_rgb(28, 33, 44),
+            well: egui::Color32::from_rgb(24, 28, 38),
+            border: egui::Color32::from_rgb(42, 49, 64),
+            text_primary: egui::Color32::from_rgb(230, 236, 245),
+            text_muted: egui::Color32::from_rgb(139, 149, 168),
+            grid: egui::Color32::from_rgb(37, 44, 58),
+            widget_inactive: egui::Color32::from_rgb(36, 43, 58),
+            widget_hovered: egui::Color32::from_rgb(46, 55, 74),
+            widget_active: egui::Color32::from_rgb(54, 66, 88),
+        }
+    }
+
+    fn light() -> Self {
+        Self {
+            is_light: true,
+            canvas: egui::Color32::from_rgb(243, 245, 249),
+            card: egui::Color32::from_rgb(255, 255, 255),
+            well: egui::Color32::from_rgb(234, 238, 245),
+            border: egui::Color32::from_rgb(210, 217, 229),
+            text_primary: egui::Color32::from_rgb(23, 28, 38),
+            text_muted: egui::Color32::from_rgb(92, 103, 125),
+            grid: egui::Color32::from_rgb(222, 228, 238),
+            widget_inactive: egui::Color32::from_rgb(235, 239, 246),
+            widget_hovered: egui::Color32::from_rgb(220, 227, 240),
+            widget_active: egui::Color32::from_rgb(205, 216, 235),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Toast {
+    text: String,
+    is_error: bool,
+    created: Instant,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveTab {
@@ -129,6 +186,8 @@ pub struct TrayMenuIds {
 
 pub struct TrayHandles {
     pub tray_icon: tray_icon::TrayIcon,
+    pub status_item: tray_icon::menu::MenuItem,
+    pub last_menu_status: String,
     pub ids: TrayMenuIds,
     pub last_visual_state: TrayVisualState,
 }
@@ -231,34 +290,38 @@ pub fn win32_close_window(hwnd: Option<isize>) {
 #[cfg(not(windows))]
 pub fn win32_close_window(_hwnd: Option<isize>) {}
 
-fn configure_visuals(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_CANVAS;
-    visuals.window_fill = BG_CARD;
-    visuals.faint_bg_color = BG_WELL;
-    visuals.extreme_bg_color = BG_CANVAS;
-    visuals.override_text_color = Some(TEXT_PRIMARY);
-    visuals.window_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
-    visuals.widgets.noninteractive.bg_fill = BG_CARD;
-    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
+fn configure_visuals(ctx: &egui::Context, p: &ThemePalette) {
+    let mut visuals = if p.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    visuals.panel_fill = p.canvas;
+    visuals.window_fill = p.card;
+    visuals.faint_bg_color = p.well;
+    visuals.extreme_bg_color = p.canvas;
+    visuals.override_text_color = Some(p.text_primary);
+    visuals.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    visuals.widgets.noninteractive.bg_fill = p.card;
+    visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 43, 58);
-    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_SUBTLE);
+    visuals.widgets.inactive.bg_fill = p.widget_inactive;
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
     visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(46, 55, 74);
+    visuals.widgets.hovered.bg_fill = p.widget_hovered;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, COL_BALANCED);
     visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(54, 66, 88);
+    visuals.widgets.active.bg_fill = p.widget_active;
     visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
     visuals.selection.bg_fill = egui::Color32::from_rgba_unmultiplied(56, 152, 236, 70);
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, COL_BALANCED);
     ctx.set_visuals(visuals);
 }
 
-fn card_frame() -> egui::Frame {
+fn card_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::new()
-        .fill(BG_CARD)
-        .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0_f32, p.border))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(12))
 }
@@ -267,14 +330,16 @@ pub struct TrayApp {
     pub shared: Arc<Mutex<SharedState>>,
     pub tray: Option<TrayHandles>,
     tab: ActiveTab,
+    theme_mode: ThemeMode,
+    applied_light: Option<bool>,
     daemon_cfg: DaemonConfig,
+    saved_daemon_cfg: DaemonConfig,
     curve_target: CurveTarget,
     preview_blend_t: f32,
-    curve_feedback: Option<String>,
-    advanced_feedback: Option<String>,
-    quiet_apps_text: String,
-    uncapped_apps_text: String,
-    rules_feedback: Option<String>,
+    new_quiet_app_input: String,
+    new_uncapped_app_input: String,
+    running_apps_cache: Vec<String>,
+    diag_lines: Vec<(bool, String)>,
     charge_limit_input: u8,
     charge_limit_synced: bool,
     charge_limit_dirty: bool,
@@ -282,6 +347,7 @@ pub struct TrayApp {
     override_choice: OverrideChoice,
     start_at_login: bool,
     preview_test_until: Option<Instant>,
+    toast: Option<Toast>,
     hide_after_first_frame: bool,
     frames_rendered: u32,
 }
@@ -293,7 +359,13 @@ impl TrayApp {
         tray: Option<TrayHandles>,
         start_minimized: bool,
     ) -> Self {
-        configure_visuals(&cc.egui_ctx);
+        let is_light = crate::startup::system_prefers_light_theme();
+        let palette = if is_light {
+            ThemePalette::light()
+        } else {
+            ThemePalette::dark()
+        };
+        configure_visuals(&cc.egui_ctx, &palette);
 
         let hwnd = raw_window_handle::HasWindowHandle::window_handle(cc)
             .ok()
@@ -303,27 +375,25 @@ impl TrayApp {
             });
 
         let daemon_cfg = load_daemon_config_or_default();
-        let (quiet_apps_text, uncapped_apps_text) = {
+        {
             let mut guard = shared.lock().unwrap();
             guard.hwnd = hwnd;
             guard.egui_ctx = Some(cc.egui_ctx.clone());
-            (
-                guard.rules.quiet_apps.join(", "),
-                guard.rules.uncapped_apps.join(", "),
-            )
-        };
+        }
         Self {
             shared,
             tray,
             tab: ActiveTab::Dashboard,
+            theme_mode: ThemeMode::System,
+            applied_light: Some(is_light),
+            saved_daemon_cfg: daemon_cfg.clone(),
             daemon_cfg,
             curve_target: CurveTarget::QuietAnchor,
             preview_blend_t: 0.35,
-            curve_feedback: None,
-            advanced_feedback: None,
-            quiet_apps_text,
-            uncapped_apps_text,
-            rules_feedback: None,
+            new_quiet_app_input: String::new(),
+            new_uncapped_app_input: String::new(),
+            running_apps_cache: Vec::new(),
+            diag_lines: Vec::new(),
             charge_limit_input: 80,
             charge_limit_synced: false,
             charge_limit_dirty: false,
@@ -331,12 +401,39 @@ impl TrayApp {
             override_choice: OverrideChoice::Indefinite,
             start_at_login: crate::startup::is_startup_enabled(),
             preview_test_until: None,
+            toast: None,
             hide_after_first_frame: start_minimized,
             frames_rendered: 0,
         }
     }
 
-    fn send_command(&self, req: Request, label: &str) -> bool {
+    fn current_palette(&mut self, ctx: &egui::Context) -> ThemePalette {
+        let want_light = match self.theme_mode {
+            ThemeMode::System => crate::startup::system_prefers_light_theme(),
+            ThemeMode::Dark => false,
+            ThemeMode::Light => true,
+        };
+        let p = if want_light {
+            ThemePalette::light()
+        } else {
+            ThemePalette::dark()
+        };
+        if self.applied_light != Some(want_light) {
+            configure_visuals(ctx, &p);
+            self.applied_light = Some(want_light);
+        }
+        p
+    }
+
+    fn show_toast(&mut self, text: impl Into<String>, is_error: bool) {
+        self.toast = Some(Toast {
+            text: text.into(),
+            is_error,
+            created: Instant::now(),
+        });
+    }
+
+    fn send_command(&mut self, req: Request, label: &str) -> bool {
         let pipe = self.shared.lock().unwrap().pipe_name.clone();
         let mut ok = true;
         let msg = match pipe_client::call_ok(&pipe, &req) {
@@ -352,6 +449,9 @@ impl TrayApp {
                     let mut g = self.shared.lock().unwrap();
                     g.latest_status = Some(st);
                     g.last_error = None;
+                }
+                if !receipt.verified {
+                    ok = false;
                 }
                 format!(
                     "{label}: {} ({} ops)",
@@ -372,12 +472,11 @@ impl TrayApp {
                 format!("{label} failed: {e}")
             }
         };
-        let mut g = self.shared.lock().unwrap();
-        g.last_action_msg = Some(msg);
+        self.show_toast(msg, !ok);
         ok
     }
 
-    fn apply_slider_stop(&self, stop: u8) {
+    fn apply_slider_stop(&mut self, stop: u8) {
         match stop {
             0 => {
                 self.send_command(
@@ -413,10 +512,10 @@ impl TrayApp {
     }
 
     fn sync_tray_visuals(&mut self) {
-        let (visual_state, tooltip) = {
+        let (visual_state, tooltip, menu_status) = {
             let g = self.shared.lock().unwrap();
             let vs = g.visual_state();
-            let tip = match &g.latest_status {
+            match &g.latest_status {
                 Some(st) => {
                     let mode = if st.telemetry.cooler_boost {
                         "Cooler Boost"
@@ -429,20 +528,36 @@ impl TrayApp {
                             NoiseBudget::Uncapped => "Uncapped",
                         }
                     };
-                    format!(
-                        "Oxide EC: {mode} | {}°C | {} RPM | {}",
+                    let override_tag = st
+                        .active_override_remaining_secs
+                        .map(|rem| format!(" (Auto at {})", format_end_clock(local_time_hm(), rem)))
+                        .unwrap_or_default();
+                    let tip = format!(
+                        "Oxide EC: {mode}{override_tag} | {}°C | {} RPM | {}",
                         st.telemetry.cpu_temp_c,
                         st.telemetry.fan_rpm,
                         perf_mode_label(st.telemetry.shift_mode)
-                    )
+                    );
+                    let menu_str = format!(
+                        "{mode}{override_tag} • {}°C • {} RPM",
+                        st.telemetry.cpu_temp_c, st.telemetry.fan_rpm
+                    );
+                    (vs, tip, menu_str)
                 }
-                None => "Oxide EC: disconnected".to_owned(),
-            };
-            (vs, tip)
+                None => (
+                    vs,
+                    "Oxide EC: disconnected".to_owned(),
+                    "Oxide EC: disconnected".to_owned(),
+                ),
+            }
         };
 
         if let Some(tray) = &mut self.tray {
             let _ = tray.tray_icon.set_tooltip(Some(tooltip));
+            if tray.last_menu_status != menu_status {
+                tray.status_item.set_text(&menu_status);
+                tray.last_menu_status = menu_status;
+            }
             if tray.last_visual_state != visual_state {
                 if let Ok(icon) = build_tray_icon(visual_state) {
                     let _ = tray.tray_icon.set_icon(Some(icon));
@@ -452,7 +567,7 @@ impl TrayApp {
         }
     }
 
-    fn draw_header(&mut self, ui: &mut egui::Ui, status: Option<&StatusSnapshot>) {
+    fn draw_header(&mut self, ui: &mut egui::Ui, p: &ThemePalette, status: Option<&StatusSnapshot>) {
         ui.horizontal(|ui| {
             let (emblem_rect, _) =
                 ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
@@ -465,7 +580,7 @@ impl TrayApp {
                 egui::RichText::new("Oxide EC")
                     .size(16.0)
                     .strong()
-                    .color(TEXT_PRIMARY),
+                    .color(p.text_primary),
             );
 
             ui.add_space(16.0);
@@ -484,11 +599,11 @@ impl TrayApp {
                             (format!("● Mismatch • {fw}"), COL_UNCAPPED)
                         }
                     }
-                    None => ("● Disconnected".to_owned(), TEXT_MUTED),
+                    None => ("● Disconnected".to_owned(), p.text_muted),
                 };
                 egui::Frame::new()
-                    .fill(BG_WELL)
-                    .stroke(egui::Stroke::new(1.0_f32, BORDER_SUBTLE))
+                    .fill(p.well)
+                    .stroke(egui::Stroke::new(1.0_f32, p.border))
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
@@ -501,42 +616,52 @@ impl TrayApp {
         });
     }
 
-    fn draw_footer(
-        &self,
-        ui: &mut egui::Ui,
-        status: Option<&StatusSnapshot>,
-        last_action: Option<&str>,
-    ) {
-        ui.horizontal(|ui| {
-            let summary = if let Some(msg) = last_action {
-                msg.to_owned()
-            } else if let Some(st) = status {
-                format!(
-                    "{:?} • {} • {}",
-                    st.presence,
-                    perf_mode_label(st.telemetry.shift_mode),
-                    st.reason
-                )
-            } else {
-                "Waiting for msi-oxide-ec pipe...".to_owned()
-            };
-            ui.label(egui::RichText::new(summary).size(11.5).color(TEXT_MUTED));
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Verify EC")
-                    .on_hover_text(
-                        "Re-read all managed EC registers now and verify they match daemon state.",
-                    )
-                    .clicked()
-                {
-                    self.send_command(Request::VerifyState, "Verify EC");
-                }
-            });
-        });
+    fn draw_footer(&self, ui: &mut egui::Ui, p: &ThemePalette, status: Option<&StatusSnapshot>) {
+        let pipe = &self.shared.lock().unwrap().pipe_name;
+        let conn = match status {
+            Some(st) => format!(
+                "Connected • {} • {}",
+                perf_mode_label(st.telemetry.shift_mode),
+                pipe
+            ),
+            None => format!("Service not connected • {pipe}"),
+        };
+        ui.label(egui::RichText::new(conn).size(11.5).color(p.text_muted));
     }
 
-    fn draw_dashboard(&mut self, ui: &mut egui::Ui) {
+    fn draw_toast(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+        let Some(t) = self.toast.clone() else {
+            return;
+        };
+        if !t.is_error && t.created.elapsed() >= Duration::from_secs(3) {
+            self.toast = None;
+            return;
+        }
+        let stroke_col = if t.is_error { COL_BOOST } else { COL_QUIET };
+        egui::Area::new(egui::Id::new("toast_overlay"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -34.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.2_f32, stroke_col))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&t.text)
+                                    .size(12.0)
+                                    .color(if t.is_error { COL_BOOST } else { p.text_primary }),
+                            );
+                            if ui.small_button("×").clicked() {
+                                self.toast = None;
+                            }
+                        });
+                    });
+            });
+    }
+
+    fn draw_dashboard(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let (status, last_err, active_hint) = {
             let g = self.shared.lock().unwrap();
             (
@@ -546,15 +671,25 @@ impl TrayApp {
             )
         };
 
-        if let Some(err) = last_err {
-            ui.colored_label(COL_BOOST, format!("Pipe status: {err}"));
-            ui.add_space(6.0);
-        }
-
         let Some(st) = status else {
-            card_frame().show(ui, |ui| {
-                ui.label("Waiting for telemetry from msi-oxide-ec daemon...");
-                ui.add_space(6.0);
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Service not running")
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        last_err.unwrap_or_else(|| {
+                            "Start the msi-oxide-ec Windows service, or click Retry below."
+                                .to_owned()
+                        }),
+                    )
+                    .size(12.0)
+                    .color(p.text_muted),
+                );
+                ui.add_space(8.0);
                 if ui.button("Retry Now").clicked() {
                     self.send_command(Request::GetStatus, "GetStatus");
                 }
@@ -562,7 +697,6 @@ impl TrayApp {
             return;
         };
 
-        // Sync live EC charge cap once on first snapshot or whenever not actively editing.
         if (!self.charge_limit_synced || !self.charge_limit_dirty)
             && st.telemetry.charge_limit_pct.is_some()
         {
@@ -575,8 +709,8 @@ impl TrayApp {
         egui::ScrollArea::vertical().show(ui, |ui| {
             // 1. 2-column CPU & Fan telemetry row.
             ui.columns(2, |cols| {
-                card_frame().show(&mut cols[0], |ui| {
-                    ui.label(egui::RichText::new("CPU").size(11.5).color(TEXT_MUTED));
+                card_frame(p).show(&mut cols[0], |ui| {
+                    ui.label(egui::RichText::new("CPU").size(11.5).color(p.text_muted));
                     ui.label(
                         egui::RichText::new(format!("{} °C", st.telemetry.cpu_temp_c))
                             .size(22.0)
@@ -590,7 +724,7 @@ impl TrayApp {
                     } else {
                         COL_QUIET
                     };
-                    draw_thin_bar(ui, frac, col);
+                    draw_thin_bar(ui, p, frac, col);
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!(
@@ -599,19 +733,19 @@ impl TrayApp {
                             perf_mode_label(st.telemetry.shift_mode)
                         ))
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                     );
                 });
 
-                card_frame().show(&mut cols[1], |ui| {
-                    ui.label(egui::RichText::new("Fan").size(11.5).color(TEXT_MUTED));
+                card_frame(p).show(&mut cols[1], |ui| {
+                    ui.label(egui::RichText::new("Fan").size(11.5).color(p.text_muted));
                     ui.label(
                         egui::RichText::new(format!("{} RPM", st.telemetry.fan_rpm))
                             .size(22.0)
                             .strong(),
                     );
                     let frac = (st.telemetry.fan_pct as f32 / 100.0).clamp(0.0, 1.0);
-                    draw_thin_bar(ui, frac, COL_BALANCED);
+                    draw_thin_bar(ui, p, frac, COL_BALANCED);
                     ui.add_space(4.0);
                     ui.label(
                         egui::RichText::new(format!(
@@ -621,7 +755,7 @@ impl TrayApp {
                             st.telemetry.fan_pct
                         ))
                         .size(11.5)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                     );
                 });
             });
@@ -629,7 +763,7 @@ impl TrayApp {
             ui.add_space(10.0);
 
             // 2. Hero Thermal & Fan Profile Card.
-            card_frame().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
                 let active_stop = profile_slider_stop(&st);
                 let (badge_text, badge_col) = match active_stop {
                     0 => ("Quiet", COL_QUIET),
@@ -646,7 +780,7 @@ impl TrayApp {
                     );
                     ui.add_space(8.0);
                     egui::Frame::new()
-                        .fill(BG_WELL)
+                        .fill(p.well)
                         .stroke(egui::Stroke::new(1.0_f32, badge_col))
                         .corner_radius(egui::CornerRadius::same(10))
                         .inner_margin(egui::Margin::symmetric(8, 2))
@@ -654,10 +788,14 @@ impl TrayApp {
                             ui.label(egui::RichText::new(badge_text).size(11.5).color(badge_col));
                         });
                     if let Some(rem) = st.active_override_remaining_secs {
+                        let end_at = format_end_clock(local_time_hm(), rem);
                         ui.label(
-                            egui::RichText::new(format!("({}m {}s left)", rem / 60, rem % 60))
-                                .size(11.5)
-                                .color(TEXT_MUTED),
+                            egui::RichText::new(format!(
+                                "back to Auto at {end_at} ({}m left)",
+                                rem.div_ceil(60)
+                            ))
+                            .size(11.5)
+                            .color(p.text_muted),
                         );
                         if ui
                             .small_button("Resume Auto")
@@ -670,7 +808,7 @@ impl TrayApp {
                 });
 
                 ui.add_space(8.0);
-                if let Some(new_stop) = draw_profile_slider(ui, active_stop) {
+                if let Some(new_stop) = draw_profile_slider(ui, p, active_stop) {
                     self.apply_slider_stop(new_stop);
                 }
 
@@ -688,20 +826,15 @@ impl TrayApp {
                         }
                     }
                 };
-                ui.label(egui::RichText::new(caption).size(12.0).color(TEXT_MUTED));
+                ui.label(egui::RichText::new(caption).size(12.0).color(p.text_muted));
 
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    // Only show override duration chips when a manual budget (0..=2) is active.
                     if active_stop < 3 {
-                        ui.label(
-                            egui::RichText::new("Hold for:")
-                                .size(12.0)
-                                .color(TEXT_MUTED),
-                        )
-                        .on_hover_text(
-                            "Choose how long to hold this manual profile before returning to Auto.",
-                        );
+                        ui.label(egui::RichText::new("Hold for:").size(12.0).color(p.text_muted))
+                            .on_hover_text(
+                                "Choose how long to hold this manual profile before returning to Auto.",
+                            );
                         for choice in [
                             OverrideChoice::Mins30,
                             OverrideChoice::Hour1,
@@ -725,12 +858,16 @@ impl TrayApp {
                             } else {
                                 "Cooler Boost"
                             })
-                            .color(if cb_on { TEXT_PRIMARY } else { COL_BOOST }),
+                            .color(if cb_on {
+                                egui::Color32::WHITE
+                            } else {
+                                COL_BOOST
+                            }),
                         )
                         .fill(if cb_on {
                             egui::Color32::from_rgb(153, 27, 27)
                         } else {
-                            BG_WELL
+                            p.well
                         })
                         .stroke(egui::Stroke::new(1.0_f32, COL_BOOST));
                         if ui
@@ -762,7 +899,7 @@ impl TrayApp {
                     ui.label(
                         egui::RichText::new("Performance Mode:")
                             .size(12.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     )
                     .on_hover_text(
                         "CPU power ceiling (MSI 'Shift' EC register 0xD2). Auto-Mode manages this automatically; clicking a mode applies an override.",
@@ -797,7 +934,7 @@ impl TrayApp {
             ui.add_space(10.0);
 
             // 3. Dedicated Battery Card.
-            card_frame().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Battery").size(15.0).strong());
                     ui.add_space(8.0);
@@ -814,7 +951,7 @@ impl TrayApp {
                             format_watts(st.telemetry.charge_rate_mw)
                         ))
                         .size(12.5)
-                        .color(TEXT_MUTED),
+                        .color(p.text_muted),
                     );
                 });
 
@@ -823,7 +960,7 @@ impl TrayApp {
                     ui.label(
                         egui::RichText::new("Charge cap:")
                             .size(12.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     )
                     .on_hover_text(
                         "Stops charging at this percentage to extend battery lifespan (persists in EC across reboots).",
@@ -870,7 +1007,7 @@ impl TrayApp {
                     ui.label(
                         egui::RichText::new("One-shot top-up:")
                             .size(12.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     )
                     .on_hover_text(
                         "Temporarily raises the charge limit to the target once, then automatically restores your previous cap when reached or unplugged.",
@@ -879,9 +1016,11 @@ impl TrayApp {
                         let t = st.top_up_target_pct.unwrap_or(100);
                         let r = st.top_up_revert_pct.unwrap_or(60);
                         ui.label(
-                            egui::RichText::new(format!("Active: charging to {t}% (reverts to {r}%)"))
-                                .size(12.0)
-                                .color(COL_BALANCED),
+                            egui::RichText::new(format!(
+                                "Active: charging to {t}% (reverts to {r}%)"
+                            ))
+                            .size(12.0)
+                            .color(COL_BALANCED),
                         );
                         if ui.button("Cancel Top-Up").clicked() {
                             self.send_command(Request::CancelTopUp, "Cancel Top-Up");
@@ -912,13 +1051,13 @@ impl TrayApp {
 
             ui.add_space(10.0);
 
-            // 4. Device Controls Card (Keyboard Backlight & Win/Fn Swap).
-            card_frame().show(ui, |ui| {
+            // 4. Device Controls Card.
+            card_frame(p).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new("Keyboard Backlight:")
                             .size(12.0)
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     )
                     .on_hover_text("Set EC keyboard backlight brightness (register 0xD3).");
                     for (level, label) in [(0u8, "Off"), (1, "Low"), (2, "Med"), (3, "High")] {
@@ -950,7 +1089,39 @@ impl TrayApp {
         });
     }
 
-    fn draw_curve_editor(&mut self, ui: &mut egui::Ui) {
+    fn draw_unsaved_bar(&mut self, ui: &mut egui::Ui, p: &ThemePalette, board: &BoardProfile) {
+        if self.daemon_cfg == self.saved_daemon_cfg {
+            return;
+        }
+        egui::Frame::new()
+            .fill(p.well)
+            .stroke(egui::Stroke::new(1.0_f32, COL_UNCAPPED))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new("Unsaved changes")
+                            .size(12.0)
+                            .color(COL_UNCAPPED),
+                    );
+                    if ui.button("Discard").clicked() {
+                        self.daemon_cfg = self.saved_daemon_cfg.clone();
+                        self.show_toast("Discarded unsaved edits.", false);
+                    }
+                    let save_btn =
+                        egui::Button::new(egui::RichText::new("Save & Reload").color(egui::Color32::WHITE))
+                            .fill(egui::Color32::from_rgb(30, 96, 160));
+                    if ui.add(save_btn).clicked() {
+                        let (msg, ok) = self.save_and_reload_config(board);
+                        self.show_toast(msg, !ok);
+                    }
+                });
+            });
+        ui.add_space(8.0);
+    }
+
+    fn draw_curve_editor(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let board = BoardProfile::ms_14c4();
         let status_snap = self.shared.lock().unwrap().latest_status.clone();
 
@@ -961,13 +1132,15 @@ impl TrayApp {
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            card_frame().show(ui, |ui| {
+            self.draw_unsaved_bar(ui, p, &board);
+
+            card_frame(p).show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Anchor:");
                     let quiet_sel = self.curve_target == CurveTarget::QuietAnchor;
                     let quiet_btn = egui::Button::new(
                         egui::RichText::new("Quiet").color(if quiet_sel {
-                            TEXT_PRIMARY
+                            p.text_primary
                         } else {
                             COL_QUIET
                         }),
@@ -975,7 +1148,7 @@ impl TrayApp {
                     .fill(if quiet_sel {
                         egui::Color32::from_rgba_unmultiplied(32, 178, 140, 55)
                     } else {
-                        BG_WELL
+                        p.well
                     })
                     .stroke(egui::Stroke::new(1.2_f32, COL_QUIET));
                     if ui
@@ -989,7 +1162,7 @@ impl TrayApp {
                     let max_sel = self.curve_target == CurveTarget::MaxAnchor;
                     let max_btn = egui::Button::new(
                         egui::RichText::new("Max").color(if max_sel {
-                            TEXT_PRIMARY
+                            p.text_primary
                         } else {
                             COL_UNCAPPED
                         }),
@@ -997,7 +1170,7 @@ impl TrayApp {
                     .fill(if max_sel {
                         egui::Color32::from_rgba_unmultiplied(245, 158, 11, 55)
                     } else {
-                        BG_WELL
+                        p.well
                     })
                     .stroke(egui::Stroke::new(1.2_f32, COL_UNCAPPED));
                     if ui
@@ -1033,6 +1206,7 @@ impl TrayApp {
                 ui.add_space(6.0);
                 draw_curve_plot(
                     ui,
+                    p,
                     &self.daemon_cfg.quiet_anchor,
                     &self.daemon_cfg.max_anchor,
                     &blended,
@@ -1051,7 +1225,7 @@ impl TrayApp {
                     ),
                     None => "Daemon disconnected — showing offline curve preview".to_owned(),
                 };
-                ui.label(egui::RichText::new(readout).size(12.0).color(TEXT_MUTED));
+                ui.label(egui::RichText::new(readout).size(12.0).color(p.text_muted));
             });
 
             ui.add_space(10.0);
@@ -1067,7 +1241,7 @@ impl TrayApp {
                 ),
             };
 
-            card_frame().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
                 egui::Frame::new()
                     .fill(tint_fill)
                     .stroke(egui::Stroke::new(1.0_f32, tint_stroke))
@@ -1149,7 +1323,7 @@ impl TrayApp {
                             CurveTarget::MaxAnchor => self.daemon_cfg.max_anchor,
                         };
                         if let Err(e) = curve.validate_for_board(&board) {
-                            self.curve_feedback = Some(format!("Cannot test invalid curve: {e}"));
+                            self.show_toast(format!("Cannot test invalid curve: {e}"), true);
                         } else {
                             let spec = FanCurveSpec {
                                 up_thresholds: curve.up_thresholds,
@@ -1165,23 +1339,23 @@ impl TrayApp {
                             ) {
                                 self.preview_test_until =
                                     Some(Instant::now() + Duration::from_secs(15));
-                                self.curve_feedback = Some(
-                                    "Testing curve on live EC for 15 seconds (auto-reverts)."
-                                        .to_owned(),
-                                );
                             }
                         }
                     }
 
                     if ui
                         .button("Validate")
-                        .on_hover_text("Check thresholds, hysteresis, and speeds against board limits.")
+                        .on_hover_text(
+                            "Check thresholds, hysteresis, and speeds against board limits.",
+                        )
                         .clicked()
                     {
-                        self.curve_feedback = Some(match self.daemon_cfg.validate(&board) {
-                            Ok(()) => "Config & curves are valid for MS-14C4.".to_owned(),
-                            Err(e) => format!("Validation error: {e}"),
-                        });
+                        match self.daemon_cfg.validate(&board) {
+                            Ok(()) => {
+                                self.show_toast("Config & curves are valid for MS-14C4.", false);
+                            }
+                            Err(e) => self.show_toast(format!("Validation error: {e}"), true),
+                        }
                     }
                     if ui
                         .button("Reload")
@@ -1189,51 +1363,48 @@ impl TrayApp {
                         .clicked()
                     {
                         self.daemon_cfg = load_daemon_config_or_default();
-                        self.curve_feedback =
-                            Some("Reloaded config from disk (or defaults).".to_owned());
+                        self.saved_daemon_cfg = self.daemon_cfg.clone();
+                        self.show_toast("Reloaded config from disk (or defaults).", false);
                     }
                     let save_btn = egui::Button::new(
-                        egui::RichText::new("Save & Reload").color(TEXT_PRIMARY),
+                        egui::RichText::new("Save & Reload").color(egui::Color32::WHITE),
                     )
                     .fill(egui::Color32::from_rgb(30, 96, 160));
                     if ui
                         .add(save_btn)
                         .on_hover_text(
-                            "Validate, write C:\\ProgramData\\msi-oxide-ec\\config.toml (or draft), and reload daemon.",
+                            "Validate and persist config.toml via the daemon (no UAC required).",
                         )
                         .clicked()
                     {
-                        self.curve_feedback = Some(self.save_and_reload_config(&board));
+                        let (msg, ok) = self.save_and_reload_config(&board);
+                        self.show_toast(msg, !ok);
                     }
                 });
-
-                if let Some(fb) = &self.curve_feedback {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
-                }
             });
         });
     }
 
-    fn save_and_reload_config(&self, board: &BoardProfile) -> String {
+    fn save_and_reload_config(&mut self, board: &BoardProfile) -> (String, bool) {
         if let Err(e) = self.daemon_cfg.validate(board) {
-            return format!("Validation failed: {e}");
+            return (format!("Validation failed: {e}"), false);
         }
         let body = match toml::to_string_pretty(&self.daemon_cfg) {
             Ok(b) => b,
-            Err(e) => return format!("TOML serialization failed: {e}"),
+            Err(e) => return (format!("TOML serialization failed: {e}"), false),
         };
 
         let pipe = self.shared.lock().unwrap().pipe_name.clone();
         match pipe_client::call_ok(&pipe, &Request::SaveConfig { toml: body.clone() }) {
             Ok(Response::ConfigReloaded { note }) => {
-                if let Some(n) = note {
-                    format!("Saved config.toml and applied live ({n}).")
-                } else {
-                    "Saved config.toml and applied live.".to_owned()
-                }
+                self.saved_daemon_cfg = self.daemon_cfg.clone();
+                let msg = match note {
+                    Some(n) => format!("Saved config.toml ({n})."),
+                    None => "Saved config.toml and applied live.".to_owned(),
+                };
+                (msg, true)
             }
-            Ok(other) => format!("Unexpected daemon response: {other:?}"),
+            Ok(other) => (format!("Unexpected daemon response: {other:?}"), false),
             Err(e) => {
                 let draft = std::env::var_os("LOCALAPPDATA")
                     .map(PathBuf::from)
@@ -1243,18 +1414,97 @@ impl TrayApp {
                         let _ = std::fs::create_dir_all(parent);
                     }
                     if std::fs::write(&draft_path, &body).is_ok() {
-                        return format!(
-                            "Daemon save failed ({e}). Wrote draft to {}.",
-                            draft_path.display()
+                        return (
+                            format!(
+                                "Daemon save failed ({e}). Wrote draft to {}.",
+                                draft_path.display()
+                            ),
+                            false,
                         );
                     }
                 }
-                format!("Daemon save failed: {e}")
+                (format!("Daemon save failed: {e}"), false)
             }
         }
     }
 
-    fn draw_settings(&mut self, ui: &mut egui::Ui) {
+    fn run_in_app_diagnostics(&mut self) {
+        let pipe = self.shared.lock().unwrap().pipe_name.clone();
+        let mut out = Vec::new();
+
+        match pipe_client::call_ok(&pipe, &Request::Ping) {
+            Ok(Response::Pong { version }) => {
+                out.push((true, format!("[PASS] pipe_ping: protocol v{version}")));
+            }
+            Ok(other) => out.push((false, format!("[FAIL] pipe_ping: {other:?}"))),
+            Err(e) => {
+                out.push((false, format!("[FAIL] pipe_ping: {e}")));
+                self.diag_lines = out;
+                self.show_toast("Health check failed: daemon unreachable.", true);
+                return;
+            }
+        }
+
+        match pipe_client::call_ok(&pipe, &Request::VerifyState) {
+            Ok(Response::Verified(r)) => {
+                let n = r.operations.len();
+                out.push((
+                    r.verified,
+                    format!(
+                        "[{}] ec_verify: {n}/{n} registers verified",
+                        if r.verified { "PASS" } else { "FAIL" }
+                    ),
+                ));
+            }
+            Ok(other) => out.push((false, format!("[FAIL] ec_verify: {other:?}"))),
+            Err(e) => out.push((false, format!("[FAIL] ec_verify: {e}"))),
+        }
+
+        match pipe_client::call_ok(&pipe, &Request::ProbeHardware) {
+            Ok(Response::ProbeReport {
+                board_id,
+                firmware,
+                fan_count,
+                ..
+            }) => out.push((
+                true,
+                format!("[PASS] hardware_probe: {board_id} fw={firmware} fans={fan_count}"),
+            )),
+            Ok(other) => out.push((false, format!("[WARN] hardware_probe: {other:?}"))),
+            Err(e) => out.push((false, format!("[WARN] hardware_probe: {e}"))),
+        }
+
+        match pipe_client::call_ok(&pipe, &Request::GetStatus) {
+            Ok(Response::Status(st)) => {
+                let ok = st.telemetry.cpu_temp_c < 90;
+                out.push((
+                    ok,
+                    format!(
+                        "[{}] thermal_health: {}°C • {} RPM • {:?}",
+                        if ok { "PASS" } else { "WARN" },
+                        st.telemetry.cpu_temp_c,
+                        st.telemetry.fan_rpm,
+                        st.presence
+                    ),
+                ));
+            }
+            Ok(other) => out.push((false, format!("[FAIL] thermal_health: {other:?}"))),
+            Err(e) => out.push((false, format!("[FAIL] thermal_health: {e}"))),
+        }
+
+        let all_ok = out.iter().all(|(ok, _)| *ok);
+        self.diag_lines = out;
+        self.show_toast(
+            if all_ok {
+                "Health check passed."
+            } else {
+                "Health check reported warnings/failures."
+            },
+            !all_ok,
+        );
+    }
+
+    fn draw_settings(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
         let board = BoardProfile::ms_14c4();
         let (session, hint) = {
             let g = self.shared.lock().unwrap();
@@ -1262,9 +1512,20 @@ impl TrayApp {
         };
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // 1. Windows Startup Card.
-            card_frame().show(ui, |ui| {
-                ui.label(egui::RichText::new("Windows Startup").size(14.0).strong());
+            // 1. Appearance & Windows Startup Card.
+            card_frame(p).show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("Appearance & Windows Startup")
+                        .size(14.0)
+                        .strong(),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Theme:");
+                    ui.selectable_value(&mut self.theme_mode, ThemeMode::System, "System");
+                    ui.selectable_value(&mut self.theme_mode, ThemeMode::Dark, "Dark");
+                    ui.selectable_value(&mut self.theme_mode, ThemeMode::Light, "Light");
+                });
                 ui.add_space(4.0);
                 if ui
                     .checkbox(
@@ -1277,13 +1538,10 @@ impl TrayApp {
                     .changed()
                 {
                     match crate::startup::set_startup_enabled(self.start_at_login) {
-                        Ok(msg) => {
-                            self.shared.lock().unwrap().last_action_msg = Some(msg);
-                        }
+                        Ok(msg) => self.show_toast(msg, false),
                         Err(e) => {
                             self.start_at_login = !self.start_at_login;
-                            self.shared.lock().unwrap().last_action_msg =
-                                Some(format!("Startup setting failed: {e}"));
+                            self.show_toast(format!("Startup setting failed: {e}"), true);
                         }
                     }
                 }
@@ -1292,7 +1550,7 @@ impl TrayApp {
             ui.add_space(10.0);
 
             // 2. Smart Automation Card.
-            card_frame().show(ui, |ui| {
+            card_frame(p).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("Smart Automation (User Session)")
                         .size(14.0)
@@ -1308,7 +1566,7 @@ impl TrayApp {
                         .map(|h| format!("{} -> {:?}", h.source, h.budget_override))
                         .unwrap_or_else(|| "none".to_owned())
                 );
-                ui.label(egui::RichText::new(live).size(11.5).color(TEXT_MUTED));
+                ui.label(egui::RichText::new(live).size(11.5).color(p.text_muted));
                 ui.add_space(6.0);
 
                 let mut rules = self.shared.lock().unwrap().rules.clone();
@@ -1328,44 +1586,109 @@ impl TrayApp {
                 ui.checkbox(&mut rules.quiet_hours_enabled, "Enable Quiet Hours schedule")
                     .on_hover_text("Prefers Quiet budget during the configured local hour window.");
 
-                ui.horizontal(|ui| {
-                    ui.label("Quiet hours start (0–23):");
-                    ui.add(egui::DragValue::new(&mut rules.quiet_hours_start_hour).range(0..=23));
-                    ui.label("end (0–23):");
-                    ui.add(egui::DragValue::new(&mut rules.quiet_hours_end_hour).range(0..=23));
-                    ui.label("Hint TTL (s):")
-                        .on_hover_text("Seconds each hint stays active before expiring.");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Quiet hours:");
+                    egui::ComboBox::from_id_salt("qh_start")
+                        .width(72.0)
+                        .selected_text(format!("{:02}:00", rules.quiet_hours_start_hour % 24))
+                        .show_ui(ui, |ui| {
+                            for h in 0u8..24 {
+                                ui.selectable_value(
+                                    &mut rules.quiet_hours_start_hour,
+                                    h,
+                                    format!("{h:02}:00"),
+                                );
+                            }
+                        });
+                    ui.label("→");
+                    egui::ComboBox::from_id_salt("qh_end")
+                        .width(72.0)
+                        .selected_text(format!("{:02}:00", rules.quiet_hours_end_hour % 24))
+                        .show_ui(ui, |ui| {
+                            for h in 0u8..24 {
+                                ui.selectable_value(
+                                    &mut rules.quiet_hours_end_hour,
+                                    h,
+                                    format!("{h:02}:00"),
+                                );
+                            }
+                        });
+                    ui.add_space(10.0);
+                    ui.label("Rule interval (s):")
+                        .on_hover_text("Seconds each ContextHint stays active before expiring.");
                     ui.add(egui::DragValue::new(&mut rules.ttl_secs).range(5..=300));
                 });
 
                 ui.add_space(6.0);
-                ui.label("Quiet apps (comma-separated .exe, e.g. zoom.exe, teams.exe):");
-                ui.text_edit_singleline(&mut self.quiet_apps_text);
+                draw_app_chip_editor(
+                    ui,
+                    p,
+                    "Quiet apps:",
+                    "quiet_apps_picker",
+                    &mut rules.quiet_apps,
+                    &mut self.new_quiet_app_input,
+                    &mut self.running_apps_cache,
+                );
+                ui.add_space(4.0);
+                draw_app_chip_editor(
+                    ui,
+                    p,
+                    "Uncapped apps:",
+                    "uncapped_apps_picker",
+                    &mut rules.uncapped_apps,
+                    &mut self.new_uncapped_app_input,
+                    &mut self.running_apps_cache,
+                );
 
-                ui.label("Uncapped apps (comma-separated .exe, e.g. blender.exe, rustc.exe):");
-                ui.text_edit_singleline(&mut self.uncapped_apps_text);
-
-                rules.quiet_apps = parse_csv_list(&self.quiet_apps_text);
-                rules.uncapped_apps = parse_csv_list(&self.uncapped_apps_text);
                 self.shared.lock().unwrap().rules = rules.clone();
 
                 ui.add_space(8.0);
                 if ui.button("Save Rules").clicked() {
-                    self.rules_feedback = Some(match rules.save() {
-                        Ok(p) => format!("Saved rules to {}", p.display()),
-                        Err(e) => format!("Failed to save rules: {e}"),
-                    });
-                }
-
-                if let Some(fb) = &self.rules_feedback {
-                    ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
+                    match rules.save() {
+                        Ok(path) => self.show_toast(format!("Saved rules to {}", path.display()), false),
+                        Err(e) => self.show_toast(format!("Failed to save rules: {e}"), true),
+                    }
                 }
             });
 
             ui.add_space(10.0);
 
-            // 3. Collapsible Advanced Policy Limits Card.
-            card_frame().show(ui, |ui| {
+            // 3. Diagnostics Card.
+            card_frame(p).show(ui, |ui| {
+                ui.label(egui::RichText::new("Diagnostics").size(14.0).strong());
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("Verify EC")
+                        .on_hover_text("Re-read all managed EC registers and compare against daemon state.")
+                        .clicked()
+                    {
+                        self.send_command(Request::VerifyState, "Verify EC");
+                    }
+                    if ui
+                        .button("Run Health Check")
+                        .on_hover_text("Run pipe ping, EC verify, hardware probe, and thermal checks.")
+                        .clicked()
+                    {
+                        self.run_in_app_diagnostics();
+                    }
+                });
+                if !self.diag_lines.is_empty() {
+                    ui.add_space(6.0);
+                    for (ok, line) in &self.diag_lines {
+                        ui.label(
+                            egui::RichText::new(line)
+                                .size(11.5)
+                                .color(if *ok { COL_QUIET } else { COL_UNCAPPED }),
+                        );
+                    }
+                }
+            });
+
+            ui.add_space(10.0);
+
+            // 4. Collapsible Advanced Policy Limits Card.
+            card_frame(p).show(ui, |ui| {
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Advanced — Automation & Policy Limits")
                         .size(14.0)
@@ -1373,11 +1696,13 @@ impl TrayApp {
                 )
                 .default_open(false)
                 .show(ui, |ui| {
+                    self.draw_unsaved_bar(ui, p, &board);
+
                     ui.label(
                         egui::RichText::new("Behaviour")
                             .size(12.5)
                             .strong()
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     ui.checkbox(
                         &mut self.daemon_cfg.os_power_hints_enabled,
@@ -1399,7 +1724,7 @@ impl TrayApp {
                         egui::RichText::new("Fan & Blend Limits")
                             .size(12.5)
                             .strong()
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     egui::Grid::new("adv_fan_limits")
                         .num_columns(2)
@@ -1440,7 +1765,7 @@ impl TrayApp {
                         egui::RichText::new("Battery Thresholds")
                             .size(12.5)
                             .strong()
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     egui::Grid::new("adv_batt_limits")
                         .num_columns(2)
@@ -1470,7 +1795,7 @@ impl TrayApp {
                         egui::RichText::new("Smoothing (Slew & Dwell)")
                             .size(12.5)
                             .strong()
-                            .color(TEXT_MUTED),
+                            .color(p.text_muted),
                     );
                     egui::Grid::new("adv_smoothing")
                         .num_columns(2)
@@ -1525,37 +1850,29 @@ impl TrayApp {
                             .clicked()
                         {
                             self.daemon_cfg = load_daemon_config_or_default();
-                            let ok = self.send_command(Request::ReloadConfig, "Reload Config");
-                            self.advanced_feedback = Some(if ok {
-                                "Daemon reloaded config.toml.".to_owned()
-                            } else {
-                                "Daemon reload failed.".to_owned()
-                            });
+                            self.saved_daemon_cfg = self.daemon_cfg.clone();
+                            self.send_command(Request::ReloadConfig, "Reload Config");
                         }
                         if ui
                             .button("Save & Reload Daemon")
-                            .on_hover_text("Validate, write config.toml (or draft), and reload daemon.")
+                            .on_hover_text("Validate and persist config.toml via the daemon (no UAC required).")
                             .clicked()
                         {
-                            self.advanced_feedback = Some(self.save_and_reload_config(&board));
+                            let (msg, ok) = self.save_and_reload_config(&board);
+                            self.show_toast(msg, !ok);
                         }
                         if ui
                             .button("Restore Defaults")
-                            .on_hover_text("Reset in-memory policy settings to built-in defaults (does not save until you click Save).")
+                            .on_hover_text("Reset in-memory policy settings to built-in defaults (click Save & Reload to apply).")
                             .clicked()
                         {
                             self.daemon_cfg = DaemonConfig::default();
-                            self.advanced_feedback = Some(
-                                "Restored built-in defaults in editor (click Save & Reload Daemon to apply)."
-                                    .to_owned(),
+                            self.show_toast(
+                                "Restored built-in defaults in editor (click Save & Reload to apply).",
+                                false,
                             );
                         }
                     });
-
-                    if let Some(fb) = &self.advanced_feedback {
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new(fb).size(12.0).color(TEXT_MUTED));
-                    }
                 });
             });
         });
@@ -1565,6 +1882,12 @@ impl TrayApp {
 impl eframe::App for TrayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_tray_visuals();
+
+        let pending_msg = self.shared.lock().unwrap().last_action_msg.take();
+        if let Some(msg) = pending_msg {
+            let is_err = msg.contains("failed") || msg.contains("mismatch");
+            self.show_toast(msg, is_err);
+        }
 
         if ctx.input(|i| i.viewport().close_requested()) {
             let (quitting, hwnd) = {
@@ -1590,43 +1913,43 @@ impl eframe::App for TrayApp {
         }
         self.frames_rendered = self.frames_rendered.saturating_add(1);
 
-        let (status_snap, last_action) = {
-            let g = self.shared.lock().unwrap();
-            (g.latest_status.clone(), g.last_action_msg.clone())
-        };
+        let palette = self.current_palette(ctx);
+        let status_snap = self.shared.lock().unwrap().latest_status.clone();
 
         // Always render panels so eframe never presents an uninitialized black framebuffer.
         egui::TopBottomPanel::top("header")
             .frame(
                 egui::Frame::new()
-                    .fill(BG_CANVAS)
+                    .fill(palette.canvas)
                     .inner_margin(egui::Margin::symmetric(14, 10)),
             )
             .show(ctx, |ui| {
-                self.draw_header(ui, status_snap.as_ref());
+                self.draw_header(ui, &palette, status_snap.as_ref());
             });
 
         egui::TopBottomPanel::bottom("footer")
             .frame(
                 egui::Frame::new()
-                    .fill(BG_CANVAS)
+                    .fill(palette.canvas)
                     .inner_margin(egui::Margin::symmetric(14, 8)),
             )
             .show(ctx, |ui| {
-                self.draw_footer(ui, status_snap.as_ref(), last_action.as_deref());
+                self.draw_footer(ui, &palette, status_snap.as_ref());
             });
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BG_CANVAS)
+                    .fill(palette.canvas)
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| match self.tab {
-                ActiveTab::Dashboard => self.draw_dashboard(ui),
-                ActiveTab::CurveEditor => self.draw_curve_editor(ui),
-                ActiveTab::Automation => self.draw_settings(ui),
+                ActiveTab::Dashboard => self.draw_dashboard(ui, &palette),
+                ActiveTab::CurveEditor => self.draw_curve_editor(ui, &palette),
+                ActiveTab::Automation => self.draw_settings(ui, &palette),
             });
+
+        self.draw_toast(ctx, &palette);
 
         if self.shared.lock().unwrap().window_visible {
             ctx.request_repaint_after(Duration::from_millis(500));
@@ -1634,11 +1957,75 @@ impl eframe::App for TrayApp {
     }
 }
 
-fn draw_thin_bar(ui: &mut egui::Ui, frac: f32, color: egui::Color32) {
+fn draw_app_chip_editor(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    salt: &str,
+    list: &mut Vec<String>,
+    manual_input: &mut String,
+    running_cache: &mut Vec<String>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(egui::RichText::new(label).size(12.0).color(p.text_muted));
+        let mut remove_idx = None;
+        for (idx, exe) in list.iter().enumerate() {
+            egui::Frame::new()
+                .fill(p.well)
+                .stroke(egui::Stroke::new(1.0_f32, p.border))
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new(exe).size(11.5));
+                        if ui.small_button("×").clicked() {
+                            remove_idx = Some(idx);
+                        }
+                    });
+                });
+        }
+        if let Some(i) = remove_idx {
+            list.remove(i);
+        }
+
+        let picker = egui::ComboBox::from_id_salt(salt)
+            .width(120.0)
+            .selected_text("Add app…")
+            .show_ui(ui, |ui| {
+                if running_cache.is_empty() || ui.small_button("Refresh list").clicked() {
+                    *running_cache = list_running_gui_apps();
+                }
+                for app in running_cache.iter() {
+                    let already = list.iter().any(|e| e.eq_ignore_ascii_case(app));
+                    if !already && ui.selectable_label(false, app).clicked() {
+                        list.push(app.clone());
+                    }
+                }
+            });
+        picker
+            .response
+            .on_hover_text("Pick a currently running app to add to this rule.");
+
+        ui.add(
+            egui::TextEdit::singleline(manual_input)
+                .desired_width(110.0)
+                .hint_text("app.exe"),
+        );
+        if ui.small_button("+").clicked() {
+            let trimmed = manual_input.trim();
+            if !trimmed.is_empty() && !list.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+                list.push(trimmed.to_owned());
+            }
+            manual_input.clear();
+        }
+    });
+}
+
+fn draw_thin_bar(ui: &mut egui::Ui, p: &ThemePalette, frac: f32, color: egui::Color32) {
     let desired = egui::vec2(ui.available_width().max(60.0), 5.0);
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 2.5, BG_WELL);
+    painter.rect_filled(rect, 2.5, p.well);
     let fill_rect = egui::Rect::from_min_size(
         rect.min,
         egui::vec2(rect.width() * frac.clamp(0.0, 1.0), rect.height()),
@@ -1648,7 +2035,7 @@ fn draw_thin_bar(ui: &mut egui::Ui, frac: f32, color: egui::Color32) {
 
 /// Renders a 4-stop stepped profile slider (`Quiet` — `Balanced` — `Uncapped` — `Auto`).
 /// Returns `Some(stop)` when the user clicks a stop or finishes dragging onto a new stop.
-fn draw_profile_slider(ui: &mut egui::Ui, active_stop: u8) -> Option<u8> {
+fn draw_profile_slider(ui: &mut egui::Ui, p: &ThemePalette, active_stop: u8) -> Option<u8> {
     let desired = egui::vec2(ui.available_width().max(260.0), 46.0);
     let (rect, response) = ui.allocate_exact_size(desired, egui::Sense::click_and_drag());
     let painter = ui.painter_at(rect);
@@ -1686,7 +2073,7 @@ fn draw_profile_slider(ui: &mut egui::Ui, active_stop: u8) -> Option<u8> {
 
     painter.line_segment(
         [egui::pos2(left_x, track_y), egui::pos2(right_x, track_y)],
-        egui::Stroke::new(4.0_f32, BG_WELL),
+        egui::Stroke::new(4.0_f32, p.well),
     );
     let active_x = stop_x(preview_stop);
     let col = stop_color(preview_stop);
@@ -1702,7 +2089,7 @@ fn draw_profile_slider(ui: &mut egui::Ui, active_stop: u8) -> Option<u8> {
         painter.circle_filled(
             egui::pos2(x, track_y),
             if is_selected { 8.0 } else { 4.5 },
-            if is_selected { col } else { BORDER_SUBTLE },
+            if is_selected { col } else { p.border },
         );
         if is_selected {
             painter.circle_stroke(
@@ -1716,7 +2103,11 @@ fn draw_profile_slider(ui: &mut egui::Ui, active_stop: u8) -> Option<u8> {
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(if is_selected { 12.5 } else { 11.5 }),
-            if is_selected { TEXT_PRIMARY } else { TEXT_MUTED },
+            if is_selected {
+                p.text_primary
+            } else {
+                p.text_muted
+            },
         );
     }
 
@@ -1737,14 +2128,6 @@ fn load_daemon_config_or_default() -> DaemonConfig {
     DaemonConfig::from_toml_str(&raw).unwrap_or_default()
 }
 
-fn parse_csv_list(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned)
-        .collect()
-}
-
 fn curve_speed_at_temp(c: &FanCurve, temp: u8) -> u8 {
     let mut band = 0usize;
     for (i, &t) in c.up_thresholds.iter().enumerate() {
@@ -1757,6 +2140,7 @@ fn curve_speed_at_temp(c: &FanCurve, temp: u8) -> u8 {
 
 fn draw_curve_plot(
     ui: &mut egui::Ui,
+    p: &ThemePalette,
     quiet: &FanCurve,
     max: &FanCurve,
     blended: &FanCurve,
@@ -1767,11 +2151,11 @@ fn draw_curve_plot(
     let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
 
-    painter.rect_filled(rect, 6.0, BG_WELL);
+    painter.rect_filled(rect, 6.0, p.well);
     painter.rect_stroke(
         rect,
         6.0,
-        egui::Stroke::new(1.0_f32, BORDER_SUBTLE),
+        egui::Stroke::new(1.0_f32, p.border),
         egui::StrokeKind::Outside,
     );
 
@@ -1791,12 +2175,11 @@ fn draw_curve_plot(
         )
     };
 
-    let grid_col = egui::Color32::from_rgb(37, 44, 58); // #252C3A
     for temp in [30u8, 40, 50, 60, 70, 80, 90, 100] {
         let x = to_screen(temp as f32, 0.0).x;
         painter.line_segment(
             [egui::pos2(x, plot_top), egui::pos2(x, plot_bottom)],
-            egui::Stroke::new(1.0_f32, grid_col),
+            egui::Stroke::new(1.0_f32, p.grid),
         );
         let lbl = if temp == 100 {
             "100°C".to_owned()
@@ -1808,7 +2191,7 @@ fn draw_curve_plot(
             egui::Align2::CENTER_CENTER,
             lbl,
             egui::FontId::proportional(10.5),
-            TEXT_MUTED,
+            p.text_muted,
         );
     }
     for pct in [0u8, 25, 50, 75, 100] {
@@ -1816,14 +2199,14 @@ fn draw_curve_plot(
         let y = to_screen(30.0, speed_val).y;
         painter.line_segment(
             [egui::pos2(plot_left, y), egui::pos2(plot_right, y)],
-            egui::Stroke::new(1.0_f32, grid_col),
+            egui::Stroke::new(1.0_f32, p.grid),
         );
         painter.text(
             egui::pos2(plot_left - 6.0, y),
             egui::Align2::RIGHT_CENTER,
             format!("{pct}%"),
             egui::FontId::proportional(10.5),
-            TEXT_MUTED,
+            p.text_muted,
         );
     }
 
@@ -1861,10 +2244,9 @@ fn draw_curve_plot(
         let spd = curve_speed_at_temp(blended, t);
         let dot = to_screen(t as f32, spd as f32);
         painter.circle_filled(dot, 4.5, COL_BOOST);
-        painter.circle_stroke(dot, 6.5, egui::Stroke::new(1.2_f32, TEXT_PRIMARY));
+        painter.circle_stroke(dot, 6.5, egui::Stroke::new(1.2_f32, p.text_primary));
     }
 
-    // Compact legend at top-right of plot.
     let legend = [
         ("Quiet", COL_QUIET),
         ("Max", COL_UNCAPPED),
@@ -1880,7 +2262,7 @@ fn draw_curve_plot(
             egui::Align2::LEFT_CENTER,
             name,
             egui::FontId::proportional(10.5),
-            TEXT_MUTED,
+            p.text_muted,
         );
     }
 }

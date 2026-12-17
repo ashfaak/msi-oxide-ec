@@ -277,14 +277,18 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
 
 fn build_tray_handles() -> Result<TrayHandles, String> {
     let menu = Menu::new();
+    let status_item = MenuItem::new("Oxide EC: connecting...", false, None);
     let open = MenuItem::new("Open Dashboard", true, None);
-    let auto = MenuItem::new("Auto Mode", true, None);
+    let auto = MenuItem::new("Resume Auto", true, None);
     let quiet = MenuItem::new("Budget: Quiet", true, None);
     let balanced = MenuItem::new("Budget: Balanced", true, None);
     let uncapped = MenuItem::new("Budget: Uncapped", true, None);
     let cb = MenuItem::new("Toggle Cooler Boost", true, None);
     let quit = MenuItem::new("Quit", true, None);
 
+    menu.append(&status_item).map_err(|e| e.to_string())?;
+    menu.append(&PredefinedMenuItem::separator())
+        .map_err(|e| e.to_string())?;
     menu.append(&open).map_err(|e| e.to_string())?;
     menu.append(&PredefinedMenuItem::separator())
         .map_err(|e| e.to_string())?;
@@ -300,13 +304,15 @@ fn build_tray_handles() -> Result<TrayHandles, String> {
     let icon = build_tray_icon(TrayVisualState::Disconnected)?;
     let tray_icon = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
-        .with_tooltip("msi-oxide-ec: connecting...")
+        .with_tooltip("Oxide EC: connecting...")
         .with_icon(icon)
         .build()
         .map_err(|e| format!("failed to create tray icon: {e}"))?;
 
     Ok(TrayHandles {
         tray_icon,
+        status_item,
+        last_menu_status: "Oxide EC: connecting...".to_owned(),
         ids: TrayMenuIds {
             id_open: open.id().clone(),
             id_auto: auto.id().clone(),

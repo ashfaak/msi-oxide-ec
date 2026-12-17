@@ -16,16 +16,27 @@ pub fn sample_session_context() -> SessionContext {
 }
 
 #[cfg(windows)]
-pub fn local_hour() -> u8 {
+pub fn local_time_hm() -> (u8, u8) {
     use windows::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: `GetLocalTime` returns a plain `SYSTEMTIME` value.
     let st = unsafe { GetLocalTime() };
-    (st.wHour as u8).min(23)
+    ((st.wHour as u8).min(23), (st.wMinute as u8).min(59))
 }
 
 #[cfg(not(windows))]
+pub fn local_time_hm() -> (u8, u8) {
+    (12, 0)
+}
+
 pub fn local_hour() -> u8 {
-    12
+    local_time_hm().0
+}
+
+/// Formats the local `HH:MM` clock time when an override expires.
+pub fn format_end_clock(now_hm: (u8, u8), remaining_secs: u64) -> String {
+    let add_mins = remaining_secs.div_ceil(60);
+    let total_mins = (u64::from(now_hm.0) * 60 + u64::from(now_hm.1) + add_mins) % (24 * 60);
+    format!("{:02}:{:02}", total_mins / 60, total_mins % 60)
 }
 
 #[cfg(windows)]
@@ -128,6 +139,71 @@ pub fn is_mic_active() -> bool {
     false
 }
 
+#[cfg(windows)]
+pub fn list_running_gui_apps() -> Vec<String> {
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use windows::core::{BOOL, PWSTR};
+    use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to our local `BTreeMap<String, String>` for the duration of EnumWindows.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 {
+                return BOOL(1);
+            }
+            let Ok(proc_handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+                return BOOL(1);
+            };
+            let mut buf = [0u16; 512];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(
+                proc_handle,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+            let _ = CloseHandle(proc_handle);
+            if ok && len > 0 {
+                let full = String::from_utf16_lossy(&buf[..len as usize]);
+                if let Some(name) = Path::new(&full).file_name().and_then(|n| n.to_str()) {
+                    let lower = name.to_ascii_lowercase();
+                    if lower != "msi-ec-tray.exe" {
+                        let map = &mut *(lparam.0 as *mut BTreeMap<String, String>);
+                        map.entry(lower).or_insert_with(|| name.to_owned());
+                    }
+                }
+            }
+            BOOL(1)
+        }
+    }
+
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    // SAFETY: `map` outlives the synchronous EnumWindows call on this thread.
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM((&mut map as *mut BTreeMap<String, String>) as isize));
+    }
+    map.into_values().collect()
+}
+
+#[cfg(not(windows))]
+pub fn list_running_gui_apps() -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +214,12 @@ mod tests {
         assert!(hour <= 23);
         let ctx = sample_session_context();
         assert!(ctx.local_hour <= 23);
+        let _ = list_running_gui_apps();
+    }
+
+    #[test]
+    fn format_end_clock_handles_normal_and_midnight_wrap() {
+        assert_eq!(format_end_clock((14, 5), 1800), "14:35");
+        assert_eq!(format_end_clock((23, 45), 1800), "00:15");
     }
 }

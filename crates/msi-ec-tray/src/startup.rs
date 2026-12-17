@@ -106,6 +106,45 @@ pub fn set_startup_enabled(_enabled: bool) -> Result<String, String> {
     Err("Windows startup registration is only supported on Windows".to_owned())
 }
 
+#[cfg(windows)]
+pub fn system_prefers_light_theme() -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD,
+    };
+
+    let subkey = HSTRING::from(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let val_name = HSTRING::from("AppsUseLightTheme");
+    let mut hkey = HKEY::default();
+
+    // SAFETY: Standard Win32 registry read on HKCU Personalize\AppsUseLightTheme.
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, Some(0), KEY_READ, &mut hkey) != ERROR_SUCCESS
+        {
+            return false;
+        }
+        let mut data = 0u32;
+        let mut data_size = std::mem::size_of::<u32>() as u32;
+        let mut reg_type = REG_DWORD;
+        let status = RegQueryValueExW(
+            hkey,
+            &val_name,
+            None,
+            Some(&mut reg_type),
+            Some((&mut data as *mut u32).cast()),
+            Some(&mut data_size),
+        );
+        let _ = RegCloseKey(hkey);
+        status == ERROR_SUCCESS && data == 1
+    }
+}
+
+#[cfg(not(windows))]
+pub fn system_prefers_light_theme() -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -121,7 +160,8 @@ mod tests {
     }
 
     #[test]
-    fn is_startup_enabled_does_not_panic() {
+    fn is_startup_enabled_and_theme_do_not_panic() {
         let _ = is_startup_enabled();
+        let _ = system_prefers_light_theme();
     }
 }
