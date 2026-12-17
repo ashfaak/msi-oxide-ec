@@ -20,6 +20,8 @@ pub mod presence;
 pub mod telemetry;
 
 #[cfg(windows)]
+pub mod os_power;
+#[cfg(windows)]
 pub mod pipe;
 #[cfg(windows)]
 pub mod runtime;

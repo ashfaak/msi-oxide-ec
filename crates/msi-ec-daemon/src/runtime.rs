@@ -32,6 +32,7 @@ use msi_ec_protocol::{
 };
 use tracing::{debug, error, info, warn};
 
+use crate::os_power::{NoopOsPowerActuator, OsPowerActuator, WindowsOsPowerActuator};
 use crate::pipe::{PipeServer, RequestHandler};
 use crate::presence::PresenceTracker;
 use crate::telemetry::{OsSample, OsSensors};
@@ -265,6 +266,7 @@ struct State {
     /// Temporary fan curve preview (for `msi-ec tune --sweep`), auto-reverted
     /// on TTL expiry or thermal safety abort.
     preview_curve: Option<(FanCurve, Instant)>,
+    os_power: Box<dyn OsPowerActuator>,
     wake_pending: bool,
     shutdown: bool,
 }
@@ -619,6 +621,13 @@ impl<B: EcBackend> Shared<B> {
         st.expected.cooler_boost = Some(d.cooler_boost);
         st.expected.fan_curve = Some(target_curve);
         st.last_decision = Some(d.clone());
+        if st.engine.config().os_power_hints_enabled {
+            if let Some(hint) = &d.os_power_hint {
+                if let Err(e) = st.os_power.apply(hint, os.ac_online) {
+                    warn!("os_power apply failed: {e}");
+                }
+            }
+        }
         if let Err(e) = result {
             st.force_reapply = true;
             return Err(e);
@@ -705,8 +714,15 @@ impl<B: EcBackend> Shared<B> {
             }
         };
         let mut st = self.lock_state();
+        let was_os_power = st.engine.config().os_power_hints_enabled;
+        let now_os_power = new_cfg.os_power_hints_enabled;
         let changed = st.engine.config() != &new_cfg;
         st.engine.update_config(new_cfg);
+        if was_os_power && !now_os_power {
+            if let Err(e) = st.os_power.restore() {
+                warn!("reload_config: os_power restore failed: {e}");
+            }
+        }
         let mut note = format!("reloaded {path}{}", if changed { "" } else { " (no changes)" });
         if st.in_standby {
             note.push_str("; standby: applies when the display wakes");
@@ -1152,6 +1168,11 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 top_up_revert_pct: None,
                 hotkey_pending: false,
                 preview_curve: None,
+                os_power: if cfg!(test) {
+                    Box::new(NoopOsPowerActuator::default())
+                } else {
+                    Box::new(WindowsOsPowerActuator::new())
+                },
                 wake_pending: false,
                 shutdown: false,
             }),
@@ -1264,6 +1285,11 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 warn!("policy ticker panicked");
             }
         }
+        let mut st = self.shared.lock_state();
+        if let Err(e) = st.os_power.restore() {
+            warn!("shutdown: failed to restore OS power plan settings: {e}");
+        }
+        drop(st);
         let _st = self.shared.lock_state();
         let c = &self.shared.controller;
         if let Err(e) = c.set_cooler_boost(false) {

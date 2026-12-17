@@ -5,8 +5,10 @@
 //! daemon could not be reached (not running, access denied, busy, I/O).
 
 mod client;
+mod doctor;
 mod duration;
 mod format;
+mod record;
 mod tune;
 
 use std::io::Write;
@@ -149,6 +151,30 @@ enum Command {
         #[arg(long, value_name = "SECS", value_parser = parse_duration)]
         ttl: u64,
     },
+    /// Run a health audit and optionally write a redacted diagnostic bundle.
+    Doctor {
+        /// Write a redacted Markdown (or .json) diagnostic bundle to this path.
+        #[arg(long, value_name = "PATH")]
+        bundle: Option<PathBuf>,
+    },
+    /// Record live telemetry samples to a CSV or JSONL file.
+    Record {
+        /// Output file path (.csv or .jsonl).
+        #[arg(long, value_name = "PATH")]
+        out: PathBuf,
+        /// Sampling interval (e.g. 2s, 5s, 1m; integer seconds).
+        #[arg(long, value_name = "DUR", default_value = "2", value_parser = parse_duration)]
+        interval: u64,
+        /// Stop after this duration (e.g. 30s, 5m).
+        #[arg(long, value_name = "DUR", value_parser = parse_duration)]
+        duration: Option<u64>,
+        /// Stop after recording this many samples.
+        #[arg(long)]
+        count: Option<u64>,
+        /// Force output format instead of inferring from file extension.
+        #[arg(long, value_enum)]
+        format: Option<RecordFormatArg>,
+    },
 }
 
 /// How long a manual override lasts. Neither flag: the daemon's default.
@@ -202,6 +228,21 @@ impl ModeArg {
             ModeArg::Silent => Some(ShiftMode::Silent),
             ModeArg::Balanced => Some(ShiftMode::Balanced),
             ModeArg::HighPerf => Some(ShiftMode::HighPerformance),
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum RecordFormatArg {
+    Csv,
+    Jsonl,
+}
+
+impl From<RecordFormatArg> for record::RecordFormat {
+    fn from(f: RecordFormatArg) -> Self {
+        match f {
+            RecordFormatArg::Csv => record::RecordFormat::Csv,
+            RecordFormatArg::Jsonl => record::RecordFormat::Jsonl,
         }
     }
 }
@@ -290,6 +331,10 @@ enum Plan {
         markdown: bool,
     },
     Tune(tune::TuneArgs),
+    Doctor {
+        bundle: Option<PathBuf>,
+    },
+    Record(record::RecordArgs),
 }
 
 fn plan(cmd: &Command) -> Result<Plan, String> {
@@ -312,6 +357,22 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
             sweep,
             dry_run,
             out: out.clone(),
+        })),
+        Command::Doctor { ref bundle } => Ok(Plan::Doctor {
+            bundle: bundle.clone(),
+        }),
+        Command::Record {
+            ref out,
+            interval,
+            duration,
+            count,
+            format,
+        } => Ok(Plan::Record(record::RecordArgs {
+            out: out.clone(),
+            interval: Duration::from_secs(interval),
+            duration: duration.map(Duration::from_secs),
+            count,
+            format: format.map(Into::into),
         })),
         Command::Ping => single(Request::Ping, "ping".into()),
         Command::Status => single(Request::GetStatus, "status".into()),
@@ -613,6 +674,8 @@ fn run(cli: &Cli, plan: Plan) -> u8 {
             Err(e) => report_client_error(stdout, json, &e),
         },
         Plan::Tune(args) => tune::run_tune(stdout, json, pipe, &args),
+        Plan::Doctor { bundle } => doctor::run_doctor(stdout, json, pipe, bundle.as_deref()),
+        Plan::Record(args) => record::run_record(stdout, json, pipe, &args),
         Plan::Single { request, label } => {
             match connect(pipe).and_then(|mut c| c.call(&request)) {
                 Ok(resp) => report(stdout, json, &request, &label, pipe, &resp),

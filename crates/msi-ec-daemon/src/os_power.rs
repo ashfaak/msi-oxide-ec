@@ -1,0 +1,303 @@
+//! Opt-in OS power-plan actuator (`PERFEPP` and `PERFBOOSTMODE` via `PowrProf`).
+
+use msi_ec_protocol::OsPowerHint;
+
+/// Processor power settings subgroup GUID (`54533251-82be-4824-96c1-47b60b740d00`).
+pub const SUBGROUP_PROCESSOR_U128: u128 = 0x54533251_82be_4824_96c1_47b60b740d00;
+/// Processor Energy Performance Preference (`36687f9e-e3a5-4dbf-b1dc-15eb381c50ef`), `0..=100`.
+pub const SETTING_PERFEPP_U128: u128 = 0x36687f9e_e3a5_4dbf_b1dc_15eb381c50ef;
+/// Processor Performance Boost Mode (`be337238-0d82-4146-a960-4f3749d470c7`), `0`=Disabled, `2`=Aggressive.
+pub const SETTING_PERFBOOSTMODE_U128: u128 = 0xbe337238_0d82_4146_a960_4f3749d470c7;
+
+/// Steers OS-level processor power hints and restores original scheme indices on disable/shutdown.
+pub trait OsPowerActuator: Send {
+    fn apply(&mut self, hint: &OsPowerHint, ac_online: bool) -> Result<(), String>;
+    fn restore(&mut self) -> Result<(), String>;
+}
+
+/// No-op actuator for unit tests and non-Windows platforms.
+#[derive(Debug, Default)]
+pub struct NoopOsPowerActuator {
+    pub last_applied: Option<(OsPowerHint, bool)>,
+    pub apply_count: usize,
+    pub restore_count: usize,
+}
+
+impl OsPowerActuator for NoopOsPowerActuator {
+    fn apply(&mut self, hint: &OsPowerHint, ac_online: bool) -> Result<(), String> {
+        if self.last_applied.as_ref() == Some(&(hint.clone(), ac_online)) {
+            return Ok(());
+        }
+        self.last_applied = Some((hint.clone(), ac_online));
+        self.apply_count += 1;
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        if self.last_applied.take().is_some() {
+            self.restore_count += 1;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Default)]
+pub struct WindowsOsPowerActuator {
+    last_applied: Option<(OsPowerHint, bool)>,
+    saved_ac: Option<SavedIndices>,
+    saved_dc: Option<SavedIndices>,
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+struct SavedIndices {
+    scheme: windows::core::GUID,
+    epp: Option<u32>,
+    boost: Option<u32>,
+}
+
+#[cfg(windows)]
+impl WindowsOsPowerActuator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(windows)]
+impl OsPowerActuator for WindowsOsPowerActuator {
+    fn apply(&mut self, hint: &OsPowerHint, ac_online: bool) -> Result<(), String> {
+        use windows::core::GUID;
+        use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL, WIN32_ERROR};
+        use windows::Win32::System::Power::{
+            PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
+            PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex,
+        };
+
+        if self.last_applied.as_ref() == Some(&(hint.clone(), ac_online)) {
+            return Ok(());
+        }
+
+        let subgroup = GUID::from_u128(SUBGROUP_PROCESSOR_U128);
+        let setting_epp = GUID::from_u128(SETTING_PERFEPP_U128);
+        let setting_boost = GUID::from_u128(SETTING_PERFBOOSTMODE_U128);
+
+        // SAFETY: Win32 PowrProf APIs with stack-allocated GUIDs and LocalFree on scheme pointer.
+        unsafe {
+            let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+            let err = PowerGetActiveScheme(None, &mut scheme_ptr);
+            if err != ERROR_SUCCESS || scheme_ptr.is_null() {
+                return Err(format!("PowerGetActiveScheme failed: {}", err.0));
+            }
+            let scheme = *scheme_ptr;
+            let _ = LocalFree(Some(HLOCAL(scheme_ptr.cast())));
+
+            let saved_slot = if ac_online {
+                &mut self.saved_ac
+            } else {
+                &mut self.saved_dc
+            };
+            if saved_slot.as_ref().map(|s| s.scheme) != Some(scheme) {
+                let mut epp_val = 0u32;
+                let epp_ok = if ac_online {
+                    PowerReadACValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_epp),
+                        &mut epp_val,
+                    )
+                } else {
+                    WIN32_ERROR(PowerReadDCValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_epp),
+                        &mut epp_val,
+                    ))
+                };
+                let mut boost_val = 0u32;
+                let boost_ok = if ac_online {
+                    PowerReadACValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_boost),
+                        &mut boost_val,
+                    )
+                } else {
+                    WIN32_ERROR(PowerReadDCValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_boost),
+                        &mut boost_val,
+                    ))
+                };
+                *saved_slot = Some(SavedIndices {
+                    scheme,
+                    epp: (epp_ok == ERROR_SUCCESS).then_some(epp_val),
+                    boost: (boost_ok == ERROR_SUCCESS).then_some(boost_val),
+                });
+            }
+
+            if let Some(epp) = hint.epp_percent {
+                let val = u32::from(epp.min(100));
+                let w = if ac_online {
+                    PowerWriteACValueIndex(None, &scheme, Some(&subgroup), Some(&setting_epp), val)
+                } else {
+                    WIN32_ERROR(PowerWriteDCValueIndex(
+                        None,
+                        &scheme,
+                        Some(&subgroup),
+                        Some(&setting_epp),
+                        val,
+                    ))
+                };
+                if w != ERROR_SUCCESS {
+                    return Err(format!("PowerWrite PERFEPP failed: {}", w.0));
+                }
+            }
+
+            if let Some(boost) = hint.boost_enabled {
+                let val = if boost { 2u32 } else { 0u32 };
+                let w = if ac_online {
+                    PowerWriteACValueIndex(
+                        None,
+                        &scheme,
+                        Some(&subgroup),
+                        Some(&setting_boost),
+                        val,
+                    )
+                } else {
+                    WIN32_ERROR(PowerWriteDCValueIndex(
+                        None,
+                        &scheme,
+                        Some(&subgroup),
+                        Some(&setting_boost),
+                        val,
+                    ))
+                };
+                if w != ERROR_SUCCESS {
+                    return Err(format!("PowerWrite PERFBOOSTMODE failed: {}", w.0));
+                }
+            }
+
+            let act = PowerSetActiveScheme(None, Some(&scheme));
+            if act != ERROR_SUCCESS {
+                return Err(format!("PowerSetActiveScheme failed: {}", act.0));
+            }
+        }
+
+        self.last_applied = Some((hint.clone(), ac_online));
+        Ok(())
+    }
+
+    fn restore(&mut self) -> Result<(), String> {
+        use windows::core::GUID;
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Power::{
+            PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex,
+        };
+
+        let subgroup = GUID::from_u128(SUBGROUP_PROCESSOR_U128);
+        let setting_epp = GUID::from_u128(SETTING_PERFEPP_U128);
+        let setting_boost = GUID::from_u128(SETTING_PERFBOOSTMODE_U128);
+
+        let mut last_scheme: Option<GUID> = None;
+        for (ac_online, saved) in [(true, self.saved_ac.take()), (false, self.saved_dc.take())] {
+            let Some(s) = saved else {
+                continue;
+            };
+            last_scheme = Some(s.scheme);
+            // SAFETY: Win32 PowrProf restore of previously snapshotted indices.
+            unsafe {
+                if let Some(epp) = s.epp {
+                    let _ = if ac_online {
+                        PowerWriteACValueIndex(
+                            None,
+                            &s.scheme,
+                            Some(&subgroup),
+                            Some(&setting_epp),
+                            epp,
+                        )
+                    } else {
+                        windows::Win32::Foundation::WIN32_ERROR(PowerWriteDCValueIndex(
+                            None,
+                            &s.scheme,
+                            Some(&subgroup),
+                            Some(&setting_epp),
+                            epp,
+                        ))
+                    };
+                }
+                if let Some(boost) = s.boost {
+                    let _ = if ac_online {
+                        PowerWriteACValueIndex(
+                            None,
+                            &s.scheme,
+                            Some(&subgroup),
+                            Some(&setting_boost),
+                            boost,
+                        )
+                    } else {
+                        windows::Win32::Foundation::WIN32_ERROR(PowerWriteDCValueIndex(
+                            None,
+                            &s.scheme,
+                            Some(&subgroup),
+                            Some(&setting_boost),
+                            boost,
+                        ))
+                    };
+                }
+            }
+        }
+
+        if let Some(scheme) = last_scheme {
+            // SAFETY: Reactivate scheme so restored indices take effect.
+            let act = unsafe { PowerSetActiveScheme(None, Some(&scheme)) };
+            if act != ERROR_SUCCESS {
+                return Err(format!("PowerSetActiveScheme restore failed: {}", act.0));
+            }
+        }
+        self.last_applied = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guids_match_windows_power_constants() {
+        assert_eq!(
+            SUBGROUP_PROCESSOR_U128,
+            0x54533251_82be_4824_96c1_47b60b740d00
+        );
+        assert_eq!(SETTING_PERFEPP_U128, 0x36687f9e_e3a5_4dbf_b1dc_15eb381c50ef);
+        assert_eq!(
+            SETTING_PERFBOOSTMODE_U128,
+            0xbe337238_0d82_4146_a960_4f3749d470c7
+        );
+    }
+
+    #[test]
+    fn noop_actuator_deduplicates_and_restores() {
+        let mut act = NoopOsPowerActuator::default();
+        let h1 = OsPowerHint {
+            epp_percent: Some(50),
+            boost_enabled: Some(true),
+        };
+        act.apply(&h1, true).unwrap();
+        act.apply(&h1, true).unwrap();
+        assert_eq!(act.apply_count, 1);
+
+        act.apply(&h1, false).unwrap();
+        assert_eq!(act.apply_count, 2);
+
+        act.restore().unwrap();
+        act.restore().unwrap();
+        assert_eq!(act.restore_count, 1);
+    }
+}

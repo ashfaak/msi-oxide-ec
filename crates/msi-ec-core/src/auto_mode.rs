@@ -594,6 +594,16 @@ impl AutoModeEngine {
                 epp_percent: None,
                 boost_enabled: Some(false),
             })
+        } else if cfg.os_power_hints_enabled {
+            let epp = match budget {
+                NoiseBudget::Quiet => 75,
+                NoiseBudget::Balanced => 50,
+                NoiseBudget::Uncapped => 15,
+            };
+            Some(OsPowerHint {
+                epp_percent: Some(epp),
+                boost_enabled: Some(true),
+            })
         } else {
             None
         };
@@ -1494,5 +1504,52 @@ mod tests {
         e.set_override(600.0, OverrideSpec { cooler_boost: Some(true), ..spec(OverrideDuration::Indefinite) });
         let d = e.tick(601.0, &SystemSignals { cpu_temp_c: 50, ..sig() });
         assert!(before - d.blend_t < 0.01);
+    }
+
+    #[test]
+    fn os_power_hints_emitted_only_when_enabled() {
+        let off = engine();
+        let mut e_off = off;
+        assert_eq!(e_off.tick(0.0, &sig()).os_power_hint, None);
+
+        let mut e_on = engine_with(|c| c.os_power_hints_enabled = true);
+        let d_bal = e_on.tick(0.0, &sig());
+        assert_eq!(
+            d_bal.os_power_hint,
+            Some(OsPowerHint {
+                epp_percent: Some(50),
+                boost_enabled: Some(true),
+            })
+        );
+
+        e_on.set_override(
+            1.0,
+            OverrideSpec {
+                budget: Some(NoiseBudget::Quiet),
+                ..spec(OverrideDuration::Indefinite)
+            },
+        );
+        assert_eq!(
+            e_on.tick(2.0, &sig()).os_power_hint,
+            Some(OsPowerHint {
+                epp_percent: Some(75),
+                boost_enabled: Some(true),
+            })
+        );
+
+        e_on.set_override(
+            3.0,
+            OverrideSpec {
+                budget: Some(NoiseBudget::Uncapped),
+                ..spec(OverrideDuration::Indefinite)
+            },
+        );
+        assert_eq!(
+            e_on.tick(4.0, &sig()).os_power_hint,
+            Some(OsPowerHint {
+                epp_percent: Some(15),
+                boost_enabled: Some(true),
+            })
+        );
     }
 }

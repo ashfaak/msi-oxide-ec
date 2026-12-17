@@ -56,16 +56,16 @@
   - [x] **Foreground app rules:** Automatically switch to `quiet` or `uncapped` budget for configured `.exe` names.
   - [x] **Quiet hours schedule:** Automatically prefer `quiet` budget during configured local hours.
 - **Optional OS-Level Actuators:**
-  - `OsPowerHint` (`PERFEPP` / `PERFBOOSTMODE` via `PowerWriteACValueIndex`).
+  - [x] `OsPowerHint` (`PERFEPP` / `PERFBOOSTMODE` via `PowerWriteACValueIndex` / `PowerWriteDCValueIndex` — opt-in via `os_power_hints_enabled`, see [`docs/diagnostics.md`](diagnostics.md)).
   - AC/battery display refresh-rate switching (`ChangeDisplaySettingsEx`).
 
 ---
 
 ## Phase E — Diagnostics, Observability & Distribution
 
-- **`msi-ec doctor`:**
-  - One-command health audit: `MSI_ACPI` availability, Named Pipe ACL verification, EC drift history, thermal throttling summary, and a redacted diagnostic bundle for bug reports.
-- **Opt-In Telemetry Recorder:**
-  - Local CSV/JSONL logging of CPU temp, fan %, RPM, `blend_t`, Shift mode, and battery rate for empirical curve & anchor tuning.
+- **`msi-ec doctor`** *(Phase 10 — see [`docs/diagnostics.md`](diagnostics.md))*:
+  - [x] One-command health audit: `MSI_ACPI` availability, Named Pipe ACL verification, EC drift history, thermal throttling summary, and a redacted diagnostic bundle for bug reports.
+- **Opt-In Telemetry Recorder** *(Phase 10 — see [`docs/diagnostics.md`](diagnostics.md))*:
+  - [x] Local CSV/JSONL logging of CPU temp, fan %, RPM, `blend_t`, Shift mode, and battery rate for empirical curve & anchor tuning (`msi-ec record`).
 - **Packaging & CI:**
   - GitHub Actions release workflow building checksummed `msi-ec-daemon.exe` & `msi-ec.exe`, an MSI / Inno installer, and a `winget` manifest so end users never need Rust or Visual Studio Build Tools.

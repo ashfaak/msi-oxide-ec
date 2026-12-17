@@ -447,3 +447,72 @@ fn probe_and_tune_dry_run_against_mock_daemon() {
 
     rt.shutdown();
 }
+
+#[test]
+fn doctor_and_record_against_mock_daemon() {
+    let (mut rt, _mock, pipe) = start_daemon("doctor-record");
+    let tmp_dir = std::env::temp_dir().join(format!("msi-ec-e2e-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&tmp_dir);
+
+    let bundle_path = tmp_dir.join("bundle.md");
+    let doc_out = msi_ec(
+        &pipe,
+        &["--json", "doctor", "--bundle", bundle_path.to_str().unwrap()],
+    )
+    .ok();
+    let doc_json: serde_json::Value = serde_json::from_str(doc_out.stdout.trim()).unwrap();
+    assert!(doc_json.get("checks").and_then(|c| c.as_array()).is_some());
+    let bundle_text = std::fs::read_to_string(&bundle_path).unwrap();
+    assert!(bundle_text.contains("# msi-oxide-ec Diagnostic Report"));
+    assert!(bundle_text.contains("`ec_verify`"));
+
+    let csv_path = tmp_dir.join("rec.csv");
+    msi_ec(
+        &pipe,
+        &[
+            "record",
+            "--out",
+            csv_path.to_str().unwrap(),
+            "--count",
+            "2",
+            "--interval",
+            "1",
+        ],
+    )
+    .ok()
+    .has("Recorded 2 samples");
+    let csv_lines: Vec<String> = std::fs::read_to_string(&csv_path)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(csv_lines.len(), 3);
+    assert!(csv_lines[0].starts_with("timestamp_unix,cpu_temp_c"));
+
+    let jsonl_path = tmp_dir.join("rec.jsonl");
+    msi_ec(
+        &pipe,
+        &[
+            "record",
+            "--out",
+            jsonl_path.to_str().unwrap(),
+            "--count",
+            "2",
+            "--interval",
+            "1",
+        ],
+    )
+    .ok()
+    .has("Recorded 2 samples");
+    let jsonl_lines: Vec<String> = std::fs::read_to_string(&jsonl_path)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(jsonl_lines.len(), 2);
+    let parsed: serde_json::Value = serde_json::from_str(&jsonl_lines[0]).unwrap();
+    assert!(parsed.get("cpu_temp_c").is_some());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    rt.shutdown();
+}

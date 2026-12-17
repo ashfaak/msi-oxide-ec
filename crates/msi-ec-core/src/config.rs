@@ -28,6 +28,10 @@ pub struct DaemonConfig {
     /// Opt-in: allow sustained `HighPerformance` while the user is `Away`,
     /// on AC, with the lid open.
     pub away_boost_enabled: bool,
+    /// Opt-in: steer Windows `PERFEPP` / `PERFBOOSTMODE` via `PowrProf`
+    /// according to the active noise budget and safety overrides.
+    #[serde(default)]
+    pub os_power_hints_enabled: bool,
     /// Minimum hysteresis (°C) at the lowest fan threshold of every blended
     /// curve. Both anchors must satisfy it.
     pub min_low_hysteresis_c: u8,
@@ -129,6 +133,7 @@ impl Default for DaemonConfig {
         Self {
             default_noise_budget: NoiseBudget::Balanced,
             away_boost_enabled: false,
+            os_power_hints_enabled: false,
             min_low_hysteresis_c: 6,
 
             slew_up_per_min: 0.30,

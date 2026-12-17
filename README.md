@@ -72,6 +72,8 @@ msi-ec reload                          # Hot-reload config.toml without restarti
 msi-ec probe                           # Print draft board profile TOML for this laptop
 msi-ec tune --sweep                    # Calibrate PWM -> RPM and anchor recommendations
 msi-ec verify                          # Audit all 25 live EC registers against daemon state
+msi-ec doctor                          # 7-point health audit & redacted diagnostic bundle
+msi-ec record --out log.csv --count 10 # Record CSV/JSONL telemetry for curve tuning
 msi-ec watch                           # Live refreshing terminal view
 ```
 
@@ -83,5 +85,6 @@ A **Command Palette** extension (`Win + Alt + Space` → `Oxide`, exposing `Oxid
 
 See [`docs/roadmap.md`](docs/roadmap.md) for the full plan. Next up:
 
-- Native Rust tray/GUI curve editor and `ContextHint` app/mic/quiet-hours rules are implemented in [`msi-ec-tray`](crates/msi-ec-tray) ([`docs/tray-gui.md`](docs/tray-gui.md)); optional `OsPowerHint` (`PERFEPP`) actuator remains on the roadmap
-- `msi-ec doctor` diagnostics, CSV/JSONL telemetry recording, and `winget` / installer packaging
+- Native Rust tray/GUI curve editor and `ContextHint` app/mic/quiet-hours rules are implemented in [`msi-ec-tray`](crates/msi-ec-tray) ([`docs/tray-gui.md`](docs/tray-gui.md))
+- Opt-in `OsPowerHint` (`PERFEPP` / `PERFBOOSTMODE`), `msi-ec doctor`, and `msi-ec record` are documented in [`docs/diagnostics.md`](docs/diagnostics.md)
+- `winget` / installer packaging and optional display refresh-rate switching

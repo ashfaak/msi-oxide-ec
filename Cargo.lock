@@ -1637,6 +1637,7 @@ dependencies = [
  "msi-ec-core",
  "msi-ec-daemon",
  "msi-ec-protocol",
+ "serde",
  "serde_json",
  "windows",
 ]
