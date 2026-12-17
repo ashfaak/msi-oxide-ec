@@ -86,11 +86,15 @@ fn unique_pipe(tag: &str) -> String {
     format!(r"\\.\pipe\msi-oxide-ec-cli-e2e-{}-{tag}", std::process::id())
 }
 
+fn config_path(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir()
+        .join(format!("msi-oxide-ec-cli-e2e-{}-{tag}", std::process::id()))
+        .join("config.toml")
+}
+
 fn start_daemon(tag: &str) -> (DaemonRuntime<Arc<MockEcBackend>>, Arc<MockEcBackend>, String) {
     let pipe = unique_pipe(tag);
-    let config_path = std::env::temp_dir()
-        .join(format!("msi-oxide-ec-cli-e2e-{}-{tag}", std::process::id()))
-        .join("config.toml");
+    let config_path = config_path(tag);
     let _ = std::fs::remove_file(&config_path);
     let mock = Arc::new(seeded_mock_backend());
     let sensors = FixedSensors(OsSample {
@@ -134,6 +138,9 @@ fn full_cli_session_against_mock_daemon() {
         .has("Shift         Balanced")
         .has("Fan Mode")
         .has("Cooler Boost  off")
+        .has("Charge Limit  60%")
+        .has("Kbd Backlight 0 (off)")
+        .has("Win/Fn Swap   off")
         .has("Power         AC  |  battery 90%  |  charging +1.00 W")
         .has("CPU Util      12.0%")
         .has("Presence")
@@ -264,6 +271,136 @@ fn full_cli_session_against_mock_daemon() {
         .err_has("not running")
         .err_has(&pipe)
         .err_has("msi-ec-daemon");
+}
+
+#[test]
+fn hardware_preferences_and_top_up() {
+    let (mut rt, mock, pipe) = start_daemon("prefs");
+    let b = BoardProfile::ms_14c4();
+    let (cl, kb, fs) = (
+        b.charge_limit.unwrap(),
+        b.keyboard_backlight.unwrap(),
+        b.fn_swap.unwrap(),
+    );
+
+    // --- charge-limit -------------------------------------------------------
+    msi_ec(&pipe, &["charge-limit", "80"])
+        .ok()
+        .has("Charge limit -> 80%: VERIFIED")
+        .has("0xD7  0xBC    0xD0      0xD0");
+    assert_eq!(mock.peek(cl.reg), cl.encode(80));
+    assert_eq!(status(&pipe).telemetry.charge_limit_pct, Some(80));
+    // Out of range: usage error, never sent.
+    msi_ec(&pipe, &["charge-limit", "40"]).failed_with(2);
+    msi_ec(&pipe, &["charge-limit", "80", "--revert", "60"]).failed_with(2).err_has("--revert");
+    assert_eq!(mock.peek(cl.reg), cl.encode(80));
+
+    // --- top-up ---------------------------------------------------------------
+    msi_ec(&pipe, &["charge-limit", "top-up"])
+        .ok()
+        .has("Charge limit top-up -> 100%: VERIFIED")
+        .has("auto-reverts to 80%");
+    assert_eq!(mock.peek(cl.reg), cl.encode(100));
+    msi_ec(&pipe, &["status"]).ok().has("Charge Limit  100%  (top-up -> 80%)");
+    let s = status(&pipe);
+    assert!(s.top_up_active);
+    assert_eq!(s.top_up_revert_pct, Some(80));
+    msi_ec(&pipe, &["charge-limit", "cancel-top-up"])
+        .ok()
+        .has("Charge limit top-up cancelled: VERIFIED")
+        .has("restored to 80%");
+    assert_eq!(mock.peek(cl.reg), cl.encode(80));
+    assert!(!status(&pipe).top_up_active);
+
+    msi_ec(&pipe, &["charge-limit", "top-up", "--revert", "60"])
+        .ok()
+        .has("(then 60%)")
+        .has("auto-reverts to 60%");
+    match msi_ec(&pipe, &["--json", "status"]).ok().json() {
+        Response::Status(s) => assert_eq!((s.top_up_active, s.top_up_revert_pct), (true, Some(60))),
+        other => panic!("{other:?}"),
+    }
+    // A plain limit cancels the top-up.
+    msi_ec(&pipe, &["charge-limit", "70"]).ok().has("top-up cancelled");
+    assert!(!status(&pipe).top_up_active);
+    assert_eq!(mock.peek(cl.reg), cl.encode(70));
+
+    // --- kbd ------------------------------------------------------------------
+    msi_ec(&pipe, &["kbd", "high"])
+        .ok()
+        .has("Keyboard backlight -> 3 (high): VERIFIED");
+    assert_eq!(mock.peek(kb.reg), kb.encode(3));
+    msi_ec(&pipe, &["kbd", "1"]).ok();
+    assert_eq!(mock.peek(kb.reg), kb.encode(1));
+    msi_ec(&pipe, &["status"]).ok().has("Kbd Backlight 1 (low)");
+    msi_ec(&pipe, &["kbd", "off"]).ok();
+    assert_eq!(mock.peek(kb.reg), kb.encode(0));
+    msi_ec(&pipe, &["kbd", "4"]).failed_with(2);
+
+    // --- fn-swap --------------------------------------------------------------
+    mock.poke(fs.reg, 0x41); // unrelated bits must survive
+    msi_ec(&pipe, &["fn-swap", "on"]).ok().has("Win/Fn swap -> ON: VERIFIED");
+    assert_eq!(mock.peek(fs.reg), 0x51);
+    msi_ec(&pipe, &["fn-swap", "toggle"])
+        .ok()
+        .has("Win/Fn swap -> off (toggled from ON): VERIFIED");
+    assert_eq!(mock.peek(fs.reg), 0x41);
+    msi_ec(&pipe, &["fn-swap", "toggle"]).ok().has("(toggled from off)");
+    assert_eq!(status(&pipe).telemetry.fn_swapped, Some(true));
+    msi_ec(&pipe, &["status"]).ok().has("Win/Fn Swap   ON");
+
+    // --- verify covers the tracked preferences --------------------------------
+    let out = msi_ec(&pipe, &["verify"]).ok();
+    for reg in [cl.reg, kb.reg, fs.reg] {
+        assert!(out.stdout.contains(&format!("0x{reg:02X}")), "{out:#?}");
+    }
+    mock.poke(kb.reg, kb.encode(2));
+    msi_ec(&pipe, &["verify"]).failed_with(1).has("MISMATCH");
+    mock.poke(kb.reg, kb.encode(0));
+
+    // Shutdown leaves the persistent preferences exactly as set.
+    rt.shutdown();
+    assert_eq!(
+        (mock.peek(cl.reg), mock.peek(kb.reg), mock.peek(fs.reg)),
+        (cl.encode(70), kb.encode(0), 0x51)
+    );
+}
+
+#[test]
+fn reload_applies_valid_config_and_rolls_back_invalid() {
+    let (_rt, _mock, pipe) = start_daemon("reload");
+    let path = config_path("reload");
+    assert_eq!(status(&pipe).noise_budget, NoiseBudget::Balanced);
+
+    std::fs::write(&path, "default_noise_budget = \"quiet\"\n").unwrap();
+    msi_ec(&pipe, &["reload"])
+        .ok()
+        .has("config reloaded: reloaded")
+        .has("applied immediately");
+    assert_eq!(status(&pipe).noise_budget, NoiseBudget::Quiet);
+    match msi_ec(&pipe, &["--json", "reload"]).ok().json() {
+        Response::ConfigReloaded { note } => assert!(note.unwrap().contains("no changes")),
+        other => panic!("{other:?}"),
+    }
+
+    // Invalid TOML: error, exit 1, running config untouched.
+    std::fs::write(&path, "default_noise_budget = [\n").unwrap();
+    msi_ec(&pipe, &["reload"])
+        .failed_with(1)
+        .err_has("invalid_config")
+        .err_has("running config unchanged");
+    assert_eq!(status(&pipe).noise_budget, NoiseBudget::Quiet);
+
+    // Valid TOML that fails validation: same.
+    std::fs::write(&path, "default_noise_budget = \"uncapped\"\nslew_up_per_min = 0.0\n").unwrap();
+    match msi_ec(&pipe, &["--json", "reload"]).failed_with(1).json() {
+        Response::Error(e) => {
+            assert_eq!(e.code, "invalid_config");
+            assert!(e.message.contains("slew_up_per_min"), "{e:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(status(&pipe).noise_budget, NoiseBudget::Quiet);
 }
 
 #[test]

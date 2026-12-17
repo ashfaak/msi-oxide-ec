@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use msi_ec_protocol::{
-    ContextHint, NoiseBudget, OverrideDuration, Request, Response, ShiftMode, PIPE_NAME,
-    PROTOCOL_VERSION,
+    ContextHint, NoiseBudget, OverrideDuration, Request, Response, ShiftMode, StatusSnapshot,
+    PIPE_NAME, PROTOCOL_VERSION,
 };
 
 use crate::client::{ClientError, PipeClient, DEFAULT_BUSY_TIMEOUT};
@@ -72,9 +72,35 @@ enum Command {
     /// Turn Cooler Boost (max fan) on, off, or toggle it.
     Boost {
         #[arg(value_enum)]
-        state: BoostArg,
+        state: SwitchArg,
         #[command(flatten)]
         duration: DurationArgs,
+    },
+    /// Re-read the daemon's config.toml and apply it (rejected files leave
+    /// the running config untouched).
+    Reload,
+    /// Set the battery charge limit (50..100), or charge to 100% once.
+    #[command(name = "charge-limit")]
+    ChargeLimit {
+        /// A percentage (50..100), `top-up` (charge to 100% once, then
+        /// revert), or `cancel-top-up`.
+        #[arg(value_name = "50..100|top-up|cancel-top-up", value_parser = parse_charge_arg)]
+        value: ChargeArg,
+        /// With `top-up`: the limit to restore afterwards (default: the
+        /// current limit, else the daemon's default_charge_limit_pct, else 60).
+        #[arg(long, value_name = "50..100", value_parser = parse_charge_pct)]
+        revert: Option<u8>,
+    },
+    /// Set the keyboard backlight level.
+    Kbd {
+        #[arg(value_name = "0|1|2|3|off|low|med|high", value_parser = parse_kbd_level)]
+        level: u8,
+    },
+    /// Swap the Win and Fn keys on, off, or toggle it.
+    #[command(name = "fn-swap")]
+    FnSwap {
+        #[arg(value_enum)]
+        state: SwitchArg,
     },
     /// Re-read the EC and compare every managed register with the expected value.
     Verify,
@@ -171,10 +197,49 @@ impl From<BudgetArg> for NoiseBudget {
 }
 
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
-enum BoostArg {
+enum SwitchArg {
     On,
     Off,
     Toggle,
+}
+
+/// `charge-limit` argument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChargeArg {
+    Percent(u8),
+    TopUp,
+    CancelTopUp,
+}
+
+const CHARGE_MIN_PCT: u8 = 50;
+const CHARGE_MAX_PCT: u8 = 100;
+
+fn parse_charge_pct(s: &str) -> Result<u8, String> {
+    let s = s.trim().trim_end_matches('%');
+    match s.parse::<u8>() {
+        Ok(p) if (CHARGE_MIN_PCT..=CHARGE_MAX_PCT).contains(&p) => Ok(p),
+        _ => Err(format!("expected a percentage from {CHARGE_MIN_PCT} to {CHARGE_MAX_PCT}")),
+    }
+}
+
+fn parse_charge_arg(s: &str) -> Result<ChargeArg, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "top-up" | "topup" => Ok(ChargeArg::TopUp),
+        "cancel-top-up" | "cancel" => Ok(ChargeArg::CancelTopUp),
+        other => parse_charge_pct(other)
+            .map(ChargeArg::Percent)
+            .map_err(|e| format!("{e}, `top-up` or `cancel-top-up`")),
+    }
+}
+
+fn parse_kbd_level(s: &str) -> Result<u8, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "off" => Ok(0),
+        "1" | "low" => Ok(1),
+        "2" | "med" | "medium" => Ok(2),
+        "3" | "high" => Ok(3),
+        _ => Err("expected 0, 1, 2, 3, off, low, med or high".into()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -188,6 +253,8 @@ enum Plan {
     Single { request: Request, label: String },
     /// `boost toggle`: read status, then send the opposite state.
     ToggleBoost { duration: DurationArgs },
+    /// `fn-swap toggle`: read status, then send the opposite state.
+    ToggleFnSwap,
     Watch { interval: Duration },
 }
 
@@ -223,8 +290,32 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
             )
         }
         Command::Boost { state, duration } => match state {
-            BoostArg::Toggle => Ok(Plan::ToggleBoost { duration }),
-            BoostArg::On | BoostArg::Off => Ok(boost_plan(state == BoostArg::On, duration, None)),
+            SwitchArg::Toggle => Ok(Plan::ToggleBoost { duration }),
+            SwitchArg::On | SwitchArg::Off => Ok(boost_plan(state == SwitchArg::On, duration, None)),
+        },
+        Command::Reload => single(Request::ReloadConfig, "config reloaded".into()),
+        Command::ChargeLimit { value, revert } => match (value, revert) {
+            (ChargeArg::TopUp, revert) => single(
+                Request::StartTopUp { revert_pct: revert },
+                match revert {
+                    Some(r) => format!("Charge limit top-up -> 100% (then {r}%)"),
+                    None => "Charge limit top-up -> 100%".into(),
+                },
+            ),
+            (_, Some(_)) => Err("--revert only applies to `charge-limit top-up`".into()),
+            (ChargeArg::Percent(p), None) => single(
+                Request::SetChargeLimit { percent: p },
+                format!("Charge limit -> {p}%"),
+            ),
+            (ChargeArg::CancelTopUp, None) => single(Request::CancelTopUp, "Charge limit top-up cancelled".into()),
+        },
+        Command::Kbd { level } => single(
+            Request::SetKeyboardBacklight { level },
+            format!("Keyboard backlight -> {}", format::kbd_level_name(level)),
+        ),
+        Command::FnSwap { state } => match state {
+            SwitchArg::Toggle => Ok(Plan::ToggleFnSwap),
+            SwitchArg::On | SwitchArg::Off => Ok(fn_swap_plan(state == SwitchArg::On, None)),
         },
         Command::Watch { interval } => Ok(Plan::Watch {
             interval: Duration::from_secs(interval),
@@ -260,6 +351,16 @@ fn boost_plan(enabled: bool, duration: DurationArgs, toggled_from: Option<bool>)
             duration: duration.to_override(),
         },
         label: format!("Cooler boost -> {}{}{from}", format::on_off(enabled), duration.suffix()),
+    }
+}
+
+fn fn_swap_plan(swapped: bool, toggled_from: Option<bool>) -> Plan {
+    let from = toggled_from
+        .map(|b| format!(" (toggled from {})", format::on_off(b)))
+        .unwrap_or_default();
+    Plan::Single {
+        request: Request::SetFnSwap { swapped },
+        label: format!("Win/Fn swap -> {}{from}", format::on_off(swapped)),
     }
 }
 
@@ -306,11 +407,17 @@ fn report(
             | (Request::GetStatus, Response::Status(_))
             | (Request::VerifyState, Response::Verified(_))
             | (Request::PushContextHint(_), Response::HintAccepted)
+            | (Request::ReloadConfig, Response::ConfigReloaded { .. })
             | (
                 Request::SetAutoMode
                     | Request::SetShiftMode { .. }
                     | Request::SetNoiseBudget { .. }
-                    | Request::SetCoolerBoost { .. },
+                    | Request::SetCoolerBoost { .. }
+                    | Request::SetChargeLimit { .. }
+                    | Request::StartTopUp { .. }
+                    | Request::CancelTopUp
+                    | Request::SetKeyboardBacklight { .. }
+                    | Request::SetFnSwap { .. },
                 Response::Applied(_)
             )
             | (_, Response::Error(_))
@@ -346,6 +453,12 @@ fn report(
             }
             Response::HintAccepted => {
                 emit(&format!("hint accepted: {label}\n"));
+            }
+            Response::ConfigReloaded { note } => {
+                emit(&match note {
+                    Some(n) => format!("{label}: {n}\n"),
+                    None => format!("{label}\n"),
+                });
             }
             Response::Error(e) => eprintln!("error: {} [{}]", e.message, e.code),
         }
@@ -386,24 +499,53 @@ fn run(cli: &Cli, plan: Plan) -> u8 {
                 Err(e) => report_client_error(stdout, json, &e),
             }
         }
-        Plan::ToggleBoost { duration } => {
-            let mut c = match connect(pipe) {
-                Ok(c) => c,
-                Err(e) => return report_client_error(stdout, json, &e),
-            };
-            let current = match c.call(&Request::GetStatus) {
-                Ok(Response::Status(s)) => s.telemetry.cooler_boost,
-                Ok(other) => return report(stdout, json, &Request::GetStatus, "status", pipe, &other),
-                Err(e) => return report_client_error(stdout, json, &e),
-            };
-            let Plan::Single { request, label } = boost_plan(!current, duration, Some(current)) else {
-                unreachable!("boost_plan always returns Plan::Single")
-            };
-            match c.call(&request) {
-                Ok(resp) => report(stdout, json, &request, &label, pipe, &resp),
-                Err(e) => report_client_error(stdout, json, &e),
-            }
-        }
+        Plan::ToggleBoost { duration } => toggle(
+            stdout,
+            json,
+            pipe,
+            |s| Some(s.telemetry.cooler_boost),
+            |cur| boost_plan(!cur, duration, Some(cur)),
+        ),
+        Plan::ToggleFnSwap => toggle(
+            stdout,
+            json,
+            pipe,
+            |s| s.telemetry.fn_swapped,
+            |cur| fn_swap_plan(!cur, Some(cur)),
+        ),
+    }
+}
+
+/// Reads the current state via `GetStatus`, then sends the plan built from it.
+fn toggle(
+    out: &mut dyn Write,
+    json: bool,
+    pipe: &str,
+    current: impl Fn(&StatusSnapshot) -> Option<bool>,
+    flip: impl Fn(bool) -> Plan,
+) -> u8 {
+    let mut c = match connect(pipe) {
+        Ok(c) => c,
+        Err(e) => return report_client_error(out, json, &e),
+    };
+    let cur = match c.call(&Request::GetStatus) {
+        Ok(Response::Status(s)) => current(&s),
+        Ok(other) => return report(out, json, &Request::GetStatus, "status", pipe, &other),
+        Err(e) => return report_client_error(out, json, &e),
+    };
+    let Some(cur) = cur else {
+        let resp = Response::error(
+            msi_ec_protocol::error_codes::UNSUPPORTED,
+            "the daemon does not report this setting's current state, so it cannot be toggled",
+        );
+        return report(out, json, &Request::GetStatus, "status", pipe, &resp);
+    };
+    let Plan::Single { request, label } = flip(cur) else {
+        unreachable!("toggle plans are always Plan::Single")
+    };
+    match c.call(&request) {
+        Ok(resp) => report(out, json, &request, &label, pipe, &resp),
+        Err(e) => report_client_error(out, json, &e),
     }
 }
 
@@ -644,6 +786,96 @@ mod tests {
                 assert_eq!(label, "Cooler boost -> off (toggled from ON)");
             }
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn phase6_requests() {
+        assert_eq!(request_of(&["reload"]), Request::ReloadConfig);
+        assert_eq!(request_of(&["charge-limit", "80"]), Request::SetChargeLimit { percent: 80 });
+        assert_eq!(request_of(&["charge-limit", "50"]), Request::SetChargeLimit { percent: 50 });
+        assert_eq!(request_of(&["charge-limit", "100%"]), Request::SetChargeLimit { percent: 100 });
+        assert_eq!(request_of(&["charge-limit", "top-up"]), Request::StartTopUp { revert_pct: None });
+        assert_eq!(
+            request_of(&["charge-limit", "top-up", "--revert", "70"]),
+            Request::StartTopUp { revert_pct: Some(70) }
+        );
+        assert_eq!(request_of(&["charge-limit", "cancel-top-up"]), Request::CancelTopUp);
+        match plan_of(&["charge-limit", "top-up", "--revert", "60"]) {
+            Plan::Single { label, .. } => assert_eq!(label, "Charge limit top-up -> 100% (then 60%)"),
+            other => panic!("{other:?}"),
+        }
+        for (arg, level) in [
+            ("0", 0),
+            ("off", 0),
+            ("1", 1),
+            ("low", 1),
+            ("2", 2),
+            ("med", 2),
+            ("medium", 2),
+            ("3", 3),
+            ("HIGH", 3),
+        ] {
+            assert_eq!(request_of(&["kbd", arg]), Request::SetKeyboardBacklight { level }, "{arg}");
+        }
+        match plan_of(&["kbd", "med"]) {
+            Plan::Single { label, .. } => assert_eq!(label, "Keyboard backlight -> 2 (med)"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(request_of(&["fn-swap", "on"]), Request::SetFnSwap { swapped: true });
+        assert_eq!(request_of(&["fn-swap", "off"]), Request::SetFnSwap { swapped: false });
+        assert_eq!(plan_of(&["fn-swap", "toggle"]), Plan::ToggleFnSwap);
+        match fn_swap_plan(true, Some(false)) {
+            Plan::Single { request, label } => {
+                assert_eq!(request, Request::SetFnSwap { swapped: true });
+                assert_eq!(label, "Win/Fn swap -> ON (toggled from off)");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn phase6_usage_errors() {
+        let kind = |args: &[&str]| parse(args).unwrap_err().kind();
+        assert_eq!(kind(&["charge-limit"]), ErrorKind::MissingRequiredArgument);
+        for bad in ["49", "101", "0", "sixty", "top"] {
+            assert_eq!(kind(&["charge-limit", bad]), ErrorKind::ValueValidation, "{bad}");
+        }
+        assert_eq!(kind(&["charge-limit", "top-up", "--revert", "40"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["kbd", "4"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["kbd", "max"]), ErrorKind::ValueValidation);
+        assert_eq!(kind(&["fn-swap", "maybe"]), ErrorKind::InvalidValue);
+        assert_eq!(kind(&["reload", "now"]), ErrorKind::UnknownArgument);
+        // --revert only makes sense with top-up.
+        let c = parse(&["charge-limit", "80", "--revert", "60"]).unwrap();
+        assert!(plan(&c.command).unwrap_err().contains("--revert"));
+        let c = parse(&["charge-limit", "cancel-top-up", "--revert", "60"]).unwrap();
+        assert!(plan(&c.command).is_err());
+    }
+
+    #[test]
+    fn phase6_report_exit_codes() {
+        let pipe = PIPE_NAME;
+        let run = |json: bool, req: &Request, resp: Response| {
+            let mut out = Vec::new();
+            let code = report(&mut out, json, req, "config reloaded", pipe, &resp);
+            (code, String::from_utf8(out).unwrap())
+        };
+        let ok = Response::ConfigReloaded { note: Some("reloaded x".into()) };
+        assert_eq!(run(false, &Request::ReloadConfig, ok.clone()), (0, "config reloaded: reloaded x\n".into()));
+        assert_eq!(run(true, &Request::ReloadConfig, ok.clone()).0, 0);
+        assert_eq!(run(false, &Request::ReloadConfig, Response::error("invalid_config", "bad")).0, EXIT_FAILURE);
+        // Wrong response type for the request.
+        assert_eq!(run(false, &Request::Ping, ok).0, EXIT_FAILURE);
+        let empty = Response::Applied(msi_ec_protocol::VerificationReceipt::from_operations(vec![]));
+        for req in [
+            Request::SetChargeLimit { percent: 60 },
+            Request::StartTopUp { revert_pct: None },
+            Request::CancelTopUp,
+            Request::SetKeyboardBacklight { level: 1 },
+            Request::SetFnSwap { swapped: true },
+        ] {
+            assert_eq!(run(false, &req, empty.clone()).0, 0, "{req:?}");
         }
     }
 

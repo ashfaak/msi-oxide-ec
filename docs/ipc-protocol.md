@@ -1,6 +1,7 @@
 # msi-oxide-ec IPC protocol
 
-Status: **v0.1.0** (Phase 1). Source of truth: `crates/msi-ec-protocol/src/lib.rs`.
+Status: **v0.1.0** (Phase 1, extended additively in Phase 6). Source of truth:
+`crates/msi-ec-protocol/src/lib.rs`.
 
 ## Transport
 
@@ -100,13 +101,24 @@ optional, human-readable context, for example `"2 register(s) differ from expect
   "cpu_temp_c": 61, "fan_pct": 42, "fan_rpm": 3120,
   "shift_mode": "balanced", "fan_mode": "auto", "cooler_boost": false,
   "ac_online": true, "battery_pct": 87, "charge_rate_mw": -12345,
-  "cpu_util_pct": 17.25
+  "cpu_util_pct": 17.25,
+  "charge_limit_pct": 60, "keyboard_backlight": 0, "fn_swapped": false
 }
 ```
 
 `fan_rpm` is `rpm_multiplier / raw`, where `raw` is the 16-bit big-endian
 tachometer value. It is `0` when `raw == 0`. `charge_rate_mw` is negative
 while the battery discharges.
+
+The last three fields (added in Phase 6) are optional. They are `null` or
+missing when the board profile has no such register, when the register holds
+a value the profile cannot decode, or when the daemon predates Phase 6.
+
+| Field                | Register (MS-14C4) | Encoding                                          |
+|----------------------|--------------------|---------------------------------------------------|
+| `charge_limit_pct`   | `0xD7`             | `0x80 + percent` (`0xBC` = 60 %)                  |
+| `keyboard_backlight` | `0xD3`             | `0x80 + level`, level `0` (off) … `3`             |
+| `fn_swapped`         | `0xE8`             | bit mask `0x10`: `0x10` = swapped, `0x00` = normal |
 
 ### `StatusSnapshot`
 
@@ -119,11 +131,15 @@ while the battery discharges.
   "blend_t": 0.375,
   "active_override_remaining_secs": 120,
   "reason": "idle, quiet budget",
-  "last_receipt": { "...": "VerificationReceipt or null" }
+  "last_receipt": { "...": "VerificationReceipt or null" },
+  "top_up_active": true,
+  "top_up_revert_pct": 60
 }
 ```
 
 `blend_t` runs from 0.0 (quiet target) to 1.0 (performance target).
+`top_up_active` (default `false`) and `top_up_revert_pct` (default `null`)
+describe a running `start_top_up`; both are optional for older daemons.
 
 ### `ProtocolError`
 
@@ -140,6 +156,9 @@ while the battery discharges.
 | `unsupported_firmware` | EC firmware does not match the board profile   |
 | `unsupported`          | Valid request that this daemon/board does not support |
 | `internal`             | Unexpected daemon error                        |
+| `invalid_config`       | `reload_config`: file unreadable, unparsable or invalid. The running config is unchanged |
+| `invalid_argument`     | A value is out of range for this board (e.g. charge limit 40 %) |
+| `precondition_failed`  | Valid request that cannot run now (e.g. `start_top_up` on battery) |
 
 Clients should treat unknown codes as generic errors.
 
@@ -155,12 +174,76 @@ Clients should treat unknown codes as generic errors.
 | `set_cooler_boost`   | `{"type":"set_cooler_boost","enabled":true,"duration":{"for_secs":120}}`| `applied`        |
 | `verify_state`       | `{"type":"verify_state"}`                                               | `verified`       |
 | `push_context_hint`  | `{"type":"push_context_hint","source":"session-agent","budget_override":"quiet","ttl_secs":900}` | `hint_accepted` |
+| `reload_config`      | `{"type":"reload_config"}`                                              | `config_reloaded` |
+| `set_charge_limit`   | `{"type":"set_charge_limit","percent":80}`                              | `applied`        |
+| `start_top_up`       | `{"type":"start_top_up","revert_pct":60}` (`revert_pct` optional)       | `applied`        |
+| `cancel_top_up`      | `{"type":"cancel_top_up"}`                                              | `applied`        |
+| `set_keyboard_backlight` | `{"type":"set_keyboard_backlight","level":2}`                       | `applied`        |
+| `set_fn_swap`        | `{"type":"set_fn_swap","swapped":true}`                                 | `applied`        |
 
 * `set_auto_mode` cancels any active override and hands control back to the
   automatic policy.
-* `set_*` requests create a manual override with the given `duration`.
+* `set_shift_mode`, `set_noise_budget` and `set_cooler_boost` create a manual
+  override with the given `duration`.
 * `verify_state` re-reads the EC and compares it with the daemon's intended
-  state. It never writes.
+  state. It never writes. Charge limit, keyboard backlight and Win/Fn swap are
+  included once they have been set through the daemon.
+
+### Hardware preferences (Phase 6)
+
+`set_charge_limit`, `set_keyboard_backlight` and `set_fn_swap` write one
+register each and answer `applied` with a one-operation receipt. They are
+not overrides: they do not expire and they do not affect Auto-Mode. The
+daemon leaves these registers alone on S0ix standby and on shutdown, because
+the EC keeps them across reboots.
+
+* `set_charge_limit`: `percent` must be in the board's `min_pct..=max_pct`
+  (50–100 on MS-14C4). Otherwise the daemon answers `invalid_argument` and
+  writes nothing. The request also cancels any running top-up.
+* `set_keyboard_backlight`: `level` must be in `0..=max_level` (0–3).
+* `set_fn_swap`: read-modify-write of the swap bit. All other bits of the
+  register are preserved, and the read-back is checked against the whole
+  re-encoded byte.
+* Boards whose profile lacks the feature answer `unsupported`.
+
+### Top-up
+
+`start_top_up` raises the charge limit to `max_pct` (100 %) for a single full
+charge. The daemon picks the limit to restore in this order:
+
+1. `revert_pct` from the request (must be within `min_pct..=max_pct`).
+2. If a top-up is already running, its existing revert target.
+3. The EC's current limit, if it is below 100 %.
+4. `default_charge_limit_pct` from `config.toml`, or 60 % if that is unset.
+
+The daemon checks on every policy tick, and on every power-status change
+(including during standby). When the battery reaches `top_up_complete_pct`
+(default 99) or AC is unplugged, it writes the revert limit back and clears
+`top_up_active`. If that write fails, the top-up stays active and the next
+tick retries.
+
+`start_top_up` answers `precondition_failed` without writing when the laptop
+is on battery, or when the battery is already at or above
+`top_up_complete_pct`. `cancel_top_up` restores the revert limit
+immediately. If no top-up is running it answers `applied` with no
+operations. Top-up state lives in daemon memory only: if the daemon stops
+mid-top-up, the EC keeps the 100 % limit.
+
+### `reload_config`
+
+The daemon re-reads `config.toml` from its config path (by default
+`%ProgramData%\msi-oxide-ec\config.toml`) and validates it against the board.
+On success it swaps the configuration in atomically and runs a policy tick
+immediately, unless the display is off. Active overrides, context hints and
+learned `T_idle` survive the reload. It then answers:
+
+```json
+{"type":"config_reloaded","note":"reloaded C:\\ProgramData\\msi-oxide-ec\\config.toml; applied immediately (20 register write(s))"}
+```
+
+If the file is missing, is not valid TOML, has unknown keys, or fails
+validation, the daemon answers `invalid_config`. The running configuration is
+left unchanged.
 
 Any request can return `error` instead.
 
@@ -173,6 +256,7 @@ Any request can return `error` instead.
 | `applied`       | `{"type":"applied","verified":true,"operations":[...],"note":null}` |
 | `verified`      | `{"type":"verified","verified":false,"operations":[...],"note":"1 register(s) differ from expected state"}` |
 | `hint_accepted` | `{"type":"hint_accepted"}`                                   |
+| `config_reloaded` | `{"type":"config_reloaded","note":"reloaded ..."}` (`note` optional) |
 | `error`         | `{"type":"error","code":"bad_request","message":"..."}`      |
 
 The payload's fields sit at the top level, next to `"type"`.
@@ -188,7 +272,7 @@ Every EC write goes through `EcController`, which enforces the following:
 3. Each write follows `read before → write → settle → read back`. On a
    mismatch the byte is re-written **once**. If it still does not match, the
    request fails with `verification_failed`.
-4. Bitfields such as Cooler Boost use read-modify-write. Unmasked bits are
+4. Bitfields such as Cooler Boost and Win/Fn swap use read-modify-write. Unmasked bits are
    preserved, and the read-back is compared against the **whole** re-encoded byte.
 
 The `applied` receipt is therefore evidence read back from the hardware. It is

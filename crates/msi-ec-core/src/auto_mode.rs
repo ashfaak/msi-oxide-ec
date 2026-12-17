@@ -187,6 +187,18 @@ impl AutoModeEngine {
         &self.config
     }
 
+    /// Hot-reload: swaps in `config` (already validated) atomically.
+    ///
+    /// Keeps the active override, context hint, learned `T_idle`, slew
+    /// position, latches and dwell timestamps; forces the next tick to
+    /// re-evaluate and write Shift and the fan curve under the new tuning
+    /// (bypassing dwell once, since the user asked for the change).
+    pub fn update_config(&mut self, config: DaemonConfig) {
+        self.config = config;
+        self.force_shift = true;
+        self.force_curve = true;
+    }
+
     /// Current (slew-limited) blend factor.
     pub fn blend_t(&self) -> f32 {
         self.blend_t
@@ -1157,6 +1169,44 @@ mod tests {
         // A hint with no budget doesn't change anything.
         e.push_context_hint(70.0, ContextHint { source: "x".into(), budget_override: None, ttl_secs: 600 });
         assert_eq!(e.tick(71.0, &sig()).effective_budget, NoiseBudget::Balanced);
+    }
+
+    // --- Hot reload ------------------------------------------------------------
+
+    #[test]
+    fn update_config_keeps_override_and_idle_state() {
+        let mut e = engine();
+        let idle = SystemSignals { cpu_temp_c: 45, cpu_util_pct: 2.0, ..sig() };
+        run(&mut e, 0.0, 600.0, 5.0, &idle);
+        assert_eq!(e.idle_baseline_c(), Some(45.0));
+        e.set_override(
+            600.0,
+            OverrideSpec { mode: Some(ShiftMode::Silent), ..spec(OverrideDuration::ForSecs(300)) },
+        );
+        let d = e.tick(601.0, &idle);
+        assert_eq!(d.shift_mode, ShiftMode::Silent);
+        let blend = e.blend_t();
+
+        let mut cfg = DaemonConfig { default_noise_budget: NoiseBudget::Quiet, ..Default::default() };
+        cfg.quiet_anchor.speeds = [0, 20, 28, 36, 44, 52, 66];
+        cfg.validate(&crate::board::BoardProfile::ms_14c4()).unwrap();
+        e.update_config(cfg.clone());
+        assert_eq!(e.config(), &cfg);
+        // Nothing learned or requested is lost.
+        assert_eq!(e.idle_baseline_c(), Some(45.0));
+        assert_eq!(e.active_override().unwrap().mode, Some(ShiftMode::Silent));
+        assert_eq!(e.blend_t(), blend);
+
+        // Within curve dwell, the new anchor is still written at once.
+        let d = e.tick(602.0, &idle);
+        assert!(d.should_write_curve);
+        assert_eq!(d.curve, cfg.quiet_anchor);
+        assert_eq!(d.shift_mode, ShiftMode::Silent);
+        assert_eq!(d.override_remaining_secs, Some(298));
+        // The ForSecs timer keeps running against the original start.
+        let d = e.tick(901.0, &idle);
+        assert!(e.active_override().is_none());
+        assert_eq!(d.effective_budget, NoiseBudget::Quiet);
     }
 
     // --- Bag guard -----------------------------------------------------------

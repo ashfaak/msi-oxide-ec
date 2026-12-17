@@ -46,13 +46,18 @@ impl Default for ControllerConfig {
     }
 }
 
-/// Fan state the caller expects the EC to be in; `None` fields are skipped.
+/// EC state the caller expects; `None` fields are not tracked and skipped.
+/// The hardware-preference fields are also skipped on boards whose profile
+/// does not describe the feature.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExpectedState {
     pub shift_mode: Option<ShiftMode>,
     pub fan_mode: Option<FanMode>,
     pub cooler_boost: Option<bool>,
     pub fan_curve: Option<FanCurve>,
+    pub charge_limit_pct: Option<u8>,
+    pub keyboard_backlight: Option<u8>,
+    pub fn_swapped: Option<bool>,
 }
 
 #[derive(Debug, Default)]
@@ -305,6 +310,20 @@ impl<B: EcBackend> EcController<B> {
         let shift_mode = self.read_shift_mode_unlocked()?;
         let fan_mode = self.read_fan_mode_unlocked()?;
         let cooler_boost = self.backend.read_byte(b.cooler_boost_reg)? & b.cooler_boost_mask != 0;
+        // Optional features: backend errors propagate, undecodable values
+        // read as `None` so one odd preference byte never blanks telemetry.
+        let charge_limit_pct = match &b.charge_limit {
+            Some(c) => c.decode(self.backend.read_byte(c.reg)?),
+            None => None,
+        };
+        let keyboard_backlight = match &b.keyboard_backlight {
+            Some(k) => k.decode(self.backend.read_byte(k.reg)?),
+            None => None,
+        };
+        let fn_swapped = match &b.fn_swap {
+            Some(f) => f.decode(self.backend.read_byte(f.reg)?),
+            None => None,
+        };
         Ok(TelemetrySnapshot {
             firmware,
             cpu_temp_c,
@@ -317,7 +336,87 @@ impl<B: EcBackend> EcController<B> {
             battery_pct,
             charge_rate_mw,
             cpu_util_pct,
+            charge_limit_pct,
+            keyboard_backlight,
+            fn_swapped,
         })
+    }
+
+    // -- hardware preferences ------------------------------------------------
+
+    /// Battery charge limit in percent; `Ok(None)` if the board lacks the
+    /// feature, `Err(UnknownRegisterValue)` if the byte is not `offset + 0..=100`.
+    pub fn read_charge_limit(&self) -> Result<Option<u8>> {
+        let Some(c) = self.board.charge_limit else {
+            return Ok(None);
+        };
+        let raw = self.read_byte(c.reg)?;
+        c.decode(raw).map(Some).ok_or(EcError::UnknownRegisterValue {
+            reg: c.reg,
+            value: raw,
+            what: "charge limit",
+        })
+    }
+
+    /// Writes `offset + pct` and verifies it. `pct` must be in
+    /// `min_pct..=max_pct`; nothing is written otherwise.
+    pub fn set_charge_limit(&self, pct: u8) -> Result<RegisterVerification> {
+        let c = self.board.charge_limit.ok_or(EcError::Unsupported("charge limit"))?;
+        if !c.contains(pct) {
+            return Err(EcError::InvalidArgument(format!(
+                "charge limit {pct}% outside {}..={}%",
+                c.min_pct, c.max_pct
+            )));
+        }
+        self.write_verified(c.reg, c.encode(pct))
+    }
+
+    /// Keyboard backlight level; `Ok(None)` if the board lacks the feature.
+    pub fn read_keyboard_backlight(&self) -> Result<Option<u8>> {
+        let Some(k) = self.board.keyboard_backlight else {
+            return Ok(None);
+        };
+        let raw = self.read_byte(k.reg)?;
+        k.decode(raw).map(Some).ok_or(EcError::UnknownRegisterValue {
+            reg: k.reg,
+            value: raw,
+            what: "keyboard backlight",
+        })
+    }
+
+    /// Writes `base + level` (`level` in `0..=max_level`) and verifies it.
+    pub fn set_keyboard_backlight(&self, level: u8) -> Result<RegisterVerification> {
+        let k = self
+            .board
+            .keyboard_backlight
+            .ok_or(EcError::Unsupported("keyboard backlight"))?;
+        if level > k.max_level {
+            return Err(EcError::InvalidArgument(format!(
+                "keyboard backlight level {level} outside 0..={}",
+                k.max_level
+            )));
+        }
+        self.write_verified(k.reg, k.encode(level))
+    }
+
+    /// Whether Win/Fn are swapped; `Ok(None)` if the board lacks the feature.
+    pub fn read_fn_swap(&self) -> Result<Option<bool>> {
+        let Some(f) = self.board.fn_swap else {
+            return Ok(None);
+        };
+        let raw = self.read_byte(f.reg)?;
+        f.decode(raw).map(Some).ok_or(EcError::UnknownRegisterValue {
+            reg: f.reg,
+            value: raw,
+            what: "fn swap",
+        })
+    }
+
+    /// Strict RMW of the swap bits; every unmasked bit is preserved and the
+    /// whole re-encoded byte must read back.
+    pub fn set_fn_swap(&self, swapped: bool) -> Result<RegisterVerification> {
+        let f = self.board.fn_swap.ok_or(EcError::Unsupported("fn swap"))?;
+        self.rmw_verified(f.reg, f.mask, f.bits(swapped))
     }
 
     // -- high-level setters --------------------------------------------------
@@ -396,18 +495,30 @@ impl<B: EcBackend> EcController<B> {
                 check(reg, val)?;
             }
         }
-        // Cooler boost compares only its bit; record the expected full byte.
-        if let Some(on) = expected.cooler_boost {
-            let reg = b.cooler_boost_reg;
+        if let (Some(pct), Some(c)) = (expected.charge_limit_pct, &b.charge_limit) {
+            check(c.reg, c.encode(pct))?;
+        }
+        if let (Some(level), Some(k)) = (expected.keyboard_backlight, &b.keyboard_backlight) {
+            check(k.reg, k.encode(level))?;
+        }
+        // Bitfields compare only their masked bits; record the expected full byte.
+        let mut check_bits = |reg: u8, encode: &dyn Fn(u8) -> u8| -> Result<()> {
             let actual = self.backend.read_byte(reg)?;
-            let want = (actual & !b.cooler_boost_mask) | if on { b.cooler_boost_mask } else { 0 };
             ops.push(RegisterVerification {
                 reg,
                 before: actual,
-                expected: want,
+                expected: encode(actual),
                 actual,
                 retries: 0,
             });
+            Ok(())
+        };
+        if let Some(on) = expected.cooler_boost {
+            let mask = b.cooler_boost_mask;
+            check_bits(b.cooler_boost_reg, &|a| (a & !mask) | if on { mask } else { 0 })?;
+        }
+        if let (Some(swapped), Some(f)) = (expected.fn_swapped, &b.fn_swap) {
+            check_bits(f.reg, &|a| f.encode(a, swapped))?;
         }
         let receipt = VerificationReceipt::from_operations(ops);
         Ok(if receipt.verified {
@@ -578,6 +689,10 @@ mod tests {
         m.poke(b.shift_mode_reg, b.shift_modes.silent);
         m.poke(b.fan_mode_reg, b.fan_modes.advanced);
         m.poke(b.cooler_boost_reg, 0x80);
+        // Live MS-14C4 values: 60 % limit, backlight off, keys not swapped.
+        m.poke(0xD7, 0xBC);
+        m.poke(0xD3, 0x80);
+        m.poke(0xE8, 0x00);
         let t = c.read_telemetry_ec(true, 77, -9000, 12.5).unwrap();
         assert_eq!(
             t,
@@ -593,10 +708,127 @@ mod tests {
                 battery_pct: 77,
                 charge_rate_mw: -9000,
                 cpu_util_pct: 12.5,
+                charge_limit_pct: Some(60),
+                keyboard_backlight: Some(0),
+                fn_swapped: Some(false),
             }
         );
+        // Undecodable preference bytes read as None without failing telemetry.
+        m.poke(0xD7, 0x05);
+        m.poke(0xD3, 0x99);
+        m.poke(0xE8, 0x10 | 0x01);
+        let t = c.read_telemetry_ec(true, 77, -9000, 12.5).unwrap();
+        assert_eq!(t.charge_limit_pct, None);
+        assert_eq!(t.keyboard_backlight, None);
+        assert_eq!(t.fn_swapped, Some(true));
         // Telemetry never writes.
         assert!(m.write_log().is_empty());
+    }
+
+    fn bare_board_ctl() -> EcController<MockEcBackend> {
+        let mut board = BoardProfile::ms_14c4();
+        board.charge_limit = None;
+        board.keyboard_backlight = None;
+        board.fn_swap = None;
+        let mock = MockEcBackend::default();
+        mock.poke(board.shift_mode_reg, board.shift_modes.balanced);
+        mock.poke(board.fan_mode_reg, board.fan_modes.auto);
+        EcController::with_config(mock, board, ControllerConfig::IMMEDIATE)
+    }
+
+    #[test]
+    fn charge_limit_read_write_and_validation() {
+        let c = ctl();
+        c.backend().poke(0xD7, 0xBC);
+        assert_eq!(c.read_charge_limit().unwrap(), Some(60));
+        let v = c.set_charge_limit(80).unwrap();
+        assert_eq!(
+            v,
+            RegisterVerification {
+                reg: 0xD7,
+                before: 0xBC,
+                expected: 0x80 + 80,
+                actual: 0x80 + 80,
+                retries: 0
+            }
+        );
+        assert_eq!(c.read_charge_limit().unwrap(), Some(80));
+        c.set_charge_limit(100).unwrap();
+        c.set_charge_limit(50).unwrap();
+        let writes = c.backend().write_log().len();
+        for bad in [0, 49, 101, 255] {
+            assert!(matches!(c.set_charge_limit(bad), Err(EcError::InvalidArgument(_))), "{bad}");
+        }
+        assert_eq!(c.backend().write_log().len(), writes, "rejected values never write");
+        // Dropped write surfaces as a verification mismatch.
+        c.backend().set_sticky_bits(0xD7, 0xFF, 0xBC);
+        assert!(matches!(
+            c.set_charge_limit(70),
+            Err(EcError::VerificationMismatch { reg: 0xD7, .. })
+        ));
+        c.backend().clear_sticky_bits(0xD7);
+        c.backend().poke(0xD7, 0x00);
+        assert!(matches!(
+            c.read_charge_limit(),
+            Err(EcError::UnknownRegisterValue { reg: 0xD7, .. })
+        ));
+    }
+
+    #[test]
+    fn keyboard_backlight_read_write_and_validation() {
+        let c = ctl();
+        c.backend().poke(0xD3, 0x80);
+        assert_eq!(c.read_keyboard_backlight().unwrap(), Some(0));
+        for level in 0..=3 {
+            let v = c.set_keyboard_backlight(level).unwrap();
+            assert_eq!((v.reg, v.expected, v.actual), (0xD3, 0x80 + level, 0x80 + level));
+            assert_eq!(c.read_keyboard_backlight().unwrap(), Some(level));
+        }
+        assert!(matches!(c.set_keyboard_backlight(4), Err(EcError::InvalidArgument(_))));
+        assert_eq!(c.backend().peek(0xD3), 0x83);
+    }
+
+    #[test]
+    fn fn_swap_is_strict_rmw() {
+        let c = ctl();
+        c.backend().poke(0xE8, 0b1010_0101);
+        assert_eq!(c.read_fn_swap().unwrap(), Some(false));
+        let v = c.set_fn_swap(true).unwrap();
+        assert_eq!((v.reg, v.before, v.expected), (0xE8, 0b1010_0101, 0b1011_0101));
+        assert_eq!(c.backend().peek(0xE8), 0b1011_0101);
+        assert_eq!(c.read_fn_swap().unwrap(), Some(true));
+        c.set_fn_swap(false).unwrap();
+        assert_eq!(c.backend().peek(0xE8), 0b1010_0101, "unmasked bits preserved");
+        // Firmware clearing an unmasked bit on write fails full-byte verification.
+        c.backend().set_sticky_bits(0xE8, 0x01, 0x00);
+        c.backend().poke(0xE8, 0b1010_0101);
+        assert!(matches!(
+            c.set_fn_swap(true),
+            Err(EcError::VerificationMismatch { reg: 0xE8, expected: 0b1011_0101, .. })
+        ));
+    }
+
+    #[test]
+    fn optional_features_unsupported_without_profile_sections() {
+        let c = bare_board_ctl();
+        assert_eq!(c.read_charge_limit().unwrap(), None);
+        assert_eq!(c.read_keyboard_backlight().unwrap(), None);
+        assert_eq!(c.read_fn_swap().unwrap(), None);
+        assert!(matches!(c.set_charge_limit(60), Err(EcError::Unsupported(_))));
+        assert!(matches!(c.set_keyboard_backlight(1), Err(EcError::Unsupported(_))));
+        assert!(matches!(c.set_fn_swap(true), Err(EcError::Unsupported(_))));
+        assert!(c.backend().write_log().is_empty());
+        let t = c.read_telemetry_ec(true, 50, 0, 0.0).unwrap();
+        assert_eq!((t.charge_limit_pct, t.keyboard_backlight, t.fn_swapped), (None, None, None));
+        // Tracked preferences are skipped on boards without them.
+        let exp = ExpectedState {
+            charge_limit_pct: Some(60),
+            keyboard_backlight: Some(1),
+            fn_swapped: Some(true),
+            ..Default::default()
+        };
+        let r = c.verify_expected_state(&exp).unwrap();
+        assert!(r.verified && r.operations.is_empty());
     }
 
     #[test]
@@ -692,6 +924,7 @@ mod tests {
             fan_mode: Some(FanMode::Advanced),
             cooler_boost: Some(true),
             fan_curve: Some(curve()),
+            ..Default::default()
         };
         let r = c.verify_expected_state(&exp).unwrap();
         assert!(r.verified, "{r:?}");
@@ -704,6 +937,28 @@ mod tests {
         assert!(!r.verified);
         assert_eq!(r.operations.iter().filter(|o| !o.is_ok()).count(), 2);
         assert!(r.note.unwrap().contains('2'));
+        exp.shift_mode = Some(ShiftMode::Silent);
+        exp.cooler_boost = Some(true);
+
+        // Hardware preferences are audited once tracked.
+        let writes_before = writes_before + 3;
+        c.set_charge_limit(60).unwrap();
+        c.set_keyboard_backlight(2).unwrap();
+        c.backend().poke(0xE8, 0x41);
+        c.set_fn_swap(true).unwrap();
+        exp.charge_limit_pct = Some(60);
+        exp.keyboard_backlight = Some(2);
+        exp.fn_swapped = Some(true);
+        let r = c.verify_expected_state(&exp).unwrap();
+        assert!(r.verified, "{r:?}");
+        assert_eq!(r.operations.len(), 1 + 1 + 19 + 1 + 3);
+        let fn_op = r.operations.iter().find(|o| o.reg == 0xE8).unwrap();
+        assert_eq!(fn_op.expected, 0x51, "full byte with unmasked bits");
+        c.backend().poke(0xD7, 0x80 + 100);
+        c.backend().poke(0xD3, 0x80);
+        c.backend().poke(0xE8, 0x41);
+        let r = c.verify_expected_state(&exp).unwrap();
+        assert_eq!(r.operations.iter().filter(|o| !o.is_ok()).count(), 3);
 
         assert!(c.verify_expected_state(&ExpectedState::default()).unwrap().verified);
         assert_eq!(c.backend().write_log().len(), writes_before, "verify must not write");

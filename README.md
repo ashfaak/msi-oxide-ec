@@ -78,7 +78,12 @@ msi-ec mode silent --for 30m           # Temporary Shift override with read-back
 msi-ec budget uncapped --until-idle    # Allow max cooling until load drops
 msi-ec boost toggle                    # Read-Modify-Write toggle on Cooler Boost (0x98 bit 7)
 msi-ec mode auto                       # Return to Auto-Mode immediately
-msi-ec verify                          # Audit all 22 live EC registers against daemon state
+msi-ec charge-limit 60                 # Set battery charge cap (50-100%, verified 0xD7)
+msi-ec charge-limit top-up             # Top up to 100% once, then auto-revert to 60%
+msi-ec kbd low                         # Keyboard backlight (off | low | med | high | 0..3)
+msi-ec fn-swap toggle                  # Swap Win/Fn keys (RMW verified 0xE8 bit 4)
+msi-ec reload                          # Hot-reload config.toml without restarting service
+msi-ec verify                          # Audit all 25 live EC registers against daemon state
 msi-ec watch                           # Live refreshing terminal view
 ```
 

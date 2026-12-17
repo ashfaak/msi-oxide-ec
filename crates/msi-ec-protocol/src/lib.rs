@@ -194,6 +194,16 @@ pub struct TelemetrySnapshot {
     /// Positive while charging, negative while discharging (milliwatts).
     pub charge_rate_mw: i32,
     pub cpu_util_pct: f32,
+    /// Battery charge limit (%); `None` if the board has no such register
+    /// or it holds an undecodable value.
+    #[serde(default)]
+    pub charge_limit_pct: Option<u8>,
+    /// Keyboard backlight level (`0` = off); `None` if unsupported.
+    #[serde(default)]
+    pub keyboard_backlight: Option<u8>,
+    /// `true` when the Win and Fn keys are swapped; `None` if unsupported.
+    #[serde(default)]
+    pub fn_swapped: Option<bool>,
 }
 
 /// Full daemon status: telemetry plus policy state.
@@ -211,6 +221,12 @@ pub struct StatusSnapshot {
     pub reason: String,
     #[serde(default)]
     pub last_receipt: Option<VerificationReceipt>,
+    /// A one-shot charge to 100% is in progress.
+    #[serde(default)]
+    pub top_up_active: bool,
+    /// Charge limit restored when the top-up completes or AC is unplugged.
+    #[serde(default)]
+    pub top_up_revert_pct: Option<u8>,
 }
 
 /// Machine-readable error returned in [`Response::Error`].
@@ -254,6 +270,14 @@ pub mod error_codes {
     pub const UNSUPPORTED: &str = "unsupported";
     /// Unexpected internal error.
     pub const INTERNAL: &str = "internal";
+    /// `reload_config`: the file could not be read, parsed or validated.
+    /// The running configuration is unchanged.
+    pub const INVALID_CONFIG: &str = "invalid_config";
+    /// A request argument is out of range for this board.
+    pub const INVALID_ARGUMENT: &str = "invalid_argument";
+    /// The request is valid but cannot run in the current state
+    /// (e.g. `start_top_up` on battery power).
+    pub const PRECONDITION_FAILED: &str = "precondition_failed";
 }
 
 // ---------------------------------------------------------------------------
@@ -286,6 +310,20 @@ pub enum Request {
     /// Re-read the EC and compare it against the daemon's intended state.
     VerifyState,
     PushContextHint(ContextHint),
+    /// Re-read and validate `config.toml`; apply it atomically on success.
+    ReloadConfig,
+    /// Persistently set the battery charge limit (cancels any top-up).
+    SetChargeLimit { percent: u8 },
+    /// Charge to 100% once, then restore `revert_pct` (or the current limit)
+    /// when the battery is full or AC is unplugged.
+    StartTopUp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revert_pct: Option<u8>,
+    },
+    /// Abort a top-up and restore its revert limit now.
+    CancelTopUp,
+    SetKeyboardBacklight { level: u8 },
+    SetFnSwap { swapped: bool },
 }
 
 /// Daemon -> client message.
@@ -297,6 +335,11 @@ pub enum Response {
     Applied(VerificationReceipt),
     Verified(VerificationReceipt),
     HintAccepted,
+    /// `reload_config` succeeded and the new configuration is live.
+    ConfigReloaded {
+        #[serde(default)]
+        note: Option<String>,
+    },
     Error(ProtocolError),
 }
 
@@ -390,6 +433,9 @@ mod tests {
             battery_pct: 87,
             charge_rate_mw: -12_345,
             cpu_util_pct: 17.25,
+            charge_limit_pct: Some(60),
+            keyboard_backlight: Some(0),
+            fn_swapped: Some(false),
         }
     }
 
@@ -403,6 +449,8 @@ mod tests {
             active_override_remaining_secs: Some(120),
             reason: "idle, quiet budget".into(),
             last_receipt: Some(sample_receipt()),
+            top_up_active: true,
+            top_up_revert_pct: Some(60),
         }
     }
 
@@ -539,7 +587,31 @@ mod tests {
         let mut minimal = sample_status();
         minimal.active_override_remaining_secs = None;
         minimal.last_receipt = None;
+        minimal.top_up_active = false;
+        minimal.top_up_revert_pct = None;
+        minimal.telemetry.charge_limit_pct = None;
+        minimal.telemetry.keyboard_backlight = None;
+        minimal.telemetry.fn_swapped = None;
         roundtrip(&minimal);
+    }
+
+    #[test]
+    fn phase5_payloads_without_new_fields_still_parse() {
+        // A pre-Phase-6 daemon omits every new field.
+        let mut v = serde_json::to_value(sample_status()).unwrap();
+        let o = v.as_object_mut().unwrap();
+        o.remove("top_up_active");
+        o.remove("top_up_revert_pct");
+        let t = o.get_mut("telemetry").unwrap().as_object_mut().unwrap();
+        t.remove("charge_limit_pct");
+        t.remove("keyboard_backlight");
+        t.remove("fn_swapped");
+        let s: StatusSnapshot = serde_json::from_value(v).unwrap();
+        assert!(!s.top_up_active);
+        assert_eq!(s.top_up_revert_pct, None);
+        assert_eq!(s.telemetry.charge_limit_pct, None);
+        assert_eq!(s.telemetry.keyboard_backlight, None);
+        assert_eq!(s.telemetry.fn_swapped, None);
     }
 
     #[test]
@@ -585,6 +657,15 @@ mod tests {
                 budget_override: Some(NoiseBudget::Quiet),
                 ttl_secs: 30,
             }),
+            Request::ReloadConfig,
+            Request::SetChargeLimit { percent: 60 },
+            Request::StartTopUp { revert_pct: None },
+            Request::StartTopUp {
+                revert_pct: Some(80),
+            },
+            Request::CancelTopUp,
+            Request::SetKeyboardBacklight { level: 3 },
+            Request::SetFnSwap { swapped: true },
         ];
         for r in &all {
             roundtrip(r);
@@ -599,7 +680,12 @@ mod tests {
             Response::Applied(sample_receipt()),
             Response::Verified(sample_receipt()),
             Response::HintAccepted,
+            Response::ConfigReloaded { note: None },
+            Response::ConfigReloaded {
+                note: Some("default_noise_budget: balanced -> quiet".into()),
+            },
             Response::error(error_codes::BACKEND, "WMI call failed"),
+            Response::error(error_codes::INVALID_CONFIG, "expected `=`"),
         ];
         for r in &all {
             roundtrip(r);
@@ -642,6 +728,30 @@ mod tests {
                 }),
                 json!({"type": "push_context_hint", "source": "agent", "budget_override": null, "ttl_secs": 5}),
             ),
+            (Request::ReloadConfig, json!({"type": "reload_config"})),
+            (
+                Request::SetChargeLimit { percent: 80 },
+                json!({"type": "set_charge_limit", "percent": 80}),
+            ),
+            (
+                Request::StartTopUp { revert_pct: None },
+                json!({"type": "start_top_up"}),
+            ),
+            (
+                Request::StartTopUp {
+                    revert_pct: Some(60),
+                },
+                json!({"type": "start_top_up", "revert_pct": 60}),
+            ),
+            (Request::CancelTopUp, json!({"type": "cancel_top_up"})),
+            (
+                Request::SetKeyboardBacklight { level: 2 },
+                json!({"type": "set_keyboard_backlight", "level": 2}),
+            ),
+            (
+                Request::SetFnSwap { swapped: false },
+                json!({"type": "set_fn_swap", "swapped": false}),
+            ),
         ];
         for (req, wire) in cases {
             assert_eq!(serde_json::to_value(&req).unwrap(), wire, "{req:?}");
@@ -675,6 +785,15 @@ mod tests {
             applied,
             json!({"type": "applied", "verified": true, "operations": [], "note": null})
         );
+        assert_eq!(
+            serde_json::to_value(Response::ConfigReloaded {
+                note: Some("ok".into())
+            })
+            .unwrap(),
+            json!({"type": "config_reloaded", "note": "ok"})
+        );
+        let bare: Response = serde_json::from_value(json!({"type": "config_reloaded"})).unwrap();
+        assert_eq!(bare, Response::ConfigReloaded { note: None });
     }
 
     #[test]
@@ -692,6 +811,9 @@ mod tests {
             decode_line::<Request>("{\"type\":\"set_shift_mode\",\"mode\":\"turbo\"}").is_err()
         );
         assert!(decode_line::<Request>("not json").is_err());
+        assert!(decode_line::<Request>("{\"type\":\"set_charge_limit\"}").is_err());
+        assert!(decode_line::<Request>("{\"type\":\"set_charge_limit\",\"percent\":300}").is_err());
+        assert!(decode_line::<Request>("{\"type\":\"set_fn_swap\",\"swapped\":\"yes\"}").is_err());
     }
 
     #[test]

@@ -60,6 +60,14 @@ pub struct DaemonConfig {
     pub fast_charge_mw_threshold: i32,
     /// `blend_t` bias added while fast charging.
     pub fast_charge_cool_bias: f32,
+    /// Charge limit a top-up reverts to when neither the request nor the
+    /// EC supplies one (the EC already at 100%). `None` → 60%. The daemon
+    /// never writes this on its own; the EC's limit persists across reboots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_charge_limit_pct: Option<u8>,
+    /// A top-up ends (and the limit reverts) once the battery reaches this.
+    #[serde(default = "default_top_up_complete_pct")]
+    pub top_up_complete_pct: u8,
 
     // --- Thermal headroom & burst gating ---------------------------------
     /// High-load duration after which `HighPerformance` steps down.
@@ -94,6 +102,10 @@ pub struct DaemonConfig {
     pub safe_fallback_curve: FanCurve,
 }
 
+fn default_top_up_complete_pct() -> u8 {
+    99
+}
+
 impl Default for DaemonConfig {
     fn default() -> Self {
         Self {
@@ -114,6 +126,8 @@ impl Default for DaemonConfig {
             mid_battery_pct: 50,
             fast_charge_mw_threshold: 15_000,
             fast_charge_cool_bias: 0.15,
+            default_charge_limit_pct: None,
+            top_up_complete_pct: default_top_up_complete_pct(),
 
             sustained_burst_secs: 45.0,
             high_load_cpu_pct: 60.0,
@@ -313,6 +327,23 @@ impl DaemonConfig {
         if !(self.fast_charge_cool_bias.is_finite() && (0.0..=1.0).contains(&self.fast_charge_cool_bias)) {
             return bad("fast_charge_cool_bias must be in 0.0..=1.0");
         }
+        if let Some(p) = self.default_charge_limit_pct {
+            match &board.charge_limit {
+                Some(c) if !c.contains(p) => {
+                    return bad(format!(
+                        "default_charge_limit_pct {p} outside the board's {}..={}",
+                        c.min_pct, c.max_pct
+                    ));
+                }
+                _ if !(1..=100).contains(&p) => {
+                    return bad("default_charge_limit_pct must be in 1..=100");
+                }
+                _ => {}
+            }
+        }
+        if !(1..=100).contains(&self.top_up_complete_pct) {
+            return bad("top_up_complete_pct must be in 1..=100");
+        }
 
         // RPM ceilings.
         if self.quiet_max_rpm == 0 || self.quiet_max_rpm > self.balanced_max_rpm {
@@ -450,5 +481,37 @@ mod tests {
         check(&|c| c.fast_charge_mw_threshold = 0);
         check(&|c| c.fast_charge_cool_bias = 1.5);
         check(&|c| c.quiet_max_rpm = 5000);
+        check(&|c| c.default_charge_limit_pct = Some(40));
+        check(&|c| c.default_charge_limit_pct = Some(101));
+        check(&|c| c.top_up_complete_pct = 0);
+        check(&|c| c.top_up_complete_pct = 101);
+    }
+
+    #[test]
+    fn charge_settings_default_and_parse() {
+        let c = DaemonConfig::default();
+        assert_eq!(c.default_charge_limit_pct, None);
+        assert_eq!(c.top_up_complete_pct, 99);
+        // None is omitted from the serialized file and round-trips.
+        let text = c.to_toml_string().unwrap();
+        assert!(!text.contains("default_charge_limit_pct"), "{text}");
+        assert!(text.contains("top_up_complete_pct = 99"), "{text}");
+
+        let p = DaemonConfig::from_toml_str("default_charge_limit_pct = 80\ntop_up_complete_pct = 95\n").unwrap();
+        assert_eq!(p.default_charge_limit_pct, Some(80));
+        assert_eq!(p.top_up_complete_pct, 95);
+        p.validate(&board()).unwrap();
+        assert_eq!(DaemonConfig::from_toml_str(&p.to_toml_string().unwrap()).unwrap(), p);
+    }
+
+    #[test]
+    fn pre_phase6_config_file_still_parses() {
+        // A config written by an older daemon (no charge keys at all).
+        let mut old = DaemonConfig::default().to_toml_string().unwrap();
+        old = old.lines().filter(|l| !l.starts_with("top_up_complete_pct")).collect::<Vec<_>>().join("\n");
+        assert!(!old.contains("top_up"));
+        let c = DaemonConfig::from_toml_str(&old).unwrap();
+        assert_eq!(c, DaemonConfig::default());
+        c.validate(&board()).unwrap();
     }
 }

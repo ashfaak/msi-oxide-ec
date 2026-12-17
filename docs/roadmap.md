@@ -2,29 +2,23 @@
 
 ---
 
-## Phase A — Service Lifecycle Polish *(Next Immediate Pass)*
+## Phase A — Service Lifecycle Polish *(Completed)*
 
-- **Declare `Winmgmt` as an SCM service dependency** (`crates/msi-ec-daemon/src/service.rs` → `ServiceInfo.dependencies`):
-  - Ensures Windows stops `msi-oxide-ec` *before* the WMI service (`Winmgmt`) shuts down during OS reboot/shutdown, eliminating harmless `0x80041033` / `0x800706BE` WMI errors in the shutdown log.
-- **Remove redundant `GUID_SESSION_USER_PRESENCE` registration in Session 0** (`service.rs`):
-  - Windows only delivers `GUID_SESSION_USER_PRESENCE` to interactive sessions and rejects it for Session-0 services (`0x80070057`), while `GUID_GLOBAL_USER_PRESENCE` already provides Session-0 presence events. Removing the duplicate registration keeps startup logs warning-free.
-- **Live config hot-reload (`msi-ec reload`):**
-  - Reload and validate `C:\ProgramData\msi-oxide-ec\config.toml` atomically without restarting the service.
+- [x] **Declare `Winmgmt` as an SCM service dependency** (`crates/msi-ec-daemon/src/service.rs` → `ServiceInfo.dependencies`)
+- [x] **Remove redundant `GUID_SESSION_USER_PRESENCE` registration in Session 0** (`service.rs`)
+- [x] **Live config hot-reload (`msi-ec reload`)** with atomic validation and rollback on error
 
 ---
 
 ## Phase B — Expanded EC Hardware Features *(Native `MSI_ACPI`)*
 
 ### Confirmed on `MS-14C4` (`Prestige 14Evo A11M`)
-- **Battery Charge Limit (`0xD7`, `0x80 + %`):**
-  - `msi-ec charge-limit <50..100>` with verified read-back (e.g., `60%` → `0xBC`, `80%` → `0xD0`, `100%` → `0xE4`).
-  - **One-shot "Top-Up Once" mode:** Temporarily raise cap to `100%` for a single charge cycle (e.g., before travel), then automatically revert to `60%` once full or unplugged.
-- **Keyboard Backlight (`0xD3`, `0x80..0x83`):**
-  - Software control of levels `0–3` (`off / low / med / high`), plus optional auto-dim/off on low battery, idle, or docked clamshell.
-- **Win / Fn Key Swap (`0xE8`, bit 4):**
-  - Verified Read-Modify-Write toggle for swapping physical `Windows` and `Fn` keys.
-- **Hardware Fn-Key Event Listener (`root\WMI` → `MSI_Event`):**
+- [x] **Battery Charge Limit (`0xD7`, `0x80 + %`):** `msi-ec charge-limit <50..100>`, `top-up` (one-shot 100% → auto-revert when full or unplugged), and `cancel-top-up`.
+- [x] **Keyboard Backlight (`0xD3`, `0x80..0x83`):** `msi-ec kbd <off|low|med|high|0..3>` with verified read-back *(optional auto-dim on low battery/lid-closed queued)*.
+- [x] **Win / Fn Key Swap (`0xE8`, bit 4):** `msi-ec fn-swap <on|off|toggle>` with verified RMW bit preservation.
+- [ ] **Hardware Fn-Key Event Listener (`root\WMI` → `MSI_Event`):**
   - Subscribe to MSI's WMI event class so physical Fn hotkeys (Cooler Boost, webcam, profile key) update daemon state cooperatively instead of being overwritten on the next policy tick.
+- *Optional `MS-14C4` read-only probe (`14C4EMS1.116`):* `0x2E`/`0x2F` (`0x0B`), `0x2C` (`0x00`), `0x2D` (`0x04`), `0xBF` (`0x00`), `Get_MasterBattery` (`01 11 ...`) are readable via `MSI_ACPI`.
 
 ### Additional EC Features *(Probed Per Board)*
 - **Hardware Webcam Kill-Switch (`0x2E` / `0x2F`):** Firmware/USB-level camera disconnect.

@@ -49,6 +49,14 @@ pub enum EcError {
         actual: String,
     },
 
+    /// The board profile does not describe this feature.
+    #[error("{0} is not supported by this board profile")]
+    Unsupported(&'static str),
+
+    /// A caller-supplied value is outside the range the board allows.
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+
     #[error("invalid fan curve: {0}")]
     InvalidCurve(String),
 

@@ -25,8 +25,9 @@ use msi_ec_core::{
     ExpectedState, MockEcBackend, PolicyDecision, SystemSignals,
 };
 use msi_ec_protocol::{
-    error_codes, FanMode, NoiseBudget, OverrideDuration, OverrideSpec, PresenceState, Request,
-    Response, ShiftMode, StatusSnapshot, VerificationReceipt, PIPE_NAME,
+    error_codes, FanMode, NoiseBudget, OverrideDuration, OverrideSpec, PresenceState,
+    RegisterVerification, Request, Response, ShiftMode, StatusSnapshot, VerificationReceipt,
+    PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
@@ -41,6 +42,9 @@ pub const DEFAULT_OVERRIDE_DURATION: OverrideDuration = OverrideDuration::Indefi
 /// Default duration for `set_cooler_boost` without one: Cooler Boost is loud,
 /// so a forgotten manual "on" must not last forever.
 pub const DEFAULT_COOLER_BOOST_DURATION: OverrideDuration = OverrideDuration::ForSecs(300);
+/// Top-up revert target when neither the request, the EC (already at 100%),
+/// nor `default_charge_limit_pct` supplies one.
+pub const DEFAULT_TOP_UP_REVERT_PCT: u8 = 60;
 
 /// Errors that stop the daemon from starting.
 #[derive(Debug, thiserror::Error)]
@@ -115,6 +119,17 @@ pub fn seeded_mock_backend() -> MockEcBackend {
     m.poke(b.cpu_fan_pct_reg, 30);
     m.poke(b.fan_rpm_high_reg, 0x00);
     m.poke(b.fan_rpm_low_reg, 0xC8);
+    // Live MS-14C4 (14C4EMS1.116) preference bytes: 60 % charge limit,
+    // keyboard backlight off, Win/Fn not swapped.
+    if let Some(c) = b.charge_limit {
+        m.poke(c.reg, c.encode(60));
+    }
+    if let Some(k) = b.keyboard_backlight {
+        m.poke(k.reg, k.encode(0));
+    }
+    if let Some(f) = b.fn_swap {
+        m.poke(f.reg, f.encode(0x00, false));
+    }
     m
 }
 
@@ -172,12 +187,18 @@ struct State {
     in_standby: bool,
     /// Re-write everything on the next tick (after a failed write).
     force_reapply: bool,
+    /// A one-shot charge to 100% is running (charge limit raised).
+    top_up_active: bool,
+    /// Limit restored when the top-up ends.
+    top_up_revert_pct: Option<u8>,
     wake_pending: bool,
     shutdown: bool,
 }
 
 struct Shared<B: EcBackend> {
     controller: EcController<B>,
+    /// Source for `reload_config`.
+    config_path: PathBuf,
     state: Mutex<State>,
     wake: Condvar,
     epoch: Instant,
@@ -199,6 +220,8 @@ fn ec_error_response(e: &EcError) -> Response {
         EcError::InvalidConfig(_) | EcError::InvalidCurve(_) | EcError::InvalidBoard(_) => {
             error_codes::INTERNAL
         }
+        EcError::Unsupported(_) => error_codes::UNSUPPORTED,
+        EcError::InvalidArgument(_) => error_codes::INVALID_ARGUMENT,
         _ => error_codes::BACKEND,
     };
     Response::error(code, e.to_string())
@@ -270,9 +293,12 @@ impl<B: EcBackend> Shared<B> {
         let os = st.sensors.sample();
         st.last_os = os;
         st.presence.set_ac_online(os.ac_online);
+        self.check_top_up_locked(st, os);
         if !Self::should_pause_for_standby(st) {
             return;
         }
+        // Charge limit, keyboard backlight and Win/Fn swap are persistent
+        // hardware preferences: the handover leaves them alone.
         let shift = if os.ac_online {
             ShiftMode::Silent
         } else {
@@ -287,12 +313,10 @@ impl<B: EcBackend> Shared<B> {
         if let Err(e) = self.controller.set_fan_mode(FanMode::Auto) {
             warn!("standby handover: failed to set FanMode::Auto: {e}");
         }
-        st.expected = ExpectedState {
-            shift_mode: Some(shift),
-            fan_mode: Some(FanMode::Auto),
-            cooler_boost: Some(false),
-            fan_curve: None,
-        };
+        st.expected.shift_mode = Some(shift);
+        st.expected.fan_mode = Some(FanMode::Auto);
+        st.expected.cooler_boost = Some(false);
+        st.expected.fan_curve = None;
         st.in_standby = true;
         info!(
             ?shift,
@@ -301,11 +325,47 @@ impl<B: EcBackend> Shared<B> {
         );
     }
 
+    /// Ends an active top-up once the battery reached `top_up_complete_pct`
+    /// or AC is gone, restoring the revert limit. A failed write keeps the
+    /// top-up active so the next tick retries.
+    fn check_top_up_locked(&self, st: &mut State, os: OsSample) {
+        if !st.top_up_active {
+            return;
+        }
+        let complete = st.engine.config().top_up_complete_pct;
+        let why = if !os.ac_online {
+            "AC unplugged".to_owned()
+        } else if os.battery_pct >= complete {
+            format!("battery reached {}% (>= {complete}%)", os.battery_pct)
+        } else {
+            return;
+        };
+        let revert = st
+            .top_up_revert_pct
+            .unwrap_or_else(|| Self::fallback_revert_pct(st));
+        match self.controller.set_charge_limit(revert) {
+            Ok(v) => {
+                st.top_up_active = false;
+                st.top_up_revert_pct = None;
+                st.expected.charge_limit_pct = Some(revert);
+                let note = format!("top-up finished ({why}): charge limit restored to {revert}%");
+                info!("{note}");
+                st.last_receipt = Some(VerificationReceipt::from_operations(vec![v]).with_note(note));
+            }
+            Err(e) => warn!("top-up finished ({why}) but restoring {revert}% failed (will retry): {e}"),
+        }
+    }
+
+    fn fallback_revert_pct(st: &State) -> u8 {
+        st.engine.config().default_charge_limit_pct.unwrap_or(DEFAULT_TOP_UP_REVERT_PCT)
+    }
+
     /// One policy step: sample, decide, write what changed (or drifted),
     /// record the intended state. Returns the write receipt and decision.
     fn tick_locked(&self, st: &mut State) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
         let os = st.sensors.sample();
         st.last_os = os;
+        self.check_top_up_locked(st, os);
         let low_load = st.engine.config().low_load_cpu_pct;
         st.presence.set_ac_online(os.ac_online);
         st.presence.set_cpu_idle(os.cpu_util_pct < low_load);
@@ -361,12 +421,10 @@ impl<B: EcBackend> Shared<B> {
             Ok(())
         })();
 
-        st.expected = ExpectedState {
-            shift_mode: Some(d.shift_mode),
-            fan_mode: Some(FanMode::Advanced),
-            cooler_boost: Some(d.cooler_boost),
-            fan_curve: Some(d.curve),
-        };
+        st.expected.shift_mode = Some(d.shift_mode);
+        st.expected.fan_mode = Some(FanMode::Advanced);
+        st.expected.cooler_boost = Some(d.cooler_boost);
+        st.expected.fan_curve = Some(d.curve);
         st.last_decision = Some(d.clone());
         if let Err(e) = result {
             st.force_reapply = true;
@@ -423,7 +481,168 @@ impl<B: EcBackend> Shared<B> {
             active_override_remaining_secs: d.and_then(|d| d.override_remaining_secs),
             reason: d.map(|d| d.reason.clone()).unwrap_or_default(),
             last_receipt: st.last_receipt.clone(),
+            top_up_active: st.top_up_active,
+            top_up_revert_pct: st.top_up_revert_pct.filter(|_| st.top_up_active),
         })
+    }
+
+    /// Records a single verified preference write as the last receipt.
+    fn preference_applied(&self, st: &mut State, v: RegisterVerification, note: String) -> Response {
+        let r = VerificationReceipt::from_operations(vec![v]).with_note(note);
+        st.last_receipt = Some(r.clone());
+        Response::Applied(r)
+    }
+
+    fn reload_config(&self) -> Response {
+        let path = self.config_path.display().to_string();
+        info!(%path, "IPC: reload_config");
+        let loaded = DaemonConfig::from_path(&self.config_path)
+            .and_then(|c| c.validate(self.controller.board()).map(|()| c));
+        let new_cfg = match loaded {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(%path, "config reload rejected; running config unchanged: {e}");
+                return Response::error(
+                    error_codes::INVALID_CONFIG,
+                    format!("{path}: {e} (running config unchanged)"),
+                );
+            }
+        };
+        let mut st = self.lock_state();
+        let changed = st.engine.config() != &new_cfg;
+        st.engine.update_config(new_cfg);
+        let mut note = format!("reloaded {path}{}", if changed { "" } else { " (no changes)" });
+        if st.in_standby {
+            note.push_str("; standby: applies when the display wakes");
+        } else {
+            match self.tick_locked(&mut st) {
+                Ok((r, _)) => note.push_str(&format!(
+                    "; applied immediately ({} register write(s))",
+                    r.operations.len()
+                )),
+                Err(e) => {
+                    warn!("policy tick after reload failed (will retry): {e}");
+                    note.push_str(&format!("; immediate policy tick failed, will retry: {e}"));
+                }
+            }
+        }
+        info!("{note}");
+        Response::ConfigReloaded { note: Some(note) }
+    }
+
+    fn set_charge_limit(&self, percent: u8) -> Response {
+        info!(percent, "IPC: set_charge_limit");
+        let mut st = self.lock_state();
+        match self.controller.set_charge_limit(percent) {
+            Ok(v) => {
+                let mut note = format!("charge limit set to {percent}%");
+                if std::mem::take(&mut st.top_up_active) {
+                    if let Some(r) = st.top_up_revert_pct {
+                        note.push_str(&format!("; top-up cancelled (would have reverted to {r}%)"));
+                    }
+                }
+                st.top_up_revert_pct = None;
+                st.expected.charge_limit_pct = Some(percent);
+                self.preference_applied(&mut st, v, note)
+            }
+            Err(e) => {
+                warn!("set_charge_limit failed: {e}");
+                ec_error_response(&e)
+            }
+        }
+    }
+
+    fn start_top_up(&self, explicit: Option<u8>) -> Response {
+        info!(revert = ?explicit, "IPC: start_top_up");
+        let Some(cl) = self.controller.board().charge_limit else {
+            return ec_error_response(&EcError::Unsupported("charge limit"));
+        };
+        let mut st = self.lock_state();
+        let os = st.sensors.sample();
+        st.last_os = os;
+        let complete = st.engine.config().top_up_complete_pct;
+        if !os.ac_online {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "top-up needs AC power (it ends as soon as AC is unplugged)",
+            );
+        }
+        if os.battery_pct >= complete {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                format!(
+                    "battery already at {}% (top_up_complete_pct = {complete}%)",
+                    os.battery_pct
+                ),
+            );
+        }
+        let revert = match explicit {
+            Some(p) if !cl.contains(p) => {
+                return ec_error_response(&EcError::InvalidArgument(format!(
+                    "revert limit {p}% outside {}..={}%",
+                    cl.min_pct, cl.max_pct
+                )));
+            }
+            Some(p) => p,
+            // Restarting a running top-up keeps its original revert target
+            // (the EC already reads 100% by now).
+            None if st.top_up_active && st.top_up_revert_pct.is_some() => {
+                st.top_up_revert_pct.unwrap_or(DEFAULT_TOP_UP_REVERT_PCT)
+            }
+            None => match self.controller.read_charge_limit() {
+                Ok(Some(cur)) if cur < 100 => cur,
+                Ok(_) | Err(EcError::UnknownRegisterValue { .. }) => Self::fallback_revert_pct(&st),
+                Err(e) => return ec_error_response(&e),
+            },
+        };
+        let revert = revert.clamp(cl.min_pct, cl.max_pct);
+        let target = cl.max_pct;
+        match self.controller.set_charge_limit(target) {
+            Ok(v) => {
+                st.top_up_active = true;
+                st.top_up_revert_pct = Some(revert);
+                st.expected.charge_limit_pct = Some(target);
+                let note = format!(
+                    "top-up started: charge limit {target}%; auto-reverts to {revert}% \
+                     when the battery reaches {complete}% or AC is unplugged"
+                );
+                info!("{note}");
+                self.preference_applied(&mut st, v, note)
+            }
+            Err(e) => {
+                warn!("start_top_up failed: {e}");
+                ec_error_response(&e)
+            }
+        }
+    }
+
+    fn cancel_top_up(&self) -> Response {
+        info!("IPC: cancel_top_up");
+        let mut st = self.lock_state();
+        if !st.top_up_active {
+            return Response::Applied(
+                VerificationReceipt::from_operations(vec![]).with_note("no top-up was active"),
+            );
+        }
+        let revert = st
+            .top_up_revert_pct
+            .unwrap_or_else(|| Self::fallback_revert_pct(&st));
+        match self.controller.set_charge_limit(revert) {
+            Ok(v) => {
+                st.top_up_active = false;
+                st.top_up_revert_pct = None;
+                st.expected.charge_limit_pct = Some(revert);
+                self.preference_applied(
+                    &mut st,
+                    v,
+                    format!("top-up cancelled: charge limit restored to {revert}%"),
+                )
+            }
+            Err(e) => {
+                warn!("cancel_top_up failed (top-up still active): {e}");
+                ec_error_response(&e)
+            }
+        }
     }
 
     fn handle(&self, req: Request) -> Response {
@@ -505,6 +724,39 @@ impl<B: EcBackend> Shared<B> {
                 self.wake(&mut st);
                 Response::HintAccepted
             }
+            Request::ReloadConfig => self.reload_config(),
+            Request::SetChargeLimit { percent } => self.set_charge_limit(percent),
+            Request::StartTopUp { revert_pct } => self.start_top_up(revert_pct),
+            Request::CancelTopUp => self.cancel_top_up(),
+            Request::SetKeyboardBacklight { level } => {
+                info!(level, "IPC: set_keyboard_backlight");
+                let mut st = self.lock_state();
+                match self.controller.set_keyboard_backlight(level) {
+                    Ok(v) => {
+                        st.expected.keyboard_backlight = Some(level);
+                        self.preference_applied(&mut st, v, format!("keyboard backlight set to level {level}"))
+                    }
+                    Err(e) => {
+                        warn!("set_keyboard_backlight failed: {e}");
+                        ec_error_response(&e)
+                    }
+                }
+            }
+            Request::SetFnSwap { swapped } => {
+                info!(swapped, "IPC: set_fn_swap");
+                let mut st = self.lock_state();
+                match self.controller.set_fn_swap(swapped) {
+                    Ok(v) => {
+                        st.expected.fn_swapped = Some(swapped);
+                        let note = if swapped { "Win/Fn keys swapped" } else { "Win/Fn keys normal" };
+                        self.preference_applied(&mut st, v, note.into())
+                    }
+                    Err(e) => {
+                        warn!("set_fn_swap failed: {e}");
+                        ec_error_response(&e)
+                    }
+                }
+            }
         }
     }
 
@@ -541,6 +793,9 @@ impl<B: EcBackend> Shared<B> {
                     let os = st.sensors.sample();
                     st.last_os = os;
                     st.presence.set_ac_online(os.ac_online);
+                    // AC unplugged while asleep still ends a top-up: a
+                    // forgotten 100% limit is exactly what it must avoid.
+                    self.check_top_up_locked(&mut st, os);
                     let shift = if os.ac_online {
                         ShiftMode::Silent
                     } else {
@@ -614,6 +869,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         let default_budget: NoiseBudget = config.default_noise_budget;
         let shared = Arc::new(Shared {
             controller,
+            config_path: opts.config_path.clone(),
             state: Mutex::new(State {
                 engine: AutoModeEngine::new(config.clone()),
                 presence: PresenceTracker::new(),
@@ -626,9 +882,13 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                     fan_mode: Some(FanMode::Advanced),
                     cooler_boost: Some(false),
                     fan_curve: Some(config.safe_fallback_curve),
+                    // Hardware preferences are only tracked once set over IPC.
+                    ..Default::default()
                 },
                 in_standby: false,
                 force_reapply: false,
+                top_up_active: false,
+                top_up_revert_pct: None,
                 wake_pending: false,
                 shutdown: false,
             }),
@@ -930,6 +1190,274 @@ mod tests {
         assert!(log.iter().any(|&(r, v)| r == b.fan_mode_reg && v == b.fan_modes.advanced));
         assert!(log.iter().any(|&(r, _)| r == b.shift_mode_reg));
         assert!(log.iter().any(|&(r, _)| r == b.cooler_boost_reg));
+    }
+
+    /// Sensors the test can change between ticks.
+    #[derive(Clone, Default)]
+    struct SharedSensors(Arc<Mutex<OsSample>>);
+
+    impl SharedSensors {
+        fn set(&self, f: impl FnOnce(&mut OsSample)) {
+            f(&mut self.0.lock().unwrap());
+        }
+    }
+
+    impl OsSensors for SharedSensors {
+        fn sample(&mut self) -> OsSample {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    fn start_with_sensors(
+        tag: &str,
+        sensors: SharedSensors,
+        config: Option<&str>,
+    ) -> (DaemonRuntime<Arc<MockEcBackend>>, PathBuf) {
+        let path = temp_config(tag);
+        let _ = std::fs::remove_file(&path);
+        if let Some(text) = config {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        let opts = RuntimeOptions {
+            pipe_name: format!(r"\\.\pipe\msi-oxide-ec-unit-{tag}-{}", std::process::id()),
+            config_path: path.clone(),
+            tick_interval: Duration::from_secs(3600),
+            controller_config: ControllerConfig::IMMEDIATE,
+        };
+        let rt = DaemonRuntime::start(Arc::new(seeded_mock_backend()), Box::new(sensors), opts).unwrap();
+        (rt, path)
+    }
+
+    fn tick(rt: &DaemonRuntime<Arc<MockEcBackend>>) {
+        let mut st = rt.shared.lock_state();
+        rt.shared.tick_locked(&mut st).unwrap();
+    }
+
+    fn status_of(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> StatusSnapshot {
+        match rt.handle_request(Request::GetStatus) {
+            Response::Status(s) => s,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn applied(r: Response) -> VerificationReceipt {
+        match r {
+            Response::Applied(r) => r,
+            other => panic!("expected applied, got {other:?}"),
+        }
+    }
+
+    fn error_code(r: Response) -> String {
+        match r {
+            Response::Error(e) => e.code,
+            other => panic!("expected error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hardware_preferences_verified_tracked_and_persistent() {
+        let sensors = SharedSensors::default();
+        let (mut rt, _) = start_with_sensors("prefs", sensors, None);
+        let m = Arc::clone(rt.controller().backend());
+
+        // Seeded live values appear in telemetry.
+        let s = status_of(&rt);
+        assert_eq!(s.telemetry.charge_limit_pct, Some(60));
+        assert_eq!(s.telemetry.keyboard_backlight, Some(0));
+        assert_eq!(s.telemetry.fn_swapped, Some(false));
+        assert!(!s.top_up_active);
+
+        let r = applied(rt.handle_request(Request::SetChargeLimit { percent: 80 }));
+        assert!(r.verified);
+        assert_eq!(r.operations, vec![RegisterVerification { reg: 0xD7, before: 0xBC, expected: 0xD0, actual: 0xD0, retries: 0 }]);
+        let r = applied(rt.handle_request(Request::SetKeyboardBacklight { level: 2 }));
+        assert_eq!((r.operations[0].reg, r.operations[0].actual), (0xD3, 0x82));
+        m.poke(0xE8, 0x03);
+        let r = applied(rt.handle_request(Request::SetFnSwap { swapped: true }));
+        assert_eq!((r.operations[0].reg, r.operations[0].expected), (0xE8, 0x13));
+        let s = status_of(&rt);
+        assert_eq!(
+            (s.telemetry.charge_limit_pct, s.telemetry.keyboard_backlight, s.telemetry.fn_swapped),
+            (Some(80), Some(2), Some(true))
+        );
+        assert_eq!(s.last_receipt.unwrap().note.as_deref(), Some("Win/Fn keys swapped"));
+
+        // Out-of-range values never reach the EC.
+        let writes = m.write_log().len();
+        assert_eq!(error_code(rt.handle_request(Request::SetChargeLimit { percent: 40 })), error_codes::INVALID_ARGUMENT);
+        assert_eq!(error_code(rt.handle_request(Request::SetKeyboardBacklight { level: 4 })), error_codes::INVALID_ARGUMENT);
+        assert_eq!(m.write_log().len(), writes);
+
+        // verify_state audits the tracked preferences.
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        assert!(v.verified, "{v:?}");
+        assert!([0xD7, 0xD3, 0xE8].iter().all(|r| v.operations.iter().any(|o| o.reg == *r)));
+        m.poke(0xD3, 0x80);
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        assert!(!v.verified);
+        assert_eq!(v.operations.iter().filter(|o| !o.is_ok()).map(|o| o.reg).collect::<Vec<_>>(), vec![0xD3]);
+        m.poke(0xD3, 0x82);
+
+        // Policy ticks, standby handover and shutdown never touch them.
+        m.clear_write_log();
+        tick(&rt);
+        rt.notify(PresenceEvent::DisplayOn(false));
+        {
+            let mut st = rt.shared.lock_state();
+            rt.shared.enter_standby_locked(&mut st);
+            assert!(st.in_standby);
+            assert_eq!(st.expected.charge_limit_pct, Some(80), "standby keeps tracking");
+        }
+        rt.shutdown();
+        let touched: Vec<u8> = m.write_log().iter().map(|(r, _)| *r).collect();
+        assert!(!touched.iter().any(|r| [0xD7, 0xD3, 0xE8].contains(r)), "{touched:x?}");
+        assert_eq!((m.peek(0xD7), m.peek(0xD3), m.peek(0xE8)), (0xD0, 0x82, 0x13));
+    }
+
+    #[test]
+    fn top_up_reverts_when_battery_is_full() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| {
+            o.ac_online = true;
+            o.battery_pct = 70;
+        });
+        let (rt, _) = start_with_sensors("topup-full", sensors.clone(), None);
+        let m = Arc::clone(rt.controller().backend());
+
+        let r = applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        assert!(r.verified);
+        assert_eq!(r.operations[0].expected, 0x80 + 100);
+        let note = r.note.unwrap();
+        assert!(note.contains("auto-reverts to 60%") && note.contains("99%"), "{note}");
+        let s = status_of(&rt);
+        assert!(s.top_up_active);
+        assert_eq!(s.top_up_revert_pct, Some(60));
+        assert_eq!(s.telemetry.charge_limit_pct, Some(100));
+
+        // Restarting keeps the original revert target (EC now reads 100%).
+        applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        assert_eq!(status_of(&rt).top_up_revert_pct, Some(60));
+
+        sensors.set(|o| o.battery_pct = 98);
+        tick(&rt);
+        assert_eq!(m.peek(0xD7), 0x80 + 100, "still charging");
+        sensors.set(|o| o.battery_pct = 99);
+        tick(&rt);
+        assert_eq!(m.peek(0xD7), 0x80 + 60);
+        let s = status_of(&rt);
+        assert!(!s.top_up_active);
+        assert_eq!(s.top_up_revert_pct, None);
+        assert_eq!(s.telemetry.charge_limit_pct, Some(60));
+        assert!(s.last_receipt.unwrap().note.unwrap().contains("battery reached 99%"));
+        let Response::Verified(v) = rt.handle_request(Request::VerifyState) else { panic!() };
+        assert!(v.verified);
+        assert!(v.operations.iter().any(|o| o.reg == 0xD7 && o.expected == 0x80 + 60));
+    }
+
+    #[test]
+    fn top_up_reverts_on_ac_unplug_and_can_be_cancelled() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| o.battery_pct = 50);
+        let (rt, _) = start_with_sensors("topup-unplug", sensors.clone(), Some("default_charge_limit_pct = 70\n"));
+        let m = Arc::clone(rt.controller().backend());
+
+        // Explicit revert target.
+        applied(rt.handle_request(Request::StartTopUp { revert_pct: Some(80) }));
+        assert_eq!(status_of(&rt).top_up_revert_pct, Some(80));
+        sensors.set(|o| o.ac_online = false);
+        // PowerStatusChanged wakes the ticker; run its tick synchronously here.
+        tick(&rt);
+        assert_eq!(m.peek(0xD7), 0x80 + 80);
+        assert!(!status_of(&rt).top_up_active);
+
+        // Starting on battery is refused without writing.
+        let writes = m.write_log().len();
+        assert_eq!(error_code(rt.handle_request(Request::StartTopUp { revert_pct: None })), error_codes::PRECONDITION_FAILED);
+        assert_eq!(m.write_log().len(), writes);
+        sensors.set(|o| o.ac_online = true);
+        assert_eq!(
+            error_code(rt.handle_request(Request::StartTopUp { revert_pct: Some(30) })),
+            error_codes::INVALID_ARGUMENT
+        );
+
+        // Current EC limit (80) is the revert target when none is given.
+        applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        assert_eq!(status_of(&rt).top_up_revert_pct, Some(80));
+        let r = applied(rt.handle_request(Request::CancelTopUp));
+        assert!(r.note.unwrap().contains("restored to 80%"));
+        assert_eq!(m.peek(0xD7), 0x80 + 80);
+        // Nothing to cancel: no writes.
+        let r = applied(rt.handle_request(Request::CancelTopUp));
+        assert!(r.operations.is_empty() && r.note.unwrap().contains("no top-up"));
+
+        // EC already at 100%: falls back to default_charge_limit_pct.
+        m.poke(0xD7, 0x80 + 100);
+        applied(rt.handle_request(Request::StartTopUp { revert_pct: None }));
+        assert_eq!(status_of(&rt).top_up_revert_pct, Some(70));
+        // An explicit set_charge_limit cancels the top-up.
+        let r = applied(rt.handle_request(Request::SetChargeLimit { percent: 90 }));
+        assert!(r.note.unwrap().contains("top-up cancelled"));
+        assert!(!status_of(&rt).top_up_active);
+        sensors.set(|o| o.ac_online = false);
+        tick(&rt);
+        assert_eq!(m.peek(0xD7), 0x80 + 90, "cancelled top-up never reverts");
+    }
+
+    #[test]
+    fn top_up_reverts_on_unplug_during_standby() {
+        let sensors = SharedSensors::default();
+        sensors.set(|o| o.battery_pct = 50);
+        let (rt, _) = start_with_sensors("topup-standby", sensors.clone(), None);
+        applied(rt.handle_request(Request::StartTopUp { revert_pct: Some(75) }));
+        rt.notify(PresenceEvent::DisplayOn(false));
+        {
+            let mut st = rt.shared.lock_state();
+            rt.shared.enter_standby_locked(&mut st);
+            assert!(st.top_up_active, "handover itself leaves the top-up running");
+            sensors.set(|o| o.ac_online = false);
+            let os = st.sensors.sample();
+            rt.shared.check_top_up_locked(&mut st, os);
+            assert!(!st.top_up_active);
+        }
+        assert_eq!(rt.controller().backend().peek(0xD7), 0x80 + 75);
+    }
+
+    #[test]
+    fn reload_config_applies_atomically_or_rolls_back() {
+        let sensors = SharedSensors::default();
+        let (rt, path) = start_with_sensors("reload", sensors, None);
+        // Override survives a reload.
+        applied(rt.handle_request(Request::SetShiftMode { mode: ShiftMode::Silent, duration: None }));
+
+        std::fs::write(&path, "default_noise_budget = \"quiet\"\ntop_up_complete_pct = 90\n").unwrap();
+        let Response::ConfigReloaded { note } = rt.handle_request(Request::ReloadConfig) else { panic!() };
+        let note = note.unwrap();
+        assert!(note.contains("reloaded") && !note.contains("no changes"), "{note}");
+        {
+            let st = rt.shared.lock_state();
+            assert_eq!(st.engine.config().default_noise_budget, NoiseBudget::Quiet);
+            assert_eq!(st.engine.config().top_up_complete_pct, 90);
+            assert_eq!(st.engine.active_override().unwrap().mode, Some(ShiftMode::Silent));
+        }
+        let s = status_of(&rt);
+        assert_eq!(s.telemetry.shift_mode, ShiftMode::Silent);
+
+        // Same file again: no changes.
+        let Response::ConfigReloaded { note } = rt.handle_request(Request::ReloadConfig) else { panic!() };
+        assert!(note.unwrap().contains("no changes"));
+
+        // Broken TOML, invalid values, unknown keys, missing file: rejected,
+        // running config untouched.
+        for bad in ["default_noise_budget = ", "slew_up_per_min = 0.0\n", "bogus_key = 1\n", "top_up_complete_pct = 0\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(error_code(rt.handle_request(Request::ReloadConfig)), error_codes::INVALID_CONFIG, "{bad:?}");
+            let st = rt.shared.lock_state();
+            assert_eq!(st.engine.config().default_noise_budget, NoiseBudget::Quiet);
+            assert_eq!(st.engine.config().top_up_complete_pct, 90);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(error_code(rt.handle_request(Request::ReloadConfig)), error_codes::INVALID_CONFIG);
     }
 
     #[test]

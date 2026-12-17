@@ -47,3 +47,28 @@ auto = 0x0D
 silent = 0x1D
 basic = 0x4D
 advanced = 0x8D
+
+# --- Optional hardware preferences (persistent; untouched on standby/shutdown) ---
+
+# Battery charge limit: register holds `offset + percent`.
+# Observed live: 0xBC = 0x80 + 60 %.
+[charge_limit]
+reg = 0xD7
+offset = 0x80
+min_pct = 50
+max_pct = 100
+
+# Keyboard backlight: register holds `base + level` (0 = off .. max_level).
+# Observed live: 0x80 = level 0.
+[keyboard_backlight]
+reg = 0xD3
+base = 0x80
+max_level = 3
+
+# Win/Fn key swap bitfield (Read-Modify-Write; other bits preserved).
+# Observed live: 0x00 = normal.
+[fn_swap]
+reg = 0xE8
+mask = 0x10
+swapped_bits = 0x10
+normal_bits = 0x00

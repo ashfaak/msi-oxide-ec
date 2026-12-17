@@ -71,6 +71,85 @@ impl FanModeValues {
     }
 }
 
+/// Battery charge-limit register: holds `offset + percent`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChargeLimitConfig {
+    pub reg: u8,
+    pub offset: u8,
+    pub min_pct: u8,
+    pub max_pct: u8,
+}
+
+impl ChargeLimitConfig {
+    pub fn contains(&self, pct: u8) -> bool {
+        (self.min_pct..=self.max_pct).contains(&pct)
+    }
+
+    /// Raw byte for `pct` (caller validates the range).
+    pub fn encode(&self, pct: u8) -> u8 {
+        self.offset.wrapping_add(pct)
+    }
+
+    /// Percentage held by `raw`, if it is `offset + 0..=100`.
+    pub fn decode(&self, raw: u8) -> Option<u8> {
+        raw.checked_sub(self.offset).filter(|p| *p <= 100)
+    }
+}
+
+/// Keyboard backlight register: holds `base + level`, `level` in `0..=max_level`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyboardBacklightConfig {
+    pub reg: u8,
+    pub base: u8,
+    pub max_level: u8,
+}
+
+impl KeyboardBacklightConfig {
+    pub fn encode(&self, level: u8) -> u8 {
+        self.base.wrapping_add(level)
+    }
+
+    pub fn decode(&self, raw: u8) -> Option<u8> {
+        raw.checked_sub(self.base).filter(|l| *l <= self.max_level)
+    }
+}
+
+/// Win/Fn swap bitfield (read-modify-write within `mask`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FnSwapConfig {
+    pub reg: u8,
+    pub mask: u8,
+    pub swapped_bits: u8,
+    pub normal_bits: u8,
+}
+
+impl FnSwapConfig {
+    /// Masked bits for the requested state.
+    pub fn bits(&self, swapped: bool) -> u8 {
+        if swapped {
+            self.swapped_bits
+        } else {
+            self.normal_bits
+        }
+    }
+
+    /// Full byte after applying `swapped` to `current` (unmasked bits kept).
+    pub fn encode(&self, current: u8, swapped: bool) -> u8 {
+        (current & !self.mask) | (self.bits(swapped) & self.mask)
+    }
+
+    pub fn decode(&self, raw: u8) -> Option<bool> {
+        match raw & self.mask {
+            b if b == self.swapped_bits => Some(true),
+            b if b == self.normal_bits => Some(false),
+            _ => None,
+        }
+    }
+}
+
 /// A complete, data-only description of one laptop board's EC register map.
 ///
 /// Field names match `boards/<board>.toml` 1:1; unknown keys are rejected so
@@ -109,6 +188,14 @@ pub struct BoardProfile {
     // Cooler boost (RMW bitfield)
     pub cooler_boost_reg: u8,
     pub cooler_boost_mask: u8,
+
+    // Optional hardware preferences; boards without them omit the table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_limit: Option<ChargeLimitConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyboard_backlight: Option<KeyboardBacklightConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fn_swap: Option<FnSwapConfig>,
 }
 
 impl BoardProfile {
@@ -199,6 +286,60 @@ impl BoardProfile {
                 return bad(format!("{name} 0x{reg:02X} overlaps a fan curve register"));
             }
         }
+
+        // Every named register (sensors, controls, optional features) must be
+        // distinct from every other one and from the fan curve block.
+        let mut named: Vec<(&str, u8)> = vec![
+            ("cpu_temp_reg", self.cpu_temp_reg),
+            ("cpu_fan_pct_reg", self.cpu_fan_pct_reg),
+            ("fan_rpm_high_reg", self.fan_rpm_high_reg),
+            ("fan_rpm_low_reg", self.fan_rpm_low_reg),
+            ("shift_mode_reg", self.shift_mode_reg),
+            ("fan_mode_reg", self.fan_mode_reg),
+            ("cooler_boost_reg", self.cooler_boost_reg),
+        ];
+        if let Some(c) = &self.charge_limit {
+            if c.min_pct == 0 || c.min_pct > c.max_pct || c.max_pct > 100 {
+                return bad(format!(
+                    "charge_limit: require 1 <= min_pct ({}) <= max_pct ({}) <= 100",
+                    c.min_pct, c.max_pct
+                ));
+            }
+            if c.offset.checked_add(c.max_pct).is_none() {
+                return bad("charge_limit: offset + max_pct overflows a byte".into());
+            }
+            named.push(("charge_limit.reg", c.reg));
+        }
+        if let Some(k) = &self.keyboard_backlight {
+            if k.max_level == 0 {
+                return bad("keyboard_backlight: max_level must be >= 1".into());
+            }
+            if k.base.checked_add(k.max_level).is_none() {
+                return bad("keyboard_backlight: base + max_level overflows a byte".into());
+            }
+            named.push(("keyboard_backlight.reg", k.reg));
+        }
+        if let Some(f) = &self.fn_swap {
+            if f.mask == 0 {
+                return bad("fn_swap: mask must be non-zero".into());
+            }
+            if (f.swapped_bits | f.normal_bits) & !f.mask != 0 {
+                return bad("fn_swap: swapped_bits / normal_bits must lie within mask".into());
+            }
+            if f.swapped_bits == f.normal_bits {
+                return bad("fn_swap: swapped_bits and normal_bits must differ".into());
+            }
+            named.push(("fn_swap.reg", f.reg));
+        }
+        let mut owner: std::collections::HashMap<u8, &str> = std::collections::HashMap::new();
+        for (name, reg) in named {
+            if seen.contains(&reg) {
+                return bad(format!("{name} 0x{reg:02X} overlaps a fan curve register"));
+            }
+            if let Some(prev) = owner.insert(reg, name) {
+                return bad(format!("{name} 0x{reg:02X} overlaps {prev}"));
+            }
+        }
         let shift: HashSet<u8> = ShiftMode::ALL.iter().map(|m| self.shift_modes.encode(*m)).collect();
         if shift.len() != ShiftMode::ALL.len() {
             return bad("shift_modes values must be distinct".into());
@@ -245,6 +386,95 @@ mod tests {
         assert_eq!(b.cooler_boost_reg, 0x98);
         assert_eq!(b.cooler_boost_mask, 0x80);
         assert_eq!(b.curve_regs().count(), 19);
+        assert_eq!(
+            b.charge_limit,
+            Some(ChargeLimitConfig {
+                reg: 0xD7,
+                offset: 0x80,
+                min_pct: 50,
+                max_pct: 100
+            })
+        );
+        assert_eq!(
+            b.keyboard_backlight,
+            Some(KeyboardBacklightConfig {
+                reg: 0xD3,
+                base: 0x80,
+                max_level: 3
+            })
+        );
+        assert_eq!(
+            b.fn_swap,
+            Some(FnSwapConfig {
+                reg: 0xE8,
+                mask: 0x10,
+                swapped_bits: 0x10,
+                normal_bits: 0x00
+            })
+        );
+    }
+
+    #[test]
+    fn optional_feature_encodings_match_live_values() {
+        let b = BoardProfile::ms_14c4();
+        let c = b.charge_limit.unwrap();
+        assert_eq!(c.decode(0xBC), Some(60));
+        assert_eq!(c.encode(60), 0xBC);
+        assert_eq!(c.encode(100), 0xE4);
+        assert_eq!(c.decode(0x10), None);
+        assert_eq!(c.decode(0xFF), None);
+        assert!(c.contains(50) && c.contains(100) && !c.contains(49) && !c.contains(101));
+        let k = b.keyboard_backlight.unwrap();
+        assert_eq!(k.decode(0x80), Some(0));
+        assert_eq!(k.encode(3), 0x83);
+        assert_eq!(k.decode(0x84), None);
+        assert_eq!(k.decode(0x00), None);
+        let f = b.fn_swap.unwrap();
+        assert_eq!(f.decode(0x00), Some(false));
+        assert_eq!(f.decode(0x10), Some(true));
+        assert_eq!(f.decode(0xEF), Some(false));
+        assert_eq!(f.encode(0xA5, true), 0xB5);
+        assert_eq!(f.encode(0xB5, false), 0xA5);
+    }
+
+    #[test]
+    fn optional_sections_may_be_omitted() {
+        let start = MS_14C4_TOML.find("[charge_limit]").unwrap();
+        let bare = BoardProfile::from_toml_str(&MS_14C4_TOML[..start]).unwrap();
+        assert_eq!(bare.charge_limit, None);
+        assert_eq!(bare.keyboard_backlight, None);
+        assert_eq!(bare.fn_swap, None);
+    }
+
+    #[test]
+    fn rejects_bad_optional_sections() {
+        let invalid = |from: &str, to: &str| {
+            let text = MS_14C4_TOML.replace(from, to);
+            assert_ne!(text, MS_14C4_TOML, "{from:?} not found");
+            assert!(
+                matches!(BoardProfile::from_toml_str(&text), Err(EcError::InvalidBoard(_))),
+                "{from:?} -> {to:?} should be rejected"
+            );
+        };
+        // Register overlaps.
+        invalid("reg = 0xD7", "reg = 0xD2");
+        invalid("reg = 0xD3", "reg = 0x72");
+        invalid("reg = 0xE8", "reg = 0xD7");
+        invalid("reg = 0xE8", "reg = 0x68");
+        // Ranges.
+        invalid("min_pct = 50", "min_pct = 0");
+        invalid("min_pct = 50", "min_pct = 101");
+        invalid("max_pct = 100", "max_pct = 101");
+        invalid("offset = 0x80", "offset = 0xF0");
+        invalid("max_level = 3", "max_level = 0");
+        invalid("base = 0x80", "base = 0xFE");
+        // Masks.
+        invalid("mask = 0x10", "mask = 0x00");
+        invalid("swapped_bits = 0x10", "swapped_bits = 0x20");
+        invalid("swapped_bits = 0x10", "swapped_bits = 0x00");
+        // Unknown keys in a section are typos, not ignored.
+        let typo = MS_14C4_TOML.replace("max_level = 3", "max_lvl = 3");
+        assert!(matches!(BoardProfile::from_toml_str(&typo), Err(EcError::BoardParse(_))));
     }
 
     #[test]

@@ -24,7 +24,10 @@ pub mod wmi_backend;
 
 pub use auto_mode::{AutoModeEngine, PolicyDecision, SystemSignals};
 pub use backend::{EcBackend, MockEcBackend};
-pub use board::{BoardProfile, DownThresholdMode, FanModeValues, ShiftModeValues};
+pub use board::{
+    BoardProfile, ChargeLimitConfig, DownThresholdMode, FanModeValues, FnSwapConfig,
+    KeyboardBacklightConfig, ShiftModeValues,
+};
 pub use config::{blend_curves, DaemonConfig};
 pub use controller::{ControllerConfig, EcController, ExpectedState};
 pub use curve::FanCurve;

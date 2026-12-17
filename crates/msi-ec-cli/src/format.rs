@@ -54,6 +54,29 @@ pub fn on_off(b: bool) -> &'static str {
     }
 }
 
+/// `0 (off)`, `1 (low)`, `2 (med)`, `3 (high)`; other levels as a number.
+pub fn kbd_level_name(level: u8) -> String {
+    match level {
+        0 => "0 (off)".into(),
+        1 => "1 (low)".into(),
+        2 => "2 (med)".into(),
+        3 => "3 (high)".into(),
+        n => n.to_string(),
+    }
+}
+
+fn charge_limit_line(s: &StatusSnapshot) -> String {
+    let base = match s.telemetry.charge_limit_pct {
+        Some(p) => format!("{p}%"),
+        None => "n/a".into(),
+    };
+    match (s.top_up_active, s.top_up_revert_pct) {
+        (true, Some(r)) => format!("{base}  (top-up -> {r}%)"),
+        (true, None) => format!("{base}  (top-up)"),
+        (false, _) => base,
+    }
+}
+
 /// `+1.50 W` / `-12.35 W`; `0 W` when idle.
 pub fn watts(mw: i32) -> String {
     if mw == 0 {
@@ -118,6 +141,13 @@ pub fn render_status(s: &StatusSnapshot) -> String {
     row(&mut out, "Shift", shift_name(t.shift_mode));
     row(&mut out, "Fan Mode", fan_mode_name(t.fan_mode));
     row(&mut out, "Cooler Boost", on_off(t.cooler_boost));
+    row(&mut out, "Charge Limit", charge_limit_line(s));
+    row(
+        &mut out,
+        "Kbd Backlight",
+        t.keyboard_backlight.map_or_else(|| "n/a".into(), kbd_level_name),
+    );
+    row(&mut out, "Win/Fn Swap", t.fn_swapped.map_or("n/a", on_off));
     row(&mut out, "Power", power_line(s));
     row(&mut out, "CPU Util", format!("{:.1}%", t.cpu_util_pct));
     row(&mut out, "Presence", presence_name(s.presence));
@@ -222,6 +252,9 @@ mod tests {
                 battery_pct: 87,
                 charge_rate_mw: -12_345,
                 cpu_util_pct: 17.4,
+                charge_limit_pct: Some(100),
+                keyboard_backlight: Some(2),
+                fn_swapped: Some(true),
             },
             auto_mode_enabled: false,
             noise_budget: NoiseBudget::Quiet,
@@ -230,6 +263,8 @@ mod tests {
             active_override_remaining_secs: Some(5_400),
             reason: "manual override".into(),
             last_receipt: Some(VerificationReceipt::from_operations(vec![op(0xD2, 0xC1, 0xC1)])),
+            top_up_active: true,
+            top_up_revert_pct: Some(60),
         }
     }
 
@@ -243,6 +278,9 @@ mod tests {
             "Shift         High Performance",
             "Fan Mode      Auto",
             "Cooler Boost  ON",
+            "Charge Limit  100%  (top-up -> 60%)",
+            "Kbd Backlight 2 (med)",
+            "Win/Fn Swap   ON",
             "Power         Battery  |  battery 87%  |  discharging -12.35 W",
             "CPU Util      17.4%",
             "Presence      Idle (present)",
@@ -282,6 +320,30 @@ mod tests {
 
         s.auto_mode_enabled = false;
         assert!(render_status(&s).contains("no timer"));
+    }
+
+    #[test]
+    fn status_hardware_preferences() {
+        let mut s = status();
+        s.top_up_active = false;
+        s.top_up_revert_pct = None;
+        s.telemetry.charge_limit_pct = Some(60);
+        s.telemetry.keyboard_backlight = Some(0);
+        s.telemetry.fn_swapped = Some(false);
+        let out = render_status(&s);
+        assert!(out.contains("Charge Limit  60%\n"), "{out}");
+        assert!(out.contains("Kbd Backlight 0 (off)"), "{out}");
+        assert!(out.contains("Win/Fn Swap   off"), "{out}");
+        // Older daemon / board without the features.
+        s.telemetry.charge_limit_pct = None;
+        s.telemetry.keyboard_backlight = None;
+        s.telemetry.fn_swapped = None;
+        let out = render_status(&s);
+        assert!(out.contains("Charge Limit  n/a"), "{out}");
+        assert!(out.contains("Kbd Backlight n/a"), "{out}");
+        assert!(out.contains("Win/Fn Swap   n/a"), "{out}");
+        assert_eq!(kbd_level_name(3), "3 (high)");
+        assert_eq!(kbd_level_name(7), "7");
     }
 
     #[test]

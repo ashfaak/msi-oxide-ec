@@ -17,11 +17,12 @@
 //!
 //! * `GUID_CONSOLE_DISPLAY_STATE`: display on / off / dimmed (S0ix entry/exit).
 //! * `GUID_LIDSWITCH_STATE_CHANGE`: lid open / closed.
-//! * `GUID_SESSION_USER_PRESENCE`: registered as specified, but Windows
-//!   delivers it only to interactive sessions, and `windows-service` 0.8
-//!   cannot decode it, so in Session 0 it never reaches the handler.
-//! * `GUID_GLOBAL_USER_PRESENCE`: the Session-0 counterpart (combined user
-//!   presence across sessions); this is what actually drives `UserPresent`.
+//! * `GUID_GLOBAL_USER_PRESENCE`: combined user presence across sessions;
+//!   drives `UserPresent`.
+//!
+//! `GUID_SESSION_USER_PRESENCE` is deliberately **not** registered: Windows
+//! delivers it only to interactive sessions (never to Session 0), so
+//! registering it from a service only produced a startup warning.
 
 use std::ffi::OsString;
 use std::os::windows::io::AsRawHandle;
@@ -37,12 +38,11 @@ use windows::Win32::System::Power::{
 };
 use windows::Win32::System::SystemServices::{
     GUID_CONSOLE_DISPLAY_STATE, GUID_GLOBAL_USER_PRESENCE, GUID_LIDSWITCH_STATE_CHANGE,
-    GUID_SESSION_USER_PRESENCE,
 };
 use windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_SERVICE_HANDLE;
 use windows_service::service::{
     DisplayState, LidSwitchStateChange, PowerBroadcastSetting, PowerEventParam, ServiceAccess,
-    ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceErrorControl,
+    ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept, ServiceDependency, ServiceErrorControl,
     ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
     ServiceState, ServiceStatus, ServiceType, SessionChangeReason, UserStatus,
 };
@@ -118,6 +118,20 @@ pub fn map_control(control: ServiceControl) -> (Option<ServiceEvent>, ServiceCon
 // Power setting notification registrations (RAII)
 // ---------------------------------------------------------------------------
 
+/// Power settings registered from Session 0 (see the module docs for why
+/// `GUID_SESSION_USER_PRESENCE` is absent).
+pub const POWER_SETTINGS: [(&str, &GUID); 3] = [
+    ("GUID_CONSOLE_DISPLAY_STATE", &GUID_CONSOLE_DISPLAY_STATE),
+    ("GUID_LIDSWITCH_STATE_CHANGE", &GUID_LIDSWITCH_STATE_CHANGE),
+    ("GUID_GLOBAL_USER_PRESENCE", &GUID_GLOBAL_USER_PRESENCE),
+];
+
+/// Services the daemon needs running first: `Winmgmt` hosts the
+/// `root\WMI` → `MSI_ACPI` provider every EC access goes through.
+pub fn service_dependencies() -> Vec<ServiceDependency> {
+    vec![ServiceDependency::Service(OsString::from("Winmgmt"))]
+}
+
 /// Registered power-setting notifications; unregistered on drop.
 pub struct PowerNotifications(Vec<(&'static str, HPOWERNOTIFY)>);
 
@@ -126,14 +140,8 @@ impl PowerNotifications {
     /// Individual failures are logged and skipped.
     pub fn register(status: &ServiceStatusHandle) -> Self {
         let recipient = HANDLE(status.as_raw_handle());
-        let guids: [(&'static str, &GUID); 4] = [
-            ("GUID_CONSOLE_DISPLAY_STATE", &GUID_CONSOLE_DISPLAY_STATE),
-            ("GUID_LIDSWITCH_STATE_CHANGE", &GUID_LIDSWITCH_STATE_CHANGE),
-            ("GUID_SESSION_USER_PRESENCE", &GUID_SESSION_USER_PRESENCE),
-            ("GUID_GLOBAL_USER_PRESENCE", &GUID_GLOBAL_USER_PRESENCE),
-        ];
         let mut regs = Vec::new();
-        for (name, guid) in guids {
+        for (name, guid) in POWER_SETTINGS {
             // SAFETY: valid service status handle and GUID pointer.
             match unsafe { RegisterPowerSettingNotification(recipient, guid, DEVICE_NOTIFY_SERVICE_HANDLE) } {
                 Ok(h) => {
@@ -300,7 +308,7 @@ pub fn install() -> windows_service::Result<()> {
         error_control: ServiceErrorControl::Normal,
         executable_path: exe.clone(),
         launch_arguments: vec![],
-        dependencies: vec![],
+        dependencies: service_dependencies(),
         account_name: None, // LocalSystem
         account_password: None,
     };
@@ -384,6 +392,19 @@ mod tests {
             Some(ServiceEvent::Presence(PresenceEvent::UserPresent(false)))
         );
         assert_eq!(p(PowerEventParam::Suspend), None);
+    }
+
+    #[test]
+    fn depends_on_wmi_and_skips_session_presence() {
+        assert_eq!(
+            service_dependencies(),
+            vec![ServiceDependency::Service(OsString::from("Winmgmt"))]
+        );
+        let names: Vec<&str> = POWER_SETTINGS.iter().map(|(n, _)| *n).collect();
+        assert!(!names.contains(&"GUID_SESSION_USER_PRESENCE"));
+        assert!(names.contains(&"GUID_GLOBAL_USER_PRESENCE"));
+        assert!(names.contains(&"GUID_CONSOLE_DISPLAY_STATE"));
+        assert!(names.contains(&"GUID_LIDSWITCH_STATE_CHANGE"));
     }
 
     #[test]
