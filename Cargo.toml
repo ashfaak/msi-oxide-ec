@@ -9,16 +9,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/Ashfaak/msi-oxide-ec"
+repository = "https://github.com/ashfaak/msi-oxide-ec"
 rust-version = "1.82"
 
 [workspace.dependencies]
-msi-ec-protocol = { path = "crates/msi-ec-protocol", version = "0.1.0" }
-msi-ec-core = { path = "crates/msi-ec-core", version = "0.1.0" }
-msi-ec-daemon = { path = "crates/msi-ec-daemon", version = "0.1.0" }
+msi-ec-protocol = { path = "crates/msi-ec-protocol", version = "0.1.1" }
+msi-ec-core = { path = "crates/msi-ec-core", version = "0.1.1" }
+msi-ec-daemon = { path = "crates/msi-ec-daemon", version = "0.1.1" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

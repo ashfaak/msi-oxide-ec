@@ -49,7 +49,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $PackageId = 'Ashfaak.MsiOxideEc'
-$Repo = 'https://github.com/Ashfaak/msi-oxide-ec'
+$Repo = 'https://github.com/ashfaak/msi-oxide-ec'
 
 $Version = $Version.Trim() -replace '^v', ''
 if ($Version -notmatch '^\d+\.\d+\.\d+([-+][0-9A-Za-z.\-]+)?$') {

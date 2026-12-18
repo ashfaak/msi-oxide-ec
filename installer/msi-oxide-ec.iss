@@ -1,7 +1,7 @@
 ; Inno Setup 6 script for MSI Oxide EC (msi-oxide-ec).
 ;
 ; Build (from the repository root, after `cargo build --release --workspace`):
-;   & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=0.1.0" `
+;   & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=0.1.1" `
 ;       "/DSourceDir=..\target\release" "/DOutputDir=..\dist" installer/msi-oxide-ec.iss
 ;
 ; Relative SourceDir / OutputDir paths are resolved against this script's folder.
@@ -16,7 +16,7 @@
 ; (`msi-ec-tray.exe --quit`) and fall back to `taskkill /F`.
 
 #ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.1.1"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\target\release"
@@ -30,8 +30,8 @@ AppId={{B5E7D2A1-4F3C-4E9B-8A12-7C9D3F1E5B24}
 AppName=MSI Oxide EC
 AppVersion={#AppVersion}
 AppPublisher=Ashfaak
-AppPublisherURL=https://github.com/Ashfaak/msi-oxide-ec
-AppSupportURL=https://github.com/Ashfaak/msi-oxide-ec/issues
+AppPublisherURL=https://github.com/ashfaak/msi-oxide-ec
+AppSupportURL=https://github.com/ashfaak/msi-oxide-ec/issues
 DefaultDirName={autopf}\msi-oxide-ec
 DefaultGroupName=MSI Oxide EC
 ArchitecturesAllowed=x64compatible

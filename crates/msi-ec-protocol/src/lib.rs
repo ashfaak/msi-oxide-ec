@@ -1775,7 +1775,7 @@ mod tests {
     #[test]
     fn constants() {
         assert_eq!(PIPE_NAME, r"\\.\pipe\msi-oxide-ec");
-        assert_eq!(PROTOCOL_VERSION, "0.1.0");
+        assert_eq!(PROTOCOL_VERSION, "0.1.1");
         match Response::pong() {
             Response::Pong {
                 version,

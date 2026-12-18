@@ -125,6 +125,11 @@ pub struct DaemonConfig {
     /// emergency.
     #[serde(default = "default_quiet_max_blend_t")]
     pub quiet_max_blend_t: f32,
+    /// `Quiet` budget: under high thermal pressure (`>= 0.75`) or a sustained
+    /// emergency, cut Shift to `MaxBattery` (~10-15 W package limit) instead
+    /// of stopping at `Silent`, before fans ramp or Cooler Boost engages.
+    #[serde(default = "default_true")]
+    pub quiet_allow_max_battery: bool,
     /// Soft fan RPM ceiling for the `Balanced` budget.
     pub balanced_max_rpm: u16,
     /// Seconds CPU load must stay below `low_load_cpu_pct` before an
@@ -262,6 +267,10 @@ fn default_quiet_max_blend_t() -> f32 {
     0.25
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_gpu_emergency_temp_c() -> u8 {
     84
 }
@@ -314,6 +323,7 @@ impl Default for DaemonConfig {
             idle_clean_window_secs: 600.0,
             quiet_max_rpm: 2800,
             quiet_max_blend_t: default_quiet_max_blend_t(),
+            quiet_allow_max_battery: default_true(),
             balanced_max_rpm: 4200,
             until_idle_settle_secs: 15.0,
 
@@ -905,6 +915,21 @@ mod tests {
         let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
         assert_eq!(old.emergency_sustain_secs, 6.0);
         assert_eq!(old.quiet_max_blend_t, 0.25);
+    }
+
+    #[test]
+    fn quiet_allow_max_battery_defaults_true_and_parses() {
+        assert!(DaemonConfig::default().quiet_allow_max_battery);
+        // Older files without the key get the default (`true`).
+        let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
+        assert!(old.quiet_allow_max_battery);
+        let off = DaemonConfig::from_toml_str("quiet_allow_max_battery = false\n").unwrap();
+        assert!(!off.quiet_allow_max_battery);
+        off.validate(&board()).unwrap();
+        assert_eq!(
+            DaemonConfig::from_toml_str(&off.to_toml_string().unwrap()).unwrap(),
+            off
+        );
     }
 
     #[test]

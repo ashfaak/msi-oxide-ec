@@ -15,7 +15,7 @@ body:
 
         *(Offline fallback: if the `msi-oxide-ec` service is stopped, you can run `msi-ec-daemon.exe probe --out-toml my-board.toml --out-md report.md` from an elevated prompt instead.)*
 
-        See [docs/onboarding.md](https://github.com/Ashfaak/msi-oxide-ec/blob/main/docs/onboarding.md) for details.
+        See [docs/onboarding.md](https://github.com/ashfaak/msi-oxide-ec/blob/main/docs/onboarding.md) for details.
 
         **Privacy redaction:** `msi-ec onboard` automatically redacts `%USERPROFILE%`, usernames, host/domain names, `OneDrive - <Org>` folder segments, and Windows SIDs before writing the Desktop bundle—please still give it a quick look before posting.
 

@@ -30,6 +30,9 @@ const COOLER_BOOST_RELEASE_C: u8 = 6;
 const QUIET_CAP_BALANCED_P: f32 = 0.2;
 /// ... and at `Silent`.
 const QUIET_CAP_SILENT_P: f32 = 0.4;
+/// ... and at `MaxBattery` (~10-15 W package limit) when
+/// `quiet_allow_max_battery` is set — before fans ramp or Cooler Boost.
+const QUIET_CAP_MAX_BATTERY_P: f32 = 0.75;
 /// `Quiet`: `blend_t` stays at 0 until pressure exceeds this (then capped
 /// at `quiet_max_blend_t` below a sustained emergency).
 const QUIET_BLEND_START_P: f32 = 0.65;
@@ -611,7 +614,13 @@ impl AutoModeEngine {
             };
             match budget {
                 NoiseBudget::Quiet => {
-                    if pressure >= QUIET_CAP_SILENT_P {
+                    if cfg.quiet_allow_max_battery && pressure >= QUIET_CAP_MAX_BATTERY_P {
+                        cap(
+                            &mut t,
+                            ShiftMode::MaxBattery,
+                            "quiet: high heat — shift cut to max battery",
+                        );
+                    } else if pressure >= QUIET_CAP_SILENT_P {
                         cap(&mut t, ShiftMode::Silent, "quiet: shift cut to silent");
                     } else if pressure >= QUIET_CAP_BALANCED_P {
                         cap(&mut t, ShiftMode::Balanced, "quiet: shift cut to balanced");
@@ -637,7 +646,9 @@ impl AutoModeEngine {
                 NoiseBudget::Uncapped => {}
             }
             if emergency {
-                let c = if budget == NoiseBudget::Uncapped {
+                let c = if budget == NoiseBudget::Quiet && cfg.quiet_allow_max_battery {
+                    ShiftMode::MaxBattery
+                } else if budget == NoiseBudget::Uncapped {
                     ShiftMode::Balanced
                 } else {
                     ShiftMode::Silent
@@ -2084,6 +2095,73 @@ mod tests {
         );
         assert!(d.emergency);
         assert_eq!(d.blend_t, 1.0);
+    }
+
+    #[test]
+    fn quiet_drops_to_max_battery_under_high_heat_before_emergency() {
+        // Default floor 54 °C / ceiling 84 °C: 66 °C ≈ p 0.4, 77 °C ≈ p 0.77.
+        let moderate = |temp: u8| SystemSignals {
+            cpu_temp_c: temp,
+            cpu_util_pct: 40.0,
+            ..sig()
+        };
+        assert!(DaemonConfig::default().quiet_allow_max_battery);
+        for (temp, want) in [
+            (60u8, ShiftMode::Balanced),
+            (70, ShiftMode::Silent),
+            (78, ShiftMode::MaxBattery),
+            (85, ShiftMode::MaxBattery),
+        ] {
+            let mut e = budget(NoiseBudget::Quiet);
+            let d = e.tick(0.0, &moderate(temp));
+            assert_eq!(d.shift_mode, want, "{temp}°C");
+            assert!(!d.emergency && !d.cooler_boost, "{temp}°C");
+            if want == ShiftMode::MaxBattery {
+                assert!(d.reason.contains("max battery"), "{}", d.reason);
+                // Fans stay inside Quiet's ceiling: Shift is cut first.
+                assert!(d.blend_t <= 0.25 + 1e-6, "{}", d.blend_t);
+            }
+        }
+        // A sustained emergency keeps Shift at MaxBattery.
+        let mut e = budget(NoiseBudget::Quiet);
+        let hot = moderate(92);
+        assert!(!e.tick(0.0, &hot).emergency);
+        let d = e.tick(7.0, &hot);
+        assert!(d.emergency);
+        assert_eq!(d.shift_mode, ShiftMode::MaxBattery);
+    }
+
+    #[test]
+    fn quiet_max_battery_respects_config_opt_out() {
+        let quiet_no_mb = || {
+            engine_with(|c| {
+                c.default_noise_budget = NoiseBudget::Quiet;
+                c.quiet_allow_max_battery = false;
+            })
+        };
+        for temp in [78u8, 85] {
+            let mut e = quiet_no_mb();
+            let d = e.tick(
+                0.0,
+                &SystemSignals {
+                    cpu_temp_c: temp,
+                    cpu_util_pct: 40.0,
+                    ..sig()
+                },
+            );
+            assert_eq!(d.shift_mode, ShiftMode::Silent, "{temp}°C");
+            assert!(!d.reason.contains("max battery"), "{}", d.reason);
+        }
+        // Emergency falls back to Silent too.
+        let mut e = quiet_no_mb();
+        let hot = SystemSignals {
+            cpu_temp_c: 92,
+            ..sig()
+        };
+        e.tick(0.0, &hot);
+        let d = e.tick(7.0, &hot);
+        assert!(d.emergency);
+        assert_eq!(d.shift_mode, ShiftMode::Silent);
     }
 
     #[test]

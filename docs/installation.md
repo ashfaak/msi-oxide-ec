@@ -1,6 +1,6 @@
 # Installation, Upgrades & Release Verification
 
-Every tagged release on the [GitHub Releases page](https://github.com/Ashfaak/msi-oxide-ec/releases) ships three assets:
+Every tagged release on the [GitHub Releases page](https://github.com/ashfaak/msi-oxide-ec/releases) ships three assets:
 
 | Asset | Contents |
 |---|---|

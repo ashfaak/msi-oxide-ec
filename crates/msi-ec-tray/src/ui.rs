@@ -396,8 +396,8 @@ pub const WIZARD_TRIAL_SECS: u32 = 180;
 pub const TRIAL_COMMIT_MIN_ELAPSED_SECS: u64 = 15;
 /// Period-divisor RPM constant (`RPM = 478000 / raw`).
 pub const RPM_PERIOD_DIVISOR: u32 = 478_000;
-const GITHUB_REPO_URL: &str = "https://github.com/Ashfaak/msi-oxide-ec";
-const ISSUE_BASE_URL: &str = "https://github.com/Ashfaak/msi-oxide-ec/issues/new";
+const GITHUB_REPO_URL: &str = "https://github.com/ashfaak/msi-oxide-ec";
+const ISSUE_BASE_URL: &str = "https://github.com/ashfaak/msi-oxide-ec/issues/new";
 
 /// The four wizard steps, in order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -3473,6 +3473,13 @@ impl TrayApp {
                     )
                     .on_hover_text(
                         "config.toml: away_boost_enabled — permits full performance cooling when you are away, plugged in, with the lid open.",
+                    );
+                    ui.checkbox(
+                        &mut self.daemon_cfg.quiet_allow_max_battery,
+                        "Allow Battery Saver (MaxBattery) in Quiet mode",
+                    )
+                    .on_hover_text(
+                        "When CPU temperature climbs during Quiet mode, Quiet Hours, or active-mic calls, drop EC Shift to Battery Saver (~10-15 W package limit) before ramping fans or triggering Cooler Boost.",
                     );
 
                     if let Some((c_lo, c_hi)) = charge_limit_range(caps.as_ref()) {

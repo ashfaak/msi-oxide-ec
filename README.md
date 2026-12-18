@@ -55,7 +55,7 @@ See [`docs/auto-mode.md`](docs/auto-mode.md) and [`docs/ipc-protocol.md`](docs/i
 
 ## Download and install
 
-Grab the latest build from [GitHub Releases](https://github.com/Ashfaak/msi-oxide-ec/releases):
+Grab the latest build from [GitHub Releases](https://github.com/ashfaak/msi-oxide-ec/releases):
 
 - **`msi-oxide-ec-<version>-x64-setup.exe`** (recommended): registers and starts the `msi-oxide-ec` service, adds Start-menu shortcuts, and can optionally start the tray at login and add `msi-ec` to `PATH`. Upgrades in place and keeps `config.toml`.
 - **`msi-oxide-ec-v<version>-x86_64-pc-windows-msvc.zip`**: portable binaries for a manual setup.

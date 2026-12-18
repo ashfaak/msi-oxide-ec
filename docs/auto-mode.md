@@ -100,13 +100,27 @@ Effective budget = explicit override budget → active `ContextHint` budget → 
 
 | Budget | `blend_t` target | Shift escalation | RPM soft ceiling |
 |---|---|---|---|
-| `Quiet` | 0 until pressure 0.65 (~73.5 °C), then `(p − 0.65) / 0.35`, **capped at `quiet_max_blend_t` (0.25)** below a sustained emergency | **Shift is cut first:** cap `Balanced` at p ≥ 0.2, `Silent` at p ≥ 0.4. Idle maps to `Silent`. | `quiet_max_rpm` (2800) |
+| `Quiet` | 0 until pressure 0.65 (~73.5 °C), then `(p − 0.65) / 0.35`, **capped at `quiet_max_blend_t` (0.25)** below a sustained emergency | **Shift is cut first:** cap `Balanced` at p ≥ 0.2, `Silent` at p ≥ 0.4, `MaxBattery` at p ≥ 0.75 (~76.5 °C; when `quiet_allow_max_battery`, default `true`). Idle maps to `Silent`. | `quiet_max_rpm` (2800) |
 | `Balanced` (default) | 0 (**exactly `quiet_anchor`**) until pressure 0.35 (~64.5 °C), then `(p − 0.35) / 0.65 · 0.75`, capped at 0.75 | Moderate fan ramp. After `sustained_burst_secs` at p ≥ 0.75, cap `Balanced`; at p ≥ 0.9, cap `Silent`. | `balanced_max_rpm` (4200) |
 | `Uncapped` | `min(1, 1.5 · p)` | **Fans first.** HP thermal latch and sustained gate are ignored. Shift is cut (to `Balanced`) only at emergency. Cooler Boost at emergency. | none |
 
 So under the default `Balanced` budget, light and moderate use (≤ ~64 °C) runs the proven quiet
 curve unchanged, and normal heat never pushes past 75 % of the way to `max_anchor`. Only a
 sustained emergency reaches the full max anchor.
+
+**Quiet → MaxBattery escalation.** Under `Quiet` (including `Quiet` reached via a `ContextHint`
+such as Quiet Hours or an active-mic call), heat is shed by cutting the CPU power limit rather
+than by spinning fans up. With `quiet_allow_max_battery = true` (the default), once CPU pressure
+reaches **0.75** (~76.5 °C with the default 54 °C floor / 84 °C ceiling) — and on a sustained
+emergency — Shift is capped at `MaxBattery` (Battery Saver, ~10-15 W package limit), with the
+reason `quiet: high heat — shift cut to max battery`. The fan blend stays under
+`quiet_max_blend_t` until a sustained emergency, and Cooler Boost is still reserved for
+`critical_temp_c`. Set `quiet_allow_max_battery = false` to restore the previous behaviour
+(`Quiet` bottoms out at `Silent`, emergency caps at `Silent`).
+
+```toml
+quiet_allow_max_battery = true   # default; false = Quiet never goes below Silent
+```
 
 **Soft RPM clamp.** While `fan_rpm` is above the budget ceiling and `T < high_perf_temp_ceil_c`,
 the `blend_t` target is set to 0. Because of the slow down-slew (0.20/min), this nudges fan noise
@@ -134,8 +148,8 @@ those spikes from snapping `blend_t` to 1.0 and blasting the fans. While the tim
 shows `hot 92°C for Ns (emergency after 6s)`. Set `emergency_sustain_secs = 0` to restore the
 instant gate.
 
-Once engaged: `blend_t = 1.0` immediately, writes are forced, and Shift is capped (`Silent`, or
-`Balanced` under `Uncapped`). Cooler Boost turns on under `Uncapped` or Bag Guard. At
+Once engaged: `blend_t = 1.0` immediately, writes are forced, and Shift is capped (`MaxBattery` under
+`Quiet` when `quiet_allow_max_battery` is set, `Balanced` under `Uncapped`, otherwise `Silent`). Cooler Boost turns on under `Uncapped` or Bag Guard. At
 `critical_temp_c`, Cooler Boost is forced on for every budget and cannot be overridden.
 
 ### 5a. Dual-fan (CPU + dGPU) boards

@@ -13,7 +13,7 @@ use crate::client::PipeClient;
 use crate::doctor::{read_redacted_daemon_log_tail, redact_sensitive};
 use crate::{connect, emit_to, report, report_client_error, EXIT_FAILURE};
 
-const ISSUE_BASE_URL: &str = "https://github.com/Ashfaak/msi-oxide-ec/issues/new";
+const ISSUE_BASE_URL: &str = "https://github.com/ashfaak/msi-oxide-ec/issues/new";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OnboardArgs {

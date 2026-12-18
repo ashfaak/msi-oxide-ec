@@ -1,15 +1,15 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
 PackageIdentifier: Ashfaak.MsiOxideEc
-PackageVersion: 0.1.0
+PackageVersion: 0.1.1
 PackageLocale: en-US
 Publisher: Ashfaak
-PublisherUrl: https://github.com/Ashfaak
-PublisherSupportUrl: https://github.com/Ashfaak/msi-oxide-ec/issues
+PublisherUrl: https://github.com/ashfaak
+PublisherSupportUrl: https://github.com/ashfaak/msi-oxide-ec/issues
 PackageName: MSI Oxide EC
-PackageUrl: https://github.com/Ashfaak/msi-oxide-ec
+PackageUrl: https://github.com/ashfaak/msi-oxide-ec
 License: MIT OR Apache-2.0
-LicenseUrl: https://github.com/Ashfaak/msi-oxide-ec/blob/main/LICENSE-MIT
+LicenseUrl: https://github.com/ashfaak/msi-oxide-ec/blob/main/LICENSE-MIT
 ShortDescription: Driver-free fan curves, Shift modes, Cooler Boost and battery charge limits for MSI laptops.
 Description: |-
   MSI Oxide EC is a Rust Windows service, CLI (msi-ec) and system tray app that controls MSI laptop
@@ -25,11 +25,11 @@ Tags:
   - battery
   - cooler-boost
   - embedded-controller
-ReleaseNotesUrl: https://github.com/Ashfaak/msi-oxide-ec/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/ashfaak/msi-oxide-ec/releases/tag/v0.1.1
 Documentations:
   - DocumentLabel: Installation
-    DocumentUrl: https://github.com/Ashfaak/msi-oxide-ec/blob/main/docs/installation.md
+    DocumentUrl: https://github.com/ashfaak/msi-oxide-ec/blob/main/docs/installation.md
   - DocumentLabel: Onboarding & Calibration
-    DocumentUrl: https://github.com/Ashfaak/msi-oxide-ec/blob/main/docs/onboarding.md
+    DocumentUrl: https://github.com/ashfaak/msi-oxide-ec/blob/main/docs/onboarding.md
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0
