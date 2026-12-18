@@ -230,16 +230,41 @@ pub fn restore_policy_defaults_preserving_curves(cfg: &mut DaemonConfig) {
     cfg.gpu_max_anchor = gpu_max;
 }
 
-/// Appends a telemetry sample `(cpu_temp_c, fan_rpm, gpu_temp_c)` to the
-/// rolling 60-sample history buffer.
-pub fn push_telemetry_sample(
-    history: &mut VecDeque<(u8, u16, Option<u8>)>,
-    sample: (u8, u16, Option<u8>),
-) {
+/// One timestamped telemetry sample for the Dashboard sparklines.
+#[derive(Debug, Clone, Copy)]
+pub struct TelemetrySample {
+    pub cpu_temp_c: u8,
+    pub fan_rpm: u16,
+    pub gpu_temp_c: Option<u8>,
+    pub recorded_at: Instant,
+}
+
+/// Appends a [`TelemetrySample`] to the rolling 60-sample history buffer.
+pub fn push_telemetry_sample(history: &mut VecDeque<TelemetrySample>, sample: TelemetrySample) {
     while history.len() >= 60 {
         history.pop_front();
     }
     history.push_back(sample);
+}
+
+/// Formats how old a sparkline sample is relative to now (`"Now"`, `"-12s"`, `"-1m 05s"`).
+pub fn format_sample_age(age_secs: u64) -> String {
+    if age_secs == 0 {
+        "Now".to_owned()
+    } else if age_secs < 60 {
+        format!("-{age_secs}s")
+    } else {
+        format!("-{}m {:02}s", age_secs / 60, age_secs % 60)
+    }
+}
+
+/// Maps a horizontal pointer coordinate inside a sparkline rect to a sample index in `0..len`.
+pub fn sparkline_hover_index(pointer_x: f32, left: f32, width: f32, len: usize) -> Option<usize> {
+    if len < 2 || width <= 0.0 {
+        return None;
+    }
+    let frac = ((pointer_x - left) / width).clamp(0.0, 1.0);
+    Some((frac * (len - 1) as f32).round() as usize)
 }
 
 /// Formats the footer connection status line.
@@ -371,6 +396,7 @@ pub const WIZARD_TRIAL_SECS: u32 = 180;
 pub const TRIAL_COMMIT_MIN_ELAPSED_SECS: u64 = 15;
 /// Period-divisor RPM constant (`RPM = 478000 / raw`).
 pub const RPM_PERIOD_DIVISOR: u32 = 478_000;
+const GITHUB_REPO_URL: &str = "https://github.com/Ashfaak/msi-oxide-ec";
 const ISSUE_BASE_URL: &str = "https://github.com/Ashfaak/msi-oxide-ec/issues/new";
 
 /// The four wizard steps, in order.
@@ -514,25 +540,11 @@ fn format_countdown(secs: u64) -> String {
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
-#[derive(Clone)]
-pub struct TrayMenuIds {
-    pub id_open: tray_icon::menu::MenuId,
-    pub id_auto: tray_icon::menu::MenuId,
-    pub id_quiet: tray_icon::menu::MenuId,
-    pub id_balanced: tray_icon::menu::MenuId,
-    pub id_uncapped: tray_icon::menu::MenuId,
-    pub id_cooler_boost: tray_icon::menu::MenuId,
-    pub id_quit: tray_icon::menu::MenuId,
-}
-
 pub struct TrayHandles {
     pub tray_icon: tray_icon::TrayIcon,
-    pub status_item: tray_icon::menu::MenuItem,
-    pub cooler_boost_item: tray_icon::menu::MenuItem,
     pub last_tooltip: String,
     pub last_menu_status: String,
     pub last_cooler_boost_on: bool,
-    pub ids: TrayMenuIds,
     pub last_visual_state: TrayVisualState,
 }
 
@@ -635,6 +647,70 @@ pub fn win32_close_window(hwnd: Option<isize>) {
 #[cfg(not(windows))]
 pub fn win32_close_window(_hwnd: Option<isize>) {}
 
+/// Applies the embedded Win32 icon resource (ID `1`) to both `ICON_BIG` (Alt-Tab / taskbar)
+/// and `ICON_SMALL` (title bar) so Windows taskbar & Explorer show the Oxide EC icon cleanly.
+#[cfg(windows)]
+pub fn win32_apply_taskbar_icon(hwnd: Option<isize>) {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, LR_SHARED,
+        SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    };
+
+    let Some(h) = hwnd else {
+        return;
+    };
+    // SAFETY: `h` is the application's own top-level HWND; resource ID 1 is embedded by build.rs.
+    unsafe {
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return;
+        };
+        let hwnd = HWND(h as *mut _);
+        let res_id = PCWSTR(1usize as *const u16);
+
+        let big_w = GetSystemMetrics(SM_CXICON).max(32);
+        let big_h = GetSystemMetrics(SM_CYICON).max(32);
+        if let Ok(hicon_big) = LoadImageW(
+            Some(hinst.into()),
+            res_id,
+            IMAGE_ICON,
+            big_w,
+            big_h,
+            LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(hicon_big.0 as isize)),
+            );
+        }
+
+        let sm_w = GetSystemMetrics(SM_CXSMICON).max(16);
+        let sm_h = GetSystemMetrics(SM_CYSMICON).max(16);
+        if let Ok(hicon_sm) = LoadImageW(
+            Some(hinst.into()),
+            res_id,
+            IMAGE_ICON,
+            sm_w,
+            sm_h,
+            LR_SHARED,
+        ) {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(hicon_sm.0 as isize)),
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn win32_apply_taskbar_icon(_hwnd: Option<isize>) {}
+
 fn configure_visuals(ctx: &egui::Context, p: &ThemePalette) {
     let mut visuals = if p.is_light {
         egui::Visuals::light()
@@ -690,8 +766,9 @@ pub struct TrayApp {
     diag_lines: Vec<(bool, String)>,
     diag_running: bool,
     diag_rx: Option<mpsc::Receiver<Vec<(bool, String)>>>,
-    history: VecDeque<(u8, u16, Option<u8>)>,
+    history: VecDeque<TelemetrySample>,
     last_history_push: Option<Instant>,
+    hovered_sparkline_idx: Option<usize>,
     last_theme_check: Instant,
     cached_system_light: bool,
     charge_limit_input: u8,
@@ -738,6 +815,7 @@ impl TrayApp {
                 raw_window_handle::RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
                 _ => None,
             });
+        win32_apply_taskbar_icon(hwnd);
 
         let daemon_cfg = load_daemon_config_or_default();
         let saved_rules = {
@@ -765,6 +843,7 @@ impl TrayApp {
             diag_rx: None,
             history: VecDeque::with_capacity(60),
             last_history_push: None,
+            hovered_sparkline_idx: None,
             last_theme_check: Instant::now(),
             cached_system_light: is_light,
             charge_limit_input: 80,
@@ -1021,8 +1100,32 @@ impl TrayApp {
     ) {
         let pipe = self.shared.lock().unwrap().pipe_name.clone();
         let conn = footer_connection_text(status, standby);
-        ui.label(egui::RichText::new(conn).size(11.5).color(p.text_muted))
-            .on_hover_text(format!("IPC pipe: {pipe}"));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(conn).size(11.5).color(p.text_muted))
+                .on_hover_text(format!("IPC pipe: {pipe}"));
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let link_resp = ui
+                    .add(
+                        egui::Label::new(
+                            egui::RichText::new("GitHub ↗")
+                                .size(11.5)
+                                .color(COL_BALANCED),
+                        )
+                        .sense(egui::Sense::click()),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("Open {GITHUB_REPO_URL}"));
+                if link_resp.clicked() {
+                    let _ = crate::open_url_in_browser(GITHUB_REPO_URL);
+                }
+                ui.label(
+                    egui::RichText::new(format!("v{} •", env!("CARGO_PKG_VERSION")))
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+            });
+        });
     }
 
     fn draw_toast(&mut self, ctx: &egui::Context, p: &ThemePalette) {
@@ -1304,20 +1407,61 @@ impl TrayApp {
 
             // 1. Telemetry row: CPU & Fan on single-fan boards; CPU, GPU &
             //    Fans when the board has a second (GPU) fan.
+            let now = Instant::now();
+            let synced_hover = self
+                .hovered_sparkline_idx
+                .filter(|&idx| idx < self.history.len());
+            let mut next_hover: Option<usize> = None;
             if has_gpu_ui(caps.as_ref(), Some(&st)) {
                 let gpu_read_only = caps
                     .as_ref()
                     .is_some_and(|c| c.has_gpu_fan && !c.gpu_curve_writable);
                 ui.columns(3, |cols| {
-                    draw_cpu_card(&mut cols[0], p, &st, &self.history);
-                    draw_gpu_card(&mut cols[1], p, &st, gpu_read_only, &self.history);
-                    draw_fan_card(&mut cols[2], p, &st, true, &self.history);
+                    if let Some(i) =
+                        draw_cpu_card(&mut cols[0], p, &st, &self.history, synced_hover, now)
+                    {
+                        next_hover = Some(i);
+                    }
+                    if let Some(i) = draw_gpu_card(
+                        &mut cols[1],
+                        p,
+                        &st,
+                        gpu_read_only,
+                        &self.history,
+                        synced_hover,
+                        now,
+                    ) {
+                        next_hover = Some(i);
+                    }
+                    if let Some(i) =
+                        draw_fan_card(&mut cols[2], p, &st, true, &self.history, synced_hover, now)
+                    {
+                        next_hover = Some(i);
+                    }
                 });
             } else {
                 ui.columns(2, |cols| {
-                    draw_cpu_card(&mut cols[0], p, &st, &self.history);
-                    draw_fan_card(&mut cols[1], p, &st, false, &self.history);
+                    if let Some(i) =
+                        draw_cpu_card(&mut cols[0], p, &st, &self.history, synced_hover, now)
+                    {
+                        next_hover = Some(i);
+                    }
+                    if let Some(i) = draw_fan_card(
+                        &mut cols[1],
+                        p,
+                        &st,
+                        false,
+                        &self.history,
+                        synced_hover,
+                        now,
+                    ) {
+                        next_hover = Some(i);
+                    }
                 });
+            }
+            if next_hover != self.hovered_sparkline_idx {
+                self.hovered_sparkline_idx = next_hover;
+                ui.ctx().request_repaint();
             }
 
             ui.add_space(10.0);
@@ -3797,15 +3941,17 @@ impl eframe::App for TrayApp {
                 .last_history_push
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(900))
             {
+                let now = Instant::now();
                 push_telemetry_sample(
                     &mut self.history,
-                    (
-                        st.telemetry.cpu_temp_c,
-                        st.telemetry.fan_rpm,
-                        st.telemetry.gpu_temp_c,
-                    ),
+                    TelemetrySample {
+                        cpu_temp_c: st.telemetry.cpu_temp_c,
+                        fan_rpm: st.telemetry.fan_rpm,
+                        gpu_temp_c: st.telemetry.gpu_temp_c,
+                        recorded_at: now,
+                    },
                 );
-                self.last_history_push = Some(Instant::now());
+                self.last_history_push = Some(now);
             }
         }
 
@@ -3863,16 +4009,10 @@ pub fn sync_tray_handles(
         tray.last_tooltip = tooltip;
     }
     if tray.last_menu_status != menu_status {
-        tray.status_item.set_text(&menu_status);
         tray.last_menu_status = menu_status;
     }
     let cb_on = status.is_some_and(|st| st.telemetry.cooler_boost);
     if tray.last_cooler_boost_on != cb_on {
-        tray.cooler_boost_item.set_text(if cb_on {
-            "Cooler Boost: ON"
-        } else {
-            "Toggle Cooler Boost"
-        });
         tray.last_cooler_boost_on = cb_on;
     }
     if tray.last_visual_state != visual_state {
@@ -3962,10 +4102,25 @@ fn draw_cpu_card(
     ui: &mut egui::Ui,
     p: &ThemePalette,
     st: &StatusSnapshot,
-    history: &VecDeque<(u8, u16, Option<u8>)>,
-) {
+    history: &VecDeque<TelemetrySample>,
+    synced_hover: Option<usize>,
+    now: Instant,
+) -> Option<usize> {
+    let mut hovered_idx = None;
     card_frame(p).show(ui, |ui| {
-        ui.label(egui::RichText::new("CPU").size(11.5).color(p.text_muted));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("CPU").size(11.5).color(p.text_muted));
+            if let Some(sample) = synced_hover.and_then(|i| history.get(i)) {
+                let age = format_sample_age(now.saturating_duration_since(sample.recorded_at).as_secs());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{}°C • {age}", sample.cpu_temp_c))
+                            .size(11.0)
+                            .color(temp_color(sample.cpu_temp_c)),
+                    );
+                });
+            }
+        });
         let col = temp_color(st.telemetry.cpu_temp_c);
         ui.label(
             egui::RichText::new(format!("{}°C", st.telemetry.cpu_temp_c))
@@ -3975,8 +4130,9 @@ fn draw_cpu_card(
         let frac = (st.telemetry.cpu_temp_c as f32 / 100.0).clamp(0.0, 1.0);
         draw_thin_bar(ui, p, frac, col);
         ui.add_space(4.0);
-        let cpu_hist: Vec<f32> = history.iter().map(|(c, _, _)| *c as f32).collect();
-        draw_sparkline(ui, p, &cpu_hist, 25.0, 100.0, col);
+        let cpu_hist: Vec<Option<f32>> =
+            history.iter().map(|s| Some(s.cpu_temp_c as f32)).collect();
+        hovered_idx = draw_sparkline(ui, p, &cpu_hist, 25.0, 100.0, col, synced_hover);
         ui.add_space(4.0);
         ui.label(
             egui::RichText::new(format!(
@@ -3998,6 +4154,7 @@ fn draw_cpu_card(
             );
         }
     });
+    hovered_idx
 }
 
 /// GPU card (dual-fan boards only): dGPU temperature and GPU fan.
@@ -4006,11 +4163,27 @@ fn draw_gpu_card(
     p: &ThemePalette,
     st: &StatusSnapshot,
     read_only: bool,
-    history: &VecDeque<(u8, u16, Option<u8>)>,
-) {
+    history: &VecDeque<TelemetrySample>,
+    synced_hover: Option<usize>,
+    now: Instant,
+) -> Option<usize> {
     let t = &st.telemetry;
+    let mut hovered_idx = None;
     card_frame(p).show(ui, |ui| {
-        ui.label(egui::RichText::new("GPU").size(11.5).color(p.text_muted));
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("GPU").size(11.5).color(p.text_muted));
+            if let Some(sample) = synced_hover.and_then(|i| history.get(i)) {
+                let age =
+                    format_sample_age(now.saturating_duration_since(sample.recorded_at).as_secs());
+                let (txt, c) = match sample.gpu_temp_c {
+                    Some(g) => (format!("{g}°C • {age}"), temp_color(g)),
+                    None => (format!("— • {age}"), p.text_muted),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(txt).size(11.0).color(c));
+                });
+            }
+        });
         let temp_text = egui::RichText::new(format_gpu_temp(t.gpu_temp_c))
             .size(22.0)
             .strong();
@@ -4025,11 +4198,11 @@ fn draw_gpu_card(
             None => draw_thin_bar(ui, p, 0.0, COL_QUIET),
         }
         ui.add_space(4.0);
-        let gpu_hist: Vec<f32> = history
+        let gpu_hist: Vec<Option<f32>> = history
             .iter()
-            .filter_map(|(_, _, g)| g.map(|v| v as f32))
+            .map(|s| s.gpu_temp_c.map(|v| v as f32))
             .collect();
-        draw_sparkline(ui, p, &gpu_hist, 25.0, 100.0, col);
+        hovered_idx = draw_sparkline(ui, p, &gpu_hist, 25.0, 100.0, col, synced_hover);
         ui.add_space(4.0);
         let rpm = t
             .gpu_fan_rpm
@@ -4051,6 +4224,7 @@ fn draw_gpu_card(
             );
         }
     });
+    hovered_idx
 }
 
 /// CPU fan card. `dual` relabels it "Fans" and lists both duties.
@@ -4059,15 +4233,31 @@ fn draw_fan_card(
     p: &ThemePalette,
     st: &StatusSnapshot,
     dual: bool,
-    history: &VecDeque<(u8, u16, Option<u8>)>,
-) {
+    history: &VecDeque<TelemetrySample>,
+    synced_hover: Option<usize>,
+    now: Instant,
+) -> Option<usize> {
     let t = &st.telemetry;
+    let mut hovered_idx = None;
     card_frame(p).show(ui, |ui| {
-        ui.label(
-            egui::RichText::new(if dual { "Fans" } else { "Fan" })
-                .size(11.5)
-                .color(p.text_muted),
-        );
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(if dual { "Fans" } else { "Fan" })
+                    .size(11.5)
+                    .color(p.text_muted),
+            );
+            if let Some(sample) = synced_hover.and_then(|i| history.get(i)) {
+                let age =
+                    format_sample_age(now.saturating_duration_since(sample.recorded_at).as_secs());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{} RPM • {age}", sample.fan_rpm))
+                            .size(11.0)
+                            .color(COL_BALANCED),
+                    );
+                });
+            }
+        });
         ui.label(
             egui::RichText::new(format!("{} RPM", t.fan_rpm))
                 .size(22.0)
@@ -4076,8 +4266,8 @@ fn draw_fan_card(
         let frac = (t.fan_pct as f32 / 100.0).clamp(0.0, 1.0);
         draw_thin_bar(ui, p, frac, COL_BALANCED);
         ui.add_space(4.0);
-        let fan_hist: Vec<f32> = history.iter().map(|(_, rpm, _)| *rpm as f32).collect();
-        draw_sparkline(ui, p, &fan_hist, 0.0, 6500.0, COL_BALANCED);
+        let fan_hist: Vec<Option<f32>> = history.iter().map(|s| Some(s.fan_rpm as f32)).collect();
+        hovered_idx = draw_sparkline(ui, p, &fan_hist, 0.0, 6500.0, COL_BALANCED, synced_hover);
         ui.add_space(4.0);
         let mode_lbl = fan_mode_label(t.fan_mode);
         let footer = if dual {
@@ -4095,51 +4285,73 @@ fn draw_fan_card(
         };
         ui.label(egui::RichText::new(footer).size(11.5).color(p.text_muted));
     });
+    hovered_idx
 }
 
 fn draw_sparkline(
     ui: &mut egui::Ui,
     p: &ThemePalette,
-    samples: &[f32],
+    samples: &[Option<f32>],
     min_val: f32,
     max_val: f32,
     color: egui::Color32,
-) {
-    let desired = egui::vec2(ui.available_width().max(60.0), 34.0);
-    let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+    synced_hover: Option<usize>,
+) -> Option<usize> {
+    let desired = egui::vec2(ui.available_width().max(60.0), 38.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::hover());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 4.0, p.well);
 
-    if samples.len() < 2 {
-        return;
+    let n = samples.len();
+    if n < 2 {
+        return None;
     }
     let span = (max_val - min_val).max(1.0);
     let inner = rect.shrink2(egui::vec2(2.0, 3.0));
-    let n = samples.len();
-    let mut pts = Vec::with_capacity(n);
-    for (idx, &v) in samples.iter().enumerate() {
-        let x = inner.left() + (idx as f32 / (n - 1) as f32) * inner.width();
-        let y_norm = ((v - min_val) / span).clamp(0.0, 1.0);
-        let y = inner.bottom() - y_norm * inner.height();
-        pts.push(egui::pos2(x, y));
+    let mut pts: Vec<Option<egui::Pos2>> = Vec::with_capacity(n);
+    for (idx, &opt) in samples.iter().enumerate() {
+        let pos = opt.map(|v| {
+            let x = inner.left() + (idx as f32 / (n - 1) as f32) * inner.width();
+            let y_norm = ((v - min_val) / span).clamp(0.0, 1.0);
+            let y = inner.bottom() - y_norm * inner.height();
+            egui::pos2(x, y)
+        });
+        pts.push(pos);
     }
 
     let fill_col = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 36);
     for w in pts.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let quad = vec![
-            a,
-            b,
-            egui::pos2(b.x, inner.bottom()),
-            egui::pos2(a.x, inner.bottom()),
-        ];
-        painter.add(egui::Shape::convex_polygon(
-            quad,
-            fill_col,
-            egui::Stroke::NONE,
-        ));
+        if let (Some(a), Some(b)) = (w[0], w[1]) {
+            let quad = vec![
+                a,
+                b,
+                egui::pos2(b.x, inner.bottom()),
+                egui::pos2(a.x, inner.bottom()),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                quad,
+                fill_col,
+                egui::Stroke::NONE,
+            ));
+            painter.line_segment([a, b], egui::Stroke::new(1.5_f32, color));
+        }
     }
-    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5_f32, color)));
+
+    let hovered_this = resp
+        .hover_pos()
+        .and_then(|pos| sparkline_hover_index(pos.x, inner.left(), inner.width(), n));
+    if let Some(idx) = hovered_this.or(synced_hover).filter(|&i| i < n) {
+        let x = inner.left() + (idx as f32 / (n - 1) as f32) * inner.width();
+        painter.line_segment(
+            [egui::pos2(x, inner.top()), egui::pos2(x, inner.bottom())],
+            egui::Stroke::new(1.0_f32, p.text_muted),
+        );
+        if let Some(pt) = pts[idx] {
+            painter.circle_filled(pt, 3.5, color);
+            painter.circle_stroke(pt, 3.5, egui::Stroke::new(1.2_f32, p.card));
+        }
+    }
+    hovered_this
 }
 
 fn draw_battery_charge_bar(
@@ -4958,13 +5170,34 @@ mod tests {
     #[test]
     fn sparkline_history_caps_at_60_samples() {
         let mut hist = VecDeque::new();
+        let now = Instant::now();
         for i in 0..75u16 {
-            push_telemetry_sample(&mut hist, (40 + (i % 40) as u8, 1500 + i * 10, Some(50)));
+            push_telemetry_sample(
+                &mut hist,
+                TelemetrySample {
+                    cpu_temp_c: 40 + (i % 40) as u8,
+                    fan_rpm: 1500 + i * 10,
+                    gpu_temp_c: Some(50),
+                    recorded_at: now,
+                },
+            );
         }
         assert_eq!(hist.len(), 60);
         // Oldest 15 samples (0..15) should be evicted; first remaining is i=15.
-        assert_eq!(hist.front().unwrap().1, 1500 + 15 * 10);
-        assert_eq!(hist.back().unwrap().1, 1500 + 74 * 10);
+        assert_eq!(hist.front().unwrap().fan_rpm, 1500 + 15 * 10);
+        assert_eq!(hist.back().unwrap().fan_rpm, 1500 + 74 * 10);
+    }
+
+    #[test]
+    fn sample_age_and_hover_index_helpers() {
+        assert_eq!(format_sample_age(0), "Now");
+        assert_eq!(format_sample_age(14), "-14s");
+        assert_eq!(format_sample_age(65), "-1m 05s");
+
+        assert_eq!(sparkline_hover_index(10.0, 0.0, 100.0, 1), None);
+        assert_eq!(sparkline_hover_index(0.0, 0.0, 100.0, 11), Some(0));
+        assert_eq!(sparkline_hover_index(50.0, 0.0, 100.0, 11), Some(5));
+        assert_eq!(sparkline_hover_index(100.0, 0.0, 100.0, 11), Some(10));
     }
 
     #[test]

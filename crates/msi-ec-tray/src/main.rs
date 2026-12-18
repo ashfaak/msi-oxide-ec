@@ -17,12 +17,11 @@ use std::time::{Duration, Instant};
 
 use clap::Parser;
 use msi_ec_protocol::{BoardCapabilities, NoiseBudget, Request, Response, PIPE_NAME};
-use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
 
 use crate::icon::{build_tray_icon, TrayVisualState};
 use crate::rules::{evaluate_rules, TrayRulesConfig};
-use crate::ui::{SharedState, TrayApp, TrayHandles, TrayMenuIds};
+use crate::ui::{SharedState, TrayApp, TrayHandles};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,6 +56,10 @@ struct Cli {
     /// Internal: run only the on-demand egui dashboard window (spawned by the tray host).
     #[arg(long, hide = true)]
     dashboard_window: bool,
+
+    /// Internal: anchor the dashboard window relative to the tray pointer.
+    #[arg(long, hide = true)]
+    from_tray: bool,
 }
 
 #[cfg(windows)]
@@ -167,6 +170,8 @@ fn fetch_daemon_info(pipe: &str) -> Option<(u32, Option<BoardCapabilities>)> {
 const WM_APP_SYNC_TRAY: u32 = 0x8000 + 1; // WM_APP + 1
 #[cfg(windows)]
 const WM_APP_OPEN_DASHBOARD: u32 = 0x8000 + 2; // WM_APP + 2
+#[cfg(windows)]
+const WM_APP_SHOW_MENU: u32 = 0x8000 + 3; // WM_APP + 3
 
 #[cfg(windows)]
 fn post_thread_msg(tid: u32, msg: u32) {
@@ -544,145 +549,300 @@ fn execute_tray_action(shared: &Arc<Mutex<SharedState>>, req: Request, label: &s
     }
 }
 
+/// Computes the initial logical dashboard size `(width, height)`, clamped to fit the work area.
+pub fn compute_dashboard_size(work_w_logical: f32, work_h_logical: f32) -> (f32, f32) {
+    let w = (work_w_logical - 32.0).clamp(700.0, 820.0);
+    let h = (work_h_logical - 48.0).clamp(560.0, 740.0);
+    (w, h)
+}
+
+/// Computes the physical top-left `(x, y)` for the dashboard window when opened from the tray.
+/// `mon` and `work` are `(left, top, right, bottom)` in physical pixels.
+pub fn compute_dashboard_anchor_pos(
+    cursor_x: i32,
+    cursor_y: i32,
+    mon: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+    win_w_px: i32,
+    win_h_px: i32,
+) -> (i32, i32) {
+    let x = (cursor_x - win_w_px / 2).clamp(work.0 + 8, (work.2 - win_w_px - 8).max(work.0 + 8));
+    let mon_mid_y = (mon.1 + mon.3) / 2;
+    let y = if cursor_y < mon_mid_y {
+        // Top taskbar: open cleanly below the taskbar/pointer.
+        work.1 + 8
+    } else {
+        // Bottom taskbar: open cleanly above the taskbar.
+        (work.3 - win_h_px - 8).max(work.1 + 8)
+    };
+    (x, y)
+}
+
+/// Computes `(x, y, align_top, align_right)` for `TrackPopupMenuEx` so the tray menu opens
+/// directly below the pointer on a top taskbar and directly above on a bottom taskbar.
+pub fn compute_tray_menu_anchor(
+    cursor_x: i32,
+    cursor_y: i32,
+    mon: (i32, i32, i32, i32),
+    work: (i32, i32, i32, i32),
+) -> (i32, i32, bool, bool) {
+    let x = cursor_x.clamp(work.0, work.2);
+    let align_right = (work.2 - cursor_x) < 220;
+    let mon_mid_y = (mon.1 + mon.3) / 2;
+    if cursor_y < mon_mid_y {
+        (x, (cursor_y + 4).max(work.1), true, align_right)
+    } else {
+        (x, (cursor_y - 4).min(work.3), false, align_right)
+    }
+}
+
 #[cfg(windows)]
-fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds, ui_tid: u32) {
+#[allow(clippy::type_complexity)]
+fn win32_cursor_and_monitor() -> Option<(i32, i32, (i32, i32, i32, i32), (i32, i32, i32, i32), f32)>
+{
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    // SAFETY: standard Win32 cursor and monitor queries.
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            return None;
+        }
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let scale = if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_ok()
+            && dpi_x > 0
+        {
+            dpi_x as f32 / 96.0
+        } else {
+            1.0
+        };
+        let mon = (
+            mi.rcMonitor.left,
+            mi.rcMonitor.top,
+            mi.rcMonitor.right,
+            mi.rcMonitor.bottom,
+        );
+        let work = (
+            mi.rcWork.left,
+            mi.rcWork.top,
+            mi.rcWork.right,
+            mi.rcWork.bottom,
+        );
+        Some((pt.x, pt.y, mon, work, scale))
+    }
+}
+
+#[cfg(windows)]
+fn spawn_tray_event_threads(ui_tid: u32) {
     std::thread::spawn(move || {
         for ev in tray_icon::TrayIconEvent::receiver().iter() {
-            if matches!(
-                ev,
-                tray_icon::TrayIconEvent::DoubleClick { .. }
-                    | tray_icon::TrayIconEvent::Click {
-                        button: tray_icon::MouseButton::Left,
-                        button_state: tray_icon::MouseButtonState::Up,
-                        ..
-                    }
-            ) {
-                post_thread_msg(ui_tid, WM_APP_OPEN_DASHBOARD);
-            }
-        }
-    });
-
-    std::thread::spawn(move || {
-        for ev in tray_icon::menu::MenuEvent::receiver().iter() {
-            if ev.id == ids.id_open {
-                post_thread_msg(ui_tid, WM_APP_OPEN_DASHBOARD);
-            } else if ev.id == ids.id_auto {
-                execute_tray_action(&shared, Request::SetAutoMode, "Auto Mode");
-                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
-            } else if ev.id == ids.id_quiet {
-                execute_tray_action(
-                    &shared,
-                    Request::SetNoiseBudget {
-                        budget: NoiseBudget::Quiet,
-                        duration: None,
-                    },
-                    "Profile Quiet",
-                );
-                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
-            } else if ev.id == ids.id_balanced {
-                execute_tray_action(
-                    &shared,
-                    Request::SetNoiseBudget {
-                        budget: NoiseBudget::Balanced,
-                        duration: None,
-                    },
-                    "Profile Balanced",
-                );
-                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
-            } else if ev.id == ids.id_uncapped {
-                execute_tray_action(
-                    &shared,
-                    Request::SetNoiseBudget {
-                        budget: NoiseBudget::Uncapped,
-                        duration: None,
-                    },
-                    "Profile Uncapped",
-                );
-                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
-            } else if ev.id == ids.id_cooler_boost {
-                let current_cb = shared
-                    .lock()
-                    .unwrap()
-                    .latest_status
-                    .as_ref()
-                    .map(|s| s.telemetry.cooler_boost)
-                    .unwrap_or(false);
-                execute_tray_action(
-                    &shared,
-                    Request::SetCoolerBoost {
-                        enabled: !current_cb,
-                        duration: None,
-                    },
-                    "Toggle Cooler Boost",
-                );
-                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
-            } else if ev.id == ids.id_quit {
-                shared.lock().unwrap().quitting = true;
-                let _ = single_instance::request_dashboard_quit();
-                post_thread_msg(ui_tid, 0x0012); // WM_QUIT
-                break;
+            match ev {
+                tray_icon::TrayIconEvent::DoubleClick {
+                    button: tray_icon::MouseButton::Left,
+                    ..
+                }
+                | tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Left,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } => {
+                    post_thread_msg(ui_tid, WM_APP_OPEN_DASHBOARD);
+                }
+                tray_icon::TrayIconEvent::Click {
+                    button: tray_icon::MouseButton::Right,
+                    button_state: tray_icon::MouseButtonState::Up,
+                    ..
+                } => {
+                    post_thread_msg(ui_tid, WM_APP_SHOW_MENU);
+                }
+                _ => {}
             }
         }
     });
 }
 
 fn build_tray_handles() -> Result<TrayHandles, String> {
-    let menu = Menu::new();
-    let status_item = MenuItem::new("Oxide EC: connecting...", false, None);
-    let open = MenuItem::new("Open Dashboard", true, None);
-    let auto = MenuItem::new("Resume Auto", true, None);
-    let quiet = MenuItem::new("Profile: Quiet", true, None);
-    let balanced = MenuItem::new("Profile: Balanced", true, None);
-    let uncapped = MenuItem::new("Profile: Uncapped", true, None);
-    let cb = MenuItem::new("Toggle Cooler Boost", true, None);
-    let quit = MenuItem::new("Quit", true, None);
-
-    menu.append(&status_item).map_err(|e| e.to_string())?;
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|e| e.to_string())?;
-    menu.append(&open).map_err(|e| e.to_string())?;
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|e| e.to_string())?;
-    menu.append(&auto).map_err(|e| e.to_string())?;
-    menu.append(&quiet).map_err(|e| e.to_string())?;
-    menu.append(&balanced).map_err(|e| e.to_string())?;
-    menu.append(&uncapped).map_err(|e| e.to_string())?;
-    menu.append(&cb).map_err(|e| e.to_string())?;
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|e| e.to_string())?;
-    menu.append(&quit).map_err(|e| e.to_string())?;
-
     let icon = build_tray_icon(TrayVisualState::Disconnected)?;
     let tray_icon = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .with_tooltip("Oxide EC: connecting...")
         .with_icon(icon)
         .build()
         .map_err(|e| format!("failed to create tray icon: {e}"))?;
 
-    let id_cooler_boost = cb.id().clone();
     Ok(TrayHandles {
         tray_icon,
-        status_item,
-        cooler_boost_item: cb,
         last_tooltip: "Oxide EC: connecting...".to_owned(),
         last_menu_status: "Oxide EC: connecting...".to_owned(),
         last_cooler_boost_on: false,
-        ids: TrayMenuIds {
-            id_open: open.id().clone(),
-            id_auto: auto.id().clone(),
-            id_quiet: quiet.id().clone(),
-            id_balanced: balanced.id().clone(),
-            id_uncapped: uncapped.id().clone(),
-            id_cooler_boost,
-            id_quit: quit.id().clone(),
-        },
         last_visual_state: TrayVisualState::Disconnected,
     })
 }
 
 #[cfg(windows)]
-fn open_or_focus_dashboard(pipe: &str) {
+const MENU_CMD_OPEN: u32 = 1;
+#[cfg(windows)]
+const MENU_CMD_AUTO: u32 = 2;
+#[cfg(windows)]
+const MENU_CMD_QUIET: u32 = 3;
+#[cfg(windows)]
+const MENU_CMD_BALANCED: u32 = 4;
+#[cfg(windows)]
+const MENU_CMD_UNCAPPED: u32 = 5;
+#[cfg(windows)]
+const MENU_CMD_COOLER_BOOST: u32 = 6;
+#[cfg(windows)]
+const MENU_CMD_QUIT: u32 = 7;
+
+#[cfg(windows)]
+unsafe extern "system" fn menu_host_wnd_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    // SAFETY: forwards messages for the hidden tray menu owner window to DefWindowProcW.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+#[cfg(windows)]
+fn create_menu_host_window() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, RegisterClassW, WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+    };
+
+    // SAFETY: Registers a minimal hidden top-level owner window on the tray UI thread.
+    unsafe {
+        let hinst = GetModuleHandleW(None).ok()?;
+        let class_name = w!("OxideEcTrayMenuHost");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(menu_host_wnd_proc),
+            hInstance: hinst.into(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            class_name,
+            w!("OxideEcTrayMenuHost"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        )
+        .ok()
+    }
+}
+
+#[cfg(windows)]
+fn show_native_tray_menu(
+    menu_hwnd: windows::Win32::Foundation::HWND,
+    tray: &TrayHandles,
+) -> Option<u32> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, DestroyMenu, PostMessageW, SetForegroundWindow,
+        TrackPopupMenuEx, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_BOTTOMALIGN, TPM_LEFTALIGN,
+        TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_RIGHTBUTTON, TPM_TOPALIGN, WM_NULL,
+    };
+
+    let (x, y, align_top, align_right) = match win32_cursor_and_monitor() {
+        Some((cx, cy, mon, work, _)) => compute_tray_menu_anchor(cx, cy, mon, work),
+        None => (0, 0, true, false),
+    };
+
+    // SAFETY: `menu_hwnd` is a valid hidden top-level window on the current thread.
+    unsafe {
+        let Ok(hmenu) = CreatePopupMenu() else {
+            return None;
+        };
+
+        let status_w = HSTRING::from(tray.last_menu_status.as_str());
+        let _ = AppendMenuW(hmenu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_w.as_ptr()));
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let open_w = HSTRING::from("Open Dashboard");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_CMD_OPEN as usize,
+            PCWSTR(open_w.as_ptr()),
+        );
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let cb_label = if tray.last_cooler_boost_on {
+            "Cooler Boost: ON"
+        } else {
+            "Toggle Cooler Boost"
+        };
+        for (id, label) in [
+            (MENU_CMD_AUTO, "Resume Auto"),
+            (MENU_CMD_QUIET, "Profile: Quiet"),
+            (MENU_CMD_BALANCED, "Profile: Balanced"),
+            (MENU_CMD_UNCAPPED, "Profile: Uncapped"),
+            (MENU_CMD_COOLER_BOOST, cb_label),
+        ] {
+            let label_w = HSTRING::from(label);
+            let _ = AppendMenuW(hmenu, MF_STRING, id as usize, PCWSTR(label_w.as_ptr()));
+        }
+        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+        let quit_w = HSTRING::from("Quit");
+        let _ = AppendMenuW(
+            hmenu,
+            MF_STRING,
+            MENU_CMD_QUIT as usize,
+            PCWSTR(quit_w.as_ptr()),
+        );
+
+        let _ = SetForegroundWindow(menu_hwnd);
+        let mut flags = TPM_RETURNCMD | TPM_RIGHTBUTTON;
+        flags |= if align_top {
+            TPM_TOPALIGN
+        } else {
+            TPM_BOTTOMALIGN
+        };
+        flags |= if align_right {
+            TPM_RIGHTALIGN
+        } else {
+            TPM_LEFTALIGN
+        };
+        let cmd = TrackPopupMenuEx(hmenu, flags.0, x, y, menu_hwnd, None);
+        let _ = PostMessageW(Some(menu_hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+        let _ = DestroyMenu(hmenu);
+
+        if cmd.as_bool() && cmd.0 > 0 {
+            Some(cmd.0 as u32)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn open_or_focus_dashboard(pipe: &str, from_tray: bool) {
     if single_instance::signal_dashboard_show() {
         return;
     }
@@ -690,15 +850,17 @@ fn open_or_focus_dashboard(pipe: &str) {
         tracing::warn!("failed to resolve current_exe for dashboard launch");
         return;
     };
-    if let Err(e) = std::process::Command::new(exe)
-        .args(["--dashboard-window", "--pipe", pipe])
-        .spawn()
-    {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["--dashboard-window", "--pipe", pipe]);
+    if from_tray {
+        cmd.arg("--from-tray");
+    }
+    if let Err(e) = cmd.spawn() {
         tracing::warn!("failed to launch dashboard window: {e}");
     }
 }
 
-fn run_dashboard_window(pipe: String) -> ExitCode {
+fn run_dashboard_window(pipe: String, from_tray: bool) -> ExitCode {
     let mut instance = match single_instance::acquire_dashboard(true) {
         single_instance::InstanceGuard::Primary(g) => g,
         single_instance::InstanceGuard::Secondary => return ExitCode::SUCCESS,
@@ -735,12 +897,46 @@ fn run_dashboard_window(pipe: String) -> ExitCode {
     );
     spawn_dashboard_poller(Arc::clone(&shared));
 
+    #[cfg(windows)]
+    let (win_w, win_h, win_pos) = match win32_cursor_and_monitor() {
+        Some((cx, cy, mon, work, scale)) => {
+            let work_w_log = (work.2 - work.0) as f32 / scale;
+            let work_h_log = (work.3 - work.1) as f32 / scale;
+            let (w, h) = compute_dashboard_size(work_w_log, work_h_log);
+            let pos = if from_tray {
+                let (px, py) = compute_dashboard_anchor_pos(
+                    cx,
+                    cy,
+                    mon,
+                    work,
+                    (w * scale).round() as i32,
+                    (h * scale).round() as i32,
+                );
+                Some([px as f32 / scale, py as f32 / scale])
+            } else {
+                None
+            };
+            (w, h, pos)
+        }
+        None => (820.0, 740.0, None),
+    };
+    #[cfg(not(windows))]
+    let (win_w, win_h, win_pos): (f32, f32, Option<[f32; 2]>) = {
+        let _ = from_tray;
+        (820.0, 740.0, None)
+    };
+
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("Oxide EC")
+        .with_icon(Arc::new(icon::build_window_icon()))
+        .with_inner_size([win_w, win_h])
+        .with_min_inner_size([700.0, 520.0]);
+    if let Some(pos) = win_pos {
+        viewport = viewport.with_position(pos);
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Oxide EC")
-            .with_icon(Arc::new(icon::build_window_icon()))
-            .with_inner_size([800.0, 620.0])
-            .with_min_inner_size([700.0, 520.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -763,7 +959,8 @@ fn run_dashboard_window(pipe: String) -> ExitCode {
 fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
+        DestroyWindow, DispatchMessageW, GetMessageW, PeekMessageW, TranslateMessage, MSG,
+        PM_NOREMOVE, WM_QUIT,
     };
 
     let mut instance = match single_instance::acquire(!start_minimized) {
@@ -784,12 +981,13 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
         Err(e) => {
             tracing::warn!("tray icon unavailable ({e}); falling back to dashboard window");
             instance.signal_exit();
-            return run_dashboard_window(pipe);
+            return run_dashboard_window(pipe, false);
         }
     };
+    let menu_hwnd = create_menu_host_window();
 
     let shared = Arc::new(Mutex::new(SharedState::new(pipe.clone())));
-    spawn_tray_event_threads(Arc::clone(&shared), tray.ids.clone(), ui_tid);
+    spawn_tray_event_threads(ui_tid);
     spawn_tray_host_poller(Arc::clone(&shared), ui_tid);
 
     let shared_quit = Arc::clone(&shared);
@@ -805,7 +1003,7 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
     );
 
     if !start_minimized {
-        open_or_focus_dashboard(&pipe);
+        open_or_focus_dashboard(&pipe, false);
     }
 
     // SAFETY: standard blocking Win32 message pump on the tray owner thread.
@@ -821,7 +1019,80 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
             };
             ui::sync_tray_handles(&mut tray, status.as_ref(), standby.as_ref(), vs);
         } else if msg.message == WM_APP_OPEN_DASHBOARD {
-            open_or_focus_dashboard(&pipe);
+            open_or_focus_dashboard(&pipe, true);
+        } else if msg.message == WM_APP_SHOW_MENU {
+            if let Some(hwnd) = menu_hwnd {
+                if let Some(cmd) = show_native_tray_menu(hwnd, &tray) {
+                    match cmd {
+                        MENU_CMD_OPEN => open_or_focus_dashboard(&pipe, true),
+                        MENU_CMD_QUIT => {
+                            shared.lock().unwrap().quitting = true;
+                            let _ = single_instance::request_dashboard_quit();
+                            post_thread_msg(ui_tid, WM_QUIT);
+                        }
+                        MENU_CMD_AUTO
+                        | MENU_CMD_QUIET
+                        | MENU_CMD_BALANCED
+                        | MENU_CMD_UNCAPPED
+                        | MENU_CMD_COOLER_BOOST => {
+                            let shared_bg = Arc::clone(&shared);
+                            std::thread::spawn(move || {
+                                match cmd {
+                                    MENU_CMD_AUTO => execute_tray_action(
+                                        &shared_bg,
+                                        Request::SetAutoMode,
+                                        "Auto Mode",
+                                    ),
+                                    MENU_CMD_QUIET => execute_tray_action(
+                                        &shared_bg,
+                                        Request::SetNoiseBudget {
+                                            budget: NoiseBudget::Quiet,
+                                            duration: None,
+                                        },
+                                        "Profile Quiet",
+                                    ),
+                                    MENU_CMD_BALANCED => execute_tray_action(
+                                        &shared_bg,
+                                        Request::SetNoiseBudget {
+                                            budget: NoiseBudget::Balanced,
+                                            duration: None,
+                                        },
+                                        "Profile Balanced",
+                                    ),
+                                    MENU_CMD_UNCAPPED => execute_tray_action(
+                                        &shared_bg,
+                                        Request::SetNoiseBudget {
+                                            budget: NoiseBudget::Uncapped,
+                                            duration: None,
+                                        },
+                                        "Profile Uncapped",
+                                    ),
+                                    MENU_CMD_COOLER_BOOST => {
+                                        let current_cb = shared_bg
+                                            .lock()
+                                            .unwrap()
+                                            .latest_status
+                                            .as_ref()
+                                            .map(|s| s.telemetry.cooler_boost)
+                                            .unwrap_or(false);
+                                        execute_tray_action(
+                                            &shared_bg,
+                                            Request::SetCoolerBoost {
+                                                enabled: !current_cb,
+                                                duration: None,
+                                            },
+                                            "Toggle Cooler Boost",
+                                        );
+                                    }
+                                    _ => {}
+                                }
+                                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
         } else {
             // SAFETY: `msg` was retrieved from `GetMessageW` on this thread.
             unsafe {
@@ -832,6 +1103,12 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
     }
 
     shared.lock().unwrap().quitting = true;
+    if let Some(hwnd) = menu_hwnd {
+        // SAFETY: `hwnd` was created on this thread via `create_menu_host_window`.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
     drop(tray);
     instance.signal_exit();
     ExitCode::SUCCESS
@@ -839,7 +1116,7 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
 
 #[cfg(not(windows))]
 fn run_tray_host(pipe: String, _start_minimized: bool) -> ExitCode {
-    run_dashboard_window(pipe)
+    run_dashboard_window(pipe, false)
 }
 
 fn main() -> ExitCode {
@@ -876,7 +1153,7 @@ fn main() -> ExitCode {
     }
 
     if cli.dashboard_window {
-        return run_dashboard_window(cli.pipe);
+        return run_dashboard_window(cli.pipe, cli.from_tray);
     }
 
     let start_minimized = cli.minimized && !cli.show;
@@ -900,6 +1177,54 @@ mod tests {
     fn cli_parses_dashboard_window() {
         let cli = Cli::try_parse_from(["msi-ec-tray", "--dashboard-window"]).unwrap();
         assert!(cli.dashboard_window);
+        assert!(!cli.from_tray);
+
+        let cli_tray =
+            Cli::try_parse_from(["msi-ec-tray", "--dashboard-window", "--from-tray"]).unwrap();
+        assert!(cli_tray.dashboard_window);
+        assert!(cli_tray.from_tray);
+    }
+
+    #[test]
+    fn dashboard_size_and_anchor_respect_top_and_bottom_taskbar() {
+        assert_eq!(compute_dashboard_size(1920.0, 1080.0), (820.0, 740.0));
+        assert_eq!(compute_dashboard_size(800.0, 600.0), (768.0, 560.0));
+
+        let mon = (0, 0, 1920, 1080);
+        // Top taskbar (48px): work starts at y=48
+        let top_work = (0, 48, 1920, 1080);
+        let (x_top, y_top) = compute_dashboard_anchor_pos(1650, 24, mon, top_work, 820, 740);
+        assert_eq!(y_top, 56);
+        assert_eq!(x_top, 1920 - 820 - 8);
+
+        // Bottom taskbar (48px): work ends at y=1032
+        let bot_work = (0, 0, 1920, 1032);
+        let (x_bot, y_bot) = compute_dashboard_anchor_pos(960, 1055, mon, bot_work, 820, 740);
+        assert_eq!(y_bot, 1032 - 740 - 8);
+        assert_eq!(x_bot, 960 - 410);
+    }
+
+    #[test]
+    fn tray_menu_anchor_flips_for_top_and_bottom_taskbars() {
+        let mon = (0, 0, 1920, 1080);
+        // Top taskbar
+        let (x, y, align_top, align_right) =
+            compute_tray_menu_anchor(1600, 22, mon, (0, 48, 1920, 1080));
+        assert_eq!((x, y), (1600, 48));
+        assert!(align_top);
+        assert!(!align_right);
+
+        // Top taskbar near right edge
+        let (_, _, align_top_r, align_right_r) =
+            compute_tray_menu_anchor(1850, 22, mon, (0, 48, 1920, 1080));
+        assert!(align_top_r);
+        assert!(align_right_r);
+
+        // Bottom taskbar
+        let (x_b, y_b, align_top_b, _) =
+            compute_tray_menu_anchor(1600, 1058, mon, (0, 0, 1920, 1032));
+        assert_eq!((x_b, y_b), (1600, 1032));
+        assert!(!align_top_b);
     }
 
     #[test]
