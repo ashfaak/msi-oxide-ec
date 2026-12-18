@@ -5,13 +5,17 @@ use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use msi_ec_core::{BoardProfile, DaemonConfig};
-use msi_ec_protocol::{PresenceState, Request, Response, StatusSnapshot, WIRE_PROTOCOL_VERSION};
+use msi_ec_protocol::{
+    error_codes, PresenceState, Request, Response, StandbyStatus, StatusSnapshot,
+    WIRE_PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::client::{connect, ClientError, DEFAULT_BUSY_TIMEOUT};
 use crate::{EXIT_FAILURE, EXIT_UNREACHABLE};
 
 pub const DAEMON_CONFIG_PATH: &str = r"C:\ProgramData\msi-oxide-ec\config.toml";
+pub const DAEMON_LOG_DIR: &str = r"C:\ProgramData\msi-oxide-ec\logs";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -45,6 +49,8 @@ pub struct DoctorReport {
     pub pipe: String,
     pub checks: Vec<DoctorCheck>,
     pub status_snapshot: Option<StatusSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby_status: Option<StandbyStatus>,
     pub probe_summary: Option<String>,
 }
 
@@ -58,38 +64,187 @@ pub fn roll_up_overall(checks: &[DoctorCheck]) -> CheckStatus {
     }
 }
 
-fn replace_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
+fn is_boundary_byte(b: u8) -> bool {
+    !(b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn replace_case_insensitive_bounded(
+    haystack: &str,
+    needle: &str,
+    replacement: &str,
+    require_boundaries: bool,
+) -> String {
     if needle.len() < 3 {
         return haystack.to_owned();
     }
     let lower_hay = haystack.to_ascii_lowercase();
     let lower_needle = needle.to_ascii_lowercase();
+    let bytes = haystack.as_bytes();
     let mut out = String::with_capacity(haystack.len());
     let mut idx = 0;
     while let Some(pos) = lower_hay[idx..].find(&lower_needle) {
         let abs = idx + pos;
-        out.push_str(&haystack[idx..abs]);
-        out.push_str(replacement);
-        idx = abs + needle.len();
+        let end = abs + needle.len();
+        let ok = if require_boundaries {
+            let left_ok = abs == 0 || is_boundary_byte(bytes[abs - 1]);
+            let right_ok = end >= bytes.len() || is_boundary_byte(bytes[end]);
+            left_ok && right_ok
+        } else {
+            true
+        };
+        if ok {
+            out.push_str(&haystack[idx..abs]);
+            out.push_str(replacement);
+            idx = end;
+        } else {
+            out.push_str(&haystack[idx..abs + 1]);
+            idx = abs + 1;
+        }
     }
     out.push_str(&haystack[idx..]);
     out
 }
 
-/// Redacts `%USERPROFILE%`, `%USERNAME%`, and `%COMPUTERNAME%` from diagnostic text.
+fn redact_onedrive_org(input: &str) -> String {
+    const PREFIX: &str = "OneDrive - ";
+    let lower = input.to_ascii_lowercase();
+    let lower_prefix = PREFIX.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while let Some(pos) = lower[idx..].find(&lower_prefix) {
+        let abs = idx + pos;
+        let org_start = abs + PREFIX.len();
+        let org_len = input[org_start..]
+            .find(['\\', '/', '"', '\'', '\r', '\n'])
+            .unwrap_or(input.len() - org_start);
+        out.push_str(&input[idx..abs]);
+        if org_len > 0 {
+            out.push_str("OneDrive - <REDACTED_ORG>");
+            idx = org_start + org_len;
+        } else {
+            out.push_str(&input[abs..org_start]);
+            idx = org_start;
+        }
+    }
+    out.push_str(&input[idx..]);
+    out
+}
+
+fn redact_windows_sids(input: &str) -> String {
+    const PREFIX: &str = "S-1-5-21-";
+    let mut out = String::with_capacity(input.len());
+    let mut idx = 0;
+    while let Some(pos) = input[idx..].find(PREFIX) {
+        let abs = idx + pos;
+        let left_ok = abs == 0 || is_boundary_byte(input.as_bytes()[abs - 1]);
+        if !left_ok {
+            out.push_str(&input[idx..abs + 1]);
+            idx = abs + 1;
+            continue;
+        }
+        let rest = &input[abs + PREFIX.len()..];
+        let mut consumed = 0usize;
+        let mut groups = 0usize;
+        let bytes = rest.as_bytes();
+        loop {
+            let start = consumed;
+            while consumed < bytes.len() && bytes[consumed].is_ascii_digit() {
+                consumed += 1;
+            }
+            if consumed == start {
+                consumed = 0;
+                break;
+            }
+            groups += 1;
+            if consumed < bytes.len()
+                && bytes[consumed] == b'-'
+                && consumed + 1 < bytes.len()
+                && bytes[consumed + 1].is_ascii_digit()
+            {
+                consumed += 1;
+                continue;
+            }
+            break;
+        }
+        if groups >= 3 && consumed > 0 {
+            out.push_str(&input[idx..abs]);
+            out.push_str("<SID>");
+            idx = abs + PREFIX.len() + consumed;
+        } else {
+            out.push_str(&input[idx..abs + PREFIX.len()]);
+            idx = abs + PREFIX.len();
+        }
+    }
+    out.push_str(&input[idx..]);
+    out
+}
+
+/// Redacts `%USERPROFILE%`, `%USERNAME%`, `%COMPUTERNAME%`, `%USERDOMAIN%`,
+/// `OneDrive - <Org>` segments, and Windows SIDs (`S-1-5-21-...`) from diagnostic text.
 pub fn redact_sensitive(input: &str) -> String {
     let mut out = input.to_owned();
     if let Ok(profile) = std::env::var("USERPROFILE") {
-        out = replace_case_insensitive(&out, &profile, "<USERPROFILE>");
+        out = replace_case_insensitive_bounded(&out, &profile, "<USERPROFILE>", false);
     }
-    for (var, placeholder) in [("USERNAME", "<USER>"), ("COMPUTERNAME", "<HOST>")] {
+    out = redact_onedrive_org(&out);
+    out = redact_windows_sids(&out);
+    for (var, placeholder) in [
+        ("USERNAME", "<USER>"),
+        ("COMPUTERNAME", "<HOST>"),
+        ("USERDOMAIN", "<DOMAIN>"),
+    ] {
         if let Ok(val) = std::env::var(var) {
-            if val.len() >= 4 && !val.eq_ignore_ascii_case("msi") {
-                out = replace_case_insensitive(&out, &val, placeholder);
+            let skip = val.len() < 4
+                || val.eq_ignore_ascii_case("msi")
+                || val.eq_ignore_ascii_case("users")
+                || val.eq_ignore_ascii_case("admin")
+                || val.eq_ignore_ascii_case("local");
+            if !skip {
+                out = replace_case_insensitive_bounded(&out, &val, placeholder, true);
             }
         }
     }
     out
+}
+
+/// Reads the newest `msi-oxide-ec.log*` file in `C:\ProgramData\msi-oxide-ec\logs`,
+/// returning its last `max_lines` lines after [`redact_sensitive`].
+pub fn read_redacted_daemon_log_tail(max_lines: usize) -> Option<String> {
+    read_redacted_log_tail_from(Path::new(DAEMON_LOG_DIR), max_lines)
+}
+
+pub(crate) fn read_redacted_log_tail_from(dir: &Path, max_lines: usize) -> Option<String> {
+    if max_lines == 0 || !dir.is_dir() {
+        return None;
+    }
+    let newest = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("msi-oxide-ec.log"))
+        })
+        .map(|e| {
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(UNIX_EPOCH);
+            (mtime, e.path())
+        })
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, p)| p)?;
+    let raw = std::fs::read(&newest).ok()?;
+    let text = String::from_utf8_lossy(&raw);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(max_lines);
+    let tail = lines[start..].join("\n");
+    if tail.trim().is_empty() {
+        None
+    } else {
+        Some(redact_sensitive(&tail))
+    }
 }
 
 pub fn render_markdown(report: &DoctorReport) -> String {
@@ -113,6 +268,13 @@ pub fn render_markdown(report: &DoctorReport) -> String {
     if let Some(summary) = &report.probe_summary {
         md.push_str("\n## Hardware Probe Summary\n\n```text\n");
         md.push_str(summary);
+        md.push_str("\n```\n");
+    }
+    if let Some(sb) = &report.standby_status {
+        md.push_str("\n## Standby Status\n\n```json\n");
+        if let Ok(pretty) = serde_json::to_string_pretty(sb) {
+            md.push_str(&pretty);
+        }
         md.push_str("\n```\n");
     }
     if let Some(st) = &report.status_snapshot {
@@ -341,6 +503,11 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
                 });
             }
         }
+        Ok(Response::Error(e)) if e.code == error_codes::STANDBY_MODE => checks.push(DoctorCheck {
+            name: "ec_verify".into(),
+            status: CheckStatus::Warn,
+            detail: "skipped in Standby Mode (no EC writes active)".into(),
+        }),
         Ok(other) => checks.push(DoctorCheck {
             name: "ec_verify".into(),
             status: CheckStatus::Fail,
@@ -384,6 +551,7 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
 
     // 5. Thermal / GetStatus
     let mut status_snapshot = None;
+    let mut standby_status = None;
     match client.call(&Request::GetStatus) {
         Ok(Response::Status(st)) => {
             let hot = st.telemetry.cpu_temp_c >= 90
@@ -413,6 +581,17 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
                 });
             }
             status_snapshot = Some(st);
+        }
+        Ok(Response::Standby(sb)) => {
+            checks.push(DoctorCheck {
+                name: "standby_mode".into(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "Standby Mode ({:?}): fw={} model={} — run `msi-ec onboard` from an elevated terminal",
+                    sb.reason, sb.firmware, sb.smbios_model
+                ),
+            });
+            standby_status = Some(sb);
         }
         Ok(other) => checks.push(DoctorCheck {
             name: "thermal_health".into(),
@@ -444,6 +623,7 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
         pipe: pipe.to_owned(),
         checks,
         status_snapshot,
+        standby_status,
         probe_summary,
     };
 
@@ -547,9 +727,24 @@ mod tests {
     }
 
     #[test]
-    fn redact_sensitive_replaces_username_case_insensitively() {
-        let out = replace_case_insensitive(r"C:\Users\Alice\Desktop\alice.txt", "Alice", "<USER>");
-        assert_eq!(out, r"C:\Users\<USER>\Desktop\<USER>.txt");
+    fn redact_sensitive_respects_word_boundaries() {
+        let out = replace_case_insensitive_bounded(
+            r"C:\Users\Alice\Desktop\alice.txt alice_dev malice",
+            "Alice",
+            "<USER>",
+            true,
+        );
+        assert_eq!(out, r"C:\Users\<USER>\Desktop\<USER>.txt alice_dev malice");
+    }
+
+    #[test]
+    fn redact_onedrive_org_and_windows_sid() {
+        let raw = r"C:\Users\Someone\OneDrive - Contoso Corp\repo SID=S-1-5-21-1234567890-987654321-111111111-1001 ok";
+        let out = redact_windows_sids(&redact_onedrive_org(raw));
+        assert_eq!(
+            out,
+            r"C:\Users\Someone\OneDrive - <REDACTED_ORG>\repo SID=<SID> ok"
+        );
     }
 
     #[test]
@@ -564,6 +759,7 @@ mod tests {
                 detail: "ok".into(),
             }],
             status_snapshot: None,
+            standby_status: None,
             probe_summary: Some("board=MS-14C4".into()),
         };
         let md = render_markdown(&rep);

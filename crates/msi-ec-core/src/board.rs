@@ -362,6 +362,11 @@ impl BoardProfile {
         Self::from_toml_str(&text)
     }
 
+    /// Serializes this profile to pretty TOML.
+    pub fn to_toml_string(&self) -> Result<String> {
+        toml::to_string_pretty(self).map_err(|e| EcError::InvalidBoard(e.to_string()))
+    }
+
     /// The embedded MS-14C4 profile.
     pub fn ms_14c4() -> Self {
         Self::from_toml_str(MS_14C4_TOML).expect("embedded MS-14C4 profile must be valid")
@@ -588,8 +593,10 @@ pub struct BoardRegistry {
     profiles: Vec<BoardProfile>,
     /// Files that failed to load: `(path, error)`. Never fatal.
     errors: Vec<(PathBuf, String)>,
-    /// Number of leading entries in `profiles` that came from files.
+    /// Number of leading entries in `profiles` that came from explicit `boards/*.toml` files.
     external: usize,
+    /// Index where fallback `boards/drafts/*.toml` profiles begin in `profiles`.
+    drafts_start: usize,
 }
 
 impl BoardRegistry {
@@ -599,51 +606,57 @@ impl BoardRegistry {
             profiles: vec![BoardProfile::ms_14c4()],
             errors: Vec::new(),
             external: 0,
+            drafts_start: 1,
         }
     }
 
-    /// Built-ins plus every `*.toml` in `dir`. A missing directory is not an
+    fn load_toml_dir(dir: &Path, out: &mut Vec<BoardProfile>, errors: &mut Vec<(PathBuf, String)>) {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                let mut paths: Vec<PathBuf> = entries
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .is_some_and(|x| x.eq_ignore_ascii_case("toml"))
+                    })
+                    .collect();
+                paths.sort();
+                for p in paths {
+                    match BoardProfile::from_path(&p) {
+                        Ok(b) => {
+                            if let Some(prev) = out.iter().position(|x| x.board_id == b.board_id) {
+                                errors.push((
+                                    p.clone(),
+                                    format!(
+                                        "duplicate board_id {:?}; this file replaces the earlier one",
+                                        b.board_id
+                                    ),
+                                ));
+                                out.remove(prev);
+                            }
+                            out.push(b);
+                        }
+                        Err(e) => errors.push((p, e.to_string())),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => errors.push((dir.to_owned(), e.to_string())),
+        }
+    }
+
+    /// Built-ins plus every `*.toml` in `dir` (explicit overrides) and
+    /// `dir/drafts/*.toml` (fallback drafts). A missing directory is not an
     /// error; unreadable or invalid files are recorded in
     /// [`Self::load_errors`] and skipped.
     pub fn load(dir: Option<&Path>) -> Self {
         let mut external: Vec<BoardProfile> = Vec::new();
+        let mut drafts: Vec<BoardProfile> = Vec::new();
         let mut errors = Vec::new();
         if let Some(dir) = dir {
-            match std::fs::read_dir(dir) {
-                Ok(entries) => {
-                    let mut paths: Vec<PathBuf> = entries
-                        .filter_map(|e| e.ok().map(|e| e.path()))
-                        .filter(|p| {
-                            p.is_file()
-                                && p.extension()
-                                    .is_some_and(|x| x.eq_ignore_ascii_case("toml"))
-                        })
-                        .collect();
-                    paths.sort();
-                    for p in paths {
-                        match BoardProfile::from_path(&p) {
-                            Ok(b) => {
-                                if let Some(prev) =
-                                    external.iter().position(|x| x.board_id == b.board_id)
-                                {
-                                    errors.push((
-                                        p.clone(),
-                                        format!(
-                                            "duplicate board_id {:?}; this file replaces the earlier one",
-                                            b.board_id
-                                        ),
-                                    ));
-                                    external.remove(prev);
-                                }
-                                external.push(b);
-                            }
-                            Err(e) => errors.push((p, e.to_string())),
-                        }
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => errors.push((dir.to_owned(), e.to_string())),
-            }
+            Self::load_toml_dir(dir, &mut external, &mut errors);
+            Self::load_toml_dir(&dir.join("drafts"), &mut drafts, &mut errors);
         }
         let n = external.len();
         let mut profiles = external;
@@ -652,10 +665,17 @@ impl BoardRegistry {
                 profiles.push(b);
             }
         }
+        let drafts_start = profiles.len();
+        for d in drafts {
+            if !profiles.iter().any(|x| x.board_id == d.board_id) {
+                profiles.push(d);
+            }
+        }
         Self {
             profiles,
             errors,
             external: n,
+            drafts_start,
         }
     }
 
@@ -664,9 +684,16 @@ impl BoardRegistry {
         self.profiles.iter().find(|b| b.matches_firmware(fw))
     }
 
-    /// Whether `profile` (a reference returned by this registry) came from a file.
+    /// Whether `profile` (a reference returned by this registry) came from an explicit file.
     pub fn is_external(&self, profile: &BoardProfile) -> bool {
         self.profiles[..self.external]
+            .iter()
+            .any(|p| std::ptr::eq(p, profile))
+    }
+
+    /// Whether `profile` (a reference returned by this registry) came from `boards/drafts/`.
+    pub fn is_draft(&self, profile: &BoardProfile) -> bool {
+        self.profiles[self.drafts_start..]
             .iter()
             .any(|p| std::ptr::eq(p, profile))
     }
@@ -1160,6 +1187,38 @@ rpm_formula = "linear_factor"
         assert_eq!(r.load_errors().len(), 1);
         assert!(r.load_errors()[0].0.ends_with("broken.toml"));
         assert!(r.known_prefixes().contains(&"16V5EMS1.".to_string()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn registry_drafts_are_fallback_only() {
+        let d = temp_dir("drafts");
+        let drafts = d.join("drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        // A draft trying to shadow MS-14C4 must NOT override the embedded profile.
+        std::fs::write(
+            drafts.join("draft-ms-14c4.toml"),
+            MS_14C4_TOML.replace("Prestige 14Evo A11M", "DraftShadow"),
+        )
+        .unwrap();
+        // A draft for an unknown board IS loaded as fallback.
+        std::fs::write(
+            drafts.join("draft-ms-16v5.toml"),
+            dual_fan_toml()
+                .replace("MS-14C4", "MS-16V5")
+                .replace("14C4EMS1.", "16V5EMS1.107"),
+        )
+        .unwrap();
+
+        let r = BoardRegistry::load(Some(&d));
+        let builtin = r.find_for_firmware("14C4EMS1.116").unwrap();
+        assert_eq!(builtin.model, "Prestige 14Evo A11M");
+        assert!(!r.is_draft(builtin));
+
+        let draft = r.find_for_firmware("16V5EMS1.107").unwrap();
+        assert_eq!(draft.board_id, "MS-16V5");
+        assert!(r.is_draft(draft));
+        assert!(!r.is_external(draft));
         let _ = std::fs::remove_dir_all(&d);
     }
 }

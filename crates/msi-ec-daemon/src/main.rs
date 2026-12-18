@@ -61,6 +61,12 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         out_md: Option<PathBuf>,
     },
+    /// Offline onboarding maintenance (use when the service is stopped).
+    Onboard {
+        /// Remove `boards/drafts/*.toml` and restore EC Auto fan mode.
+        #[arg(long)]
+        revert: bool,
+    },
 }
 
 fn main() -> ExitCode {
@@ -120,6 +126,16 @@ mod imp {
                 logging::init_console_logging();
                 report(probe(verify_writes, out_toml, out_md))
             }
+            Some(Command::Onboard { revert }) => {
+                logging::init_console_logging();
+                if revert {
+                    report(onboard_revert())
+                } else {
+                    report(Err(
+                        "use `msi-ec onboard` while the daemon is running, or `--revert` when stopped".into(),
+                    ))
+                }
+            }
             None if cli.console => console(cli),
             None => match service::run_dispatcher() {
                 Ok(()) => ExitCode::SUCCESS,
@@ -166,11 +182,46 @@ mod imp {
         Ok(())
     }
 
+    fn is_daemon_pipe_running() -> bool {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(msi_ec_protocol::PIPE_NAME)
+            .is_ok()
+    }
+
+    fn onboard_revert() -> Result<(), String> {
+        if is_daemon_pipe_running() {
+            return Err(
+                "msi-oxide-ec service is running; run `msi-ec onboard --revert` instead".into(),
+            );
+        }
+        let drafts_dir = runtime::default_boards_dir().join("drafts");
+        if let Ok(entries) = std::fs::read_dir(&drafts_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file()
+                    && p.extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("toml"))
+                {
+                    let _ = std::fs::remove_file(&p);
+                    info!(path = %p.display(), "removed onboarding draft");
+                }
+            }
+        }
+        reset_ec()
+    }
+
     fn probe(
         verify_writes: bool,
         out_toml: Option<PathBuf>,
         out_md: Option<PathBuf>,
     ) -> Result<(), String> {
+        if is_daemon_pipe_running() {
+            return Err(
+                "msi-oxide-ec service is running; use `msi-ec probe` or `msi-ec onboard` so only the service accesses MSI_ACPI".into(),
+            );
+        }
         let backend = MsiAcpiBackend::connect().map_err(|e| {
             format!("cannot open MSI_ACPI backend: {e} (run from an elevated prompt)")
         })?;

@@ -8,6 +8,7 @@ mod client;
 mod doctor;
 mod duration;
 mod format;
+mod onboard;
 mod record;
 mod tune;
 
@@ -134,9 +135,33 @@ enum Command {
         /// Sample once without writing any test curves to the EC.
         #[arg(long)]
         dry_run: bool,
+        /// Merge the recommended values into `C:\ProgramData\msi-oxide-ec\config.toml` and reload.
+        #[arg(long)]
+        apply: bool,
         /// Write the recommended config.toml snippet to this file.
         #[arg(long, value_name = "PATH")]
         out: Option<PathBuf>,
+    },
+    /// Guided onboarding for unsupported MSI laptops (probe, verify, Trial Mode, redacted bundle).
+    Onboard {
+        /// Skip the read-only 256-byte EC RAM dump during probing.
+        #[arg(long)]
+        no_ec_dump: bool,
+        /// Revert an active Trial Mode or draft board back to EC Auto and Standby Mode.
+        #[arg(long)]
+        revert: bool,
+        /// Commit an active Trial Mode board to `boards/drafts/`.
+        #[arg(long)]
+        commit: bool,
+        /// Output path for the redacted Markdown onboarding bundle.
+        #[arg(long, value_name = "PATH")]
+        bundle: Option<PathBuf>,
+        /// Trial Mode duration in seconds (30..=300, default 180).
+        #[arg(long, value_name = "SECS", default_value_t = 180)]
+        duration: u32,
+        /// Skip interactive prompts (exports bundle without starting interactive trial).
+        #[arg(long)]
+        non_interactive: bool,
     },
     /// Refresh the status dashboard until Ctrl-C.
     Watch {
@@ -345,6 +370,7 @@ enum Plan {
         markdown: bool,
     },
     Tune(tune::TuneArgs),
+    Onboard(onboard::OnboardArgs),
     Doctor {
         bundle: Option<PathBuf>,
     },
@@ -366,11 +392,28 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
         Command::Tune {
             sweep,
             dry_run,
+            apply,
             ref out,
         } => Ok(Plan::Tune(tune::TuneArgs {
             sweep,
             dry_run,
+            apply,
             out: out.clone(),
+        })),
+        Command::Onboard {
+            no_ec_dump,
+            revert,
+            commit,
+            ref bundle,
+            duration,
+            non_interactive,
+        } => Ok(Plan::Onboard(onboard::OnboardArgs {
+            no_ec_dump,
+            revert,
+            commit,
+            bundle: bundle.clone(),
+            duration,
+            non_interactive,
         })),
         Command::Doctor { ref bundle } => Ok(Plan::Doctor {
             bundle: bundle.clone(),
@@ -567,12 +610,25 @@ fn report(
     let expected = matches!(
         (request, resp),
         (Request::Ping, Response::Pong { .. })
-            | (Request::GetStatus, Response::Status(_))
+            | (
+                Request::GetStatus,
+                Response::Status(_) | Response::Standby(_)
+            )
             | (Request::VerifyState, Response::Verified(_))
             | (Request::PushContextHint(_), Response::HintAccepted)
-            | (Request::ReloadConfig, Response::ConfigReloaded { .. })
-            | (Request::ProbeHardware, Response::ProbeReport { .. })
+            | (
+                Request::ReloadConfig | Request::SaveConfig { .. },
+                Response::ConfigReloaded { .. }
+            )
+            | (
+                Request::ProbeHardware | Request::ProbeHardwareEx { .. },
+                Response::ProbeReport { .. }
+            )
             | (Request::GetCapabilities, Response::Capabilities(_))
+            | (Request::OnboardVerify { .. }, Response::OnboardVerified(_))
+            | (Request::OnboardStartTrial { .. }, Response::TrialStarted(_))
+            | (Request::OnboardCommit, Response::BoardCommitted { .. })
+            | (Request::OnboardRevert, Response::BoardReverted { .. })
             | (
                 Request::SetAutoMode
                     | Request::SetShiftMode { .. }
@@ -644,6 +700,33 @@ fn report(
             Response::Capabilities(c) => {
                 emit(&format::render_capabilities(c));
             }
+            Response::Standby(s) => {
+                emit(&format::render_standby(s));
+            }
+            Response::OnboardVerified(v) => {
+                emit(&format!(
+                    "write_checks_ok={}, detected_rpm_formula={:?}, cpu_raw={} -> {}\n",
+                    v.write_checks_ok, v.detected_rpm_formula, v.cpu_raw_before, v.cpu_raw_during
+                ));
+            }
+            Response::TrialStarted(t) => {
+                emit(&format!(
+                    "Trial Mode started for {} ({}): {}s remaining\n",
+                    t.board_id, t.firmware, t.remaining_secs
+                ));
+            }
+            Response::BoardCommitted {
+                path,
+                board_id,
+                firmware,
+            } => {
+                emit(&format!(
+                    "Committed draft board {board_id} ({firmware}) to {path}\n"
+                ));
+            }
+            Response::BoardReverted { note } => {
+                emit(&format!("{note}\n"));
+            }
             Response::Error(e) => eprintln!("error: {} [{}]", e.message, e.code),
         }
     }
@@ -672,6 +755,7 @@ fn probe_output(
         firmware,
         board_id,
         fan_count,
+        ..
     } = resp
     else {
         return report(out, json, &Request::ProbeHardware, "probe", pipe, resp);
@@ -749,6 +833,7 @@ fn run(cli: &Cli, plan: Plan) -> u8 {
             Err(e) => report_client_error(stdout, json, &e),
         },
         Plan::Tune(args) => tune::run_tune(stdout, json, pipe, &args),
+        Plan::Onboard(args) => onboard::run_onboard(stdout, json, pipe, &args),
         Plan::Doctor { bundle } => doctor::run_doctor(stdout, json, pipe, bundle.as_deref()),
         Plan::Record(args) => record::run_record(stdout, json, pipe, &args),
         Plan::Single { request, label } => match connect(pipe).and_then(|mut c| c.call(&request)) {
@@ -1248,6 +1333,7 @@ mod tests {
             firmware: "14C4EMS1.116".into(),
             board_id: "MS-14C4".into(),
             fan_count: 1,
+            probe_id: None,
         };
         let run = |json: bool, md: bool, t: Option<&Path>, m: Option<&Path>, resp: &Response| {
             let mut out = Vec::new();

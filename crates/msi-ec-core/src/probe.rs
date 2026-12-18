@@ -9,10 +9,12 @@
 
 use std::fmt::Write as _;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::backend::EcBackend;
-use crate::board::{BoardProfile, DownThresholdMode, RpmFormula};
+use crate::board::{
+    BoardProfile, DownThresholdMode, FanModeValues, RpmFormula, SecondaryFanConfig, ShiftModeValues,
+};
 use crate::error::Result;
 
 /// Register layout of one fan bank (sensors + 7-point curve).
@@ -203,6 +205,50 @@ impl WriteCheck {
 }
 
 /// Everything learned about the board.
+/// Structured failure or anomaly recorded during probing or onboarding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeEvent {
+    pub step: String,
+    pub operation: String,
+    pub register: Option<u8>,
+    pub detail: String,
+    pub reverted: Option<bool>,
+    pub readback: Option<u8>,
+}
+
+/// Per-offset read error recorded during [`dump_ec_ram`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcReadError {
+    pub reg: u8,
+    pub detail: String,
+    pub elapsed_ms: u32,
+}
+
+/// Bounded 256-byte (`0x00..=0xFF`) EC RAM snapshot with volatile-byte tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcDump {
+    /// Up to 256 entries (`None` when the offset failed to read).
+    pub bytes: Vec<Option<u8>>,
+    pub errors: Vec<EcReadError>,
+    /// Offsets whose value changed between baseline passes.
+    pub volatile_regs: Vec<u8>,
+    pub aborted_at: Option<(u8, String)>,
+    pub passes: u8,
+}
+
+/// Result of [`run_rpm_formula_pulse`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmPulseResult {
+    pub detected_formula: Option<RpmFormula>,
+    pub ambiguous: bool,
+    pub cpu_raw_before: u16,
+    pub cpu_raw_during: u16,
+    pub gpu_raw_before: Option<u16>,
+    pub gpu_raw_during: Option<u16>,
+    pub pulse_diff: Vec<(u8, u8, u8)>,
+    pub events: Vec<ProbeEvent>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeReport {
     pub smbios: SmbiosInfo,
@@ -217,6 +263,10 @@ pub struct ProbeReport {
     /// Empty for a read-only probe.
     pub write_checks: Vec<WriteCheck>,
     pub notes: Vec<String>,
+    pub events: Vec<ProbeEvent>,
+    pub ec_dump: Option<EcDump>,
+    /// Non-volatile EC offsets `(reg, before, during)` that changed during the RPM pulse.
+    pub pulse_diff: Vec<(u8, u8, u8)>,
 }
 
 /// `Offset` when every down register is a small delta (`<= 25` and below
@@ -288,7 +338,258 @@ pub fn run_probe_readonly<B: EcBackend + ?Sized>(
         controls,
         write_checks: Vec::new(),
         notes,
+        events: Vec::new(),
+        ec_dump: None,
+        pulse_diff: Vec::new(),
     })
+}
+
+/// Reads a bounded 256-byte (`0x00..=0xFF`) EC RAM dump across `passes` passes
+/// (default `3`, `pass_delay` ~200 ms) to identify volatile registers.
+///
+/// Each offset is retried at most once; the dump aborts early after
+/// `max_consecutive_errors` consecutive failures or once `budget` elapses.
+pub fn dump_ec_ram<B: EcBackend + ?Sized>(
+    backend: &B,
+    passes: u8,
+    pass_delay: Duration,
+    max_consecutive_errors: u8,
+    budget: Duration,
+) -> EcDump {
+    let passes = passes.max(1);
+    let max_consec = max_consecutive_errors.max(1);
+    let started = Instant::now();
+    let mut first_pass: Vec<Option<u8>> = Vec::with_capacity(256);
+    let mut errors: Vec<EcReadError> = Vec::new();
+    let mut volatile_regs: Vec<u8> = Vec::new();
+    let mut aborted_at: Option<(u8, String)> = None;
+    let mut consecutive_errors: u8 = 0;
+
+    'outer: for pass in 0..passes {
+        if pass > 0 && !pass_delay.is_zero() {
+            thread::sleep(pass_delay);
+        }
+        for reg in 0u8..=255 {
+            if started.elapsed() >= budget {
+                aborted_at = Some((reg, format!("time budget {:?} exceeded", budget)));
+                break 'outer;
+            }
+            let t0 = Instant::now();
+            let res = backend.read_byte(reg).or_else(|_| backend.read_byte(reg));
+            let elapsed_ms = u32::try_from(t0.elapsed().as_millis()).unwrap_or(u32::MAX);
+            match res {
+                Ok(val) => {
+                    consecutive_errors = 0;
+                    if pass == 0 {
+                        first_pass.push(Some(val));
+                    } else if let Some(Some(prev)) = first_pass.get(usize::from(reg)) {
+                        if *prev != val && !volatile_regs.contains(&reg) {
+                            volatile_regs.push(reg);
+                        }
+                    }
+                }
+                Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
+                    if pass == 0 {
+                        first_pass.push(None);
+                    }
+                    errors.push(EcReadError {
+                        reg,
+                        detail: e.to_string(),
+                        elapsed_ms,
+                    });
+                    if consecutive_errors >= max_consec {
+                        aborted_at = Some((
+                            reg,
+                            format!("{max_consec} consecutive read errors (last: {e})"),
+                        ));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+    }
+
+    volatile_regs.sort_unstable();
+    EcDump {
+        bytes: first_pass,
+        errors,
+        volatile_regs,
+        aborted_at,
+        passes,
+    }
+}
+
+fn read_u16_be<B: EcBackend + ?Sized>(backend: &B, hi: u8, lo: u8) -> Result<u16> {
+    let h = backend.read_byte(hi)?;
+    let l = backend.read_byte(lo)?;
+    Ok(u16::from_be_bytes([h, l]))
+}
+
+/// Briefly pulses Cooler Boost (`0x98 |= 0x80`) to detect whether the board's
+/// tachometers use `period_divisor` (raw drops as fan speeds up) or
+/// `linear_factor` (raw rises), and optionally diffs EC RAM against `baseline`.
+pub fn run_rpm_formula_pulse<B: EcBackend + ?Sized>(
+    backend: &B,
+    baseline: Option<&EcDump>,
+    pulse_duration: Duration,
+) -> RpmPulseResult {
+    let mut events = Vec::new();
+    let orig_cb = match backend.read_byte(COOLER_BOOST_REG) {
+        Ok(v) => v,
+        Err(e) => {
+            events.push(ProbeEvent {
+                step: "rpm_pulse".into(),
+                operation: "read_cooler_boost".into(),
+                register: Some(COOLER_BOOST_REG),
+                detail: e.to_string(),
+                reverted: None,
+                readback: None,
+            });
+            return RpmPulseResult {
+                detected_formula: None,
+                ambiguous: true,
+                cpu_raw_before: 0,
+                cpu_raw_during: 0,
+                gpu_raw_before: None,
+                gpu_raw_during: None,
+                pulse_diff: Vec::new(),
+                events,
+            };
+        }
+    };
+
+    let cpu_raw_before = read_u16_be(backend, CPU_BANK.rpm_high, CPU_BANK.rpm_low).unwrap_or(0);
+    let gpu_raw_before = read_u16_be(backend, GPU_BANK.rpm_high, GPU_BANK.rpm_low).ok();
+
+    let mut guard = RestoreGuard {
+        backend,
+        saved: vec![(COOLER_BOOST_REG, orig_cb)],
+    };
+
+    if let Err(e) = guard.backend.write_byte(COOLER_BOOST_REG, orig_cb | 0x80) {
+        events.push(ProbeEvent {
+            step: "rpm_pulse".into(),
+            operation: "enable_cooler_boost".into(),
+            register: Some(COOLER_BOOST_REG),
+            detail: e.to_string(),
+            reverted: Some(true),
+            readback: None,
+        });
+        return RpmPulseResult {
+            detected_formula: None,
+            ambiguous: true,
+            cpu_raw_before,
+            cpu_raw_during: cpu_raw_before,
+            gpu_raw_before,
+            gpu_raw_during: gpu_raw_before,
+            pulse_diff: Vec::new(),
+            events,
+        };
+    }
+
+    if !pulse_duration.is_zero() {
+        thread::sleep(pulse_duration);
+    }
+
+    let cpu_raw_during =
+        read_u16_be(guard.backend, CPU_BANK.rpm_high, CPU_BANK.rpm_low).unwrap_or(cpu_raw_before);
+    let gpu_raw_during = read_u16_be(guard.backend, GPU_BANK.rpm_high, GPU_BANK.rpm_low).ok();
+
+    let pulse_diff = if let Some(base) = baseline {
+        let during_dump = dump_ec_ram(guard.backend, 1, Duration::ZERO, 8, Duration::from_secs(5));
+        let mut diff = Vec::new();
+        for (idx, (b, d)) in base.bytes.iter().zip(during_dump.bytes.iter()).enumerate() {
+            let reg = idx as u8;
+            if base.volatile_regs.contains(&reg) {
+                continue;
+            }
+            if let (Some(bv), Some(dv)) = (b, d) {
+                if bv != dv {
+                    diff.push((reg, *bv, *dv));
+                }
+            }
+        }
+        diff
+    } else {
+        Vec::new()
+    };
+
+    // Restore explicitly and verify read-back before dropping guard.
+    guard.saved.clear();
+    if let Err(e) = guard.backend.write_byte(COOLER_BOOST_REG, orig_cb) {
+        events.push(ProbeEvent {
+            step: "rpm_pulse".into(),
+            operation: "restore_cooler_boost".into(),
+            register: Some(COOLER_BOOST_REG),
+            detail: e.to_string(),
+            reverted: Some(false),
+            readback: None,
+        });
+    } else if let Ok(rb) = guard.backend.read_byte(COOLER_BOOST_REG) {
+        if rb != orig_cb {
+            events.push(ProbeEvent {
+                step: "rpm_pulse".into(),
+                operation: "restore_cooler_boost".into(),
+                register: Some(COOLER_BOOST_REG),
+                detail: format!("readback 0x{rb:02X} != original 0x{orig_cb:02X}"),
+                reverted: Some(false),
+                readback: Some(rb),
+            });
+        }
+    }
+
+    let (detected_formula, ambiguous) = classify_rpm_pulse(cpu_raw_before, cpu_raw_during);
+    if ambiguous {
+        events.push(ProbeEvent {
+            step: "rpm_pulse".into(),
+            operation: "classify_rpm_formula".into(),
+            register: Some(CPU_BANK.rpm_high),
+            detail: format!(
+                "ambiguous tach response (before=0x{cpu_raw_before:04X}, during=0x{cpu_raw_during:04X})"
+            ),
+            reverted: Some(true),
+            readback: None,
+        });
+    }
+
+    RpmPulseResult {
+        detected_formula,
+        ambiguous,
+        cpu_raw_before,
+        cpu_raw_during,
+        gpu_raw_before,
+        gpu_raw_during,
+        pulse_diff,
+        events,
+    }
+}
+
+fn classify_rpm_pulse(before: u16, during: u16) -> (Option<RpmFormula>, bool) {
+    if during == 0 {
+        return (None, true);
+    }
+    if before == 0 {
+        let period_rpm = DEFAULT_RPM_MULTIPLIER / u32::from(during);
+        if (1500..=7000).contains(&period_rpm) {
+            return (Some(RpmFormula::PeriodDivisor), false);
+        }
+        if (1500..=7000).contains(&u32::from(during)) {
+            return (Some(RpmFormula::LinearFactor), false);
+        }
+        return (None, true);
+    }
+    // Period registers drop when the fan speeds up; linear-factor registers rise.
+    if during + 10 < before {
+        let period_rpm = DEFAULT_RPM_MULTIPLIER / u32::from(during);
+        if (1200..=8000).contains(&period_rpm) {
+            return (Some(RpmFormula::PeriodDivisor), false);
+        }
+    }
+    if during > before + 10 {
+        return (Some(RpmFormula::LinearFactor), false);
+    }
+    (None, true)
 }
 
 /// Restores saved bytes when dropped, so a failed or panicking write test
@@ -339,7 +640,7 @@ fn write_test<B: EcBackend + ?Sized>(
     })
 }
 
-pub(crate) fn run_probe_with_write_check_timed<B: EcBackend + ?Sized>(
+pub fn run_probe_with_write_check_timed<B: EcBackend + ?Sized>(
     backend: &B,
     smbios: SmbiosInfo,
     settle: Duration,
@@ -888,11 +1189,96 @@ impl ProbeReport {
             }
         }
 
+        if !self.events.is_empty() {
+            let _ = writeln!(m, "\n### Failures & Anomalies\n");
+            let _ = writeln!(
+                m,
+                "| Step | Operation | Register | Detail | Reverted | Readback |\n|---|---|---|---|---|---|"
+            );
+            for ev in &self.events {
+                let reg = ev.register.map(hex).unwrap_or_else(|| "—".to_owned());
+                let rev = match ev.reverted {
+                    Some(true) => "yes",
+                    Some(false) => "no",
+                    None => "—",
+                };
+                let rb = ev.readback.map(hex).unwrap_or_else(|| "—".to_owned());
+                let _ = writeln!(
+                    m,
+                    "| {} | {} | `{}` | {} | {} | {} |",
+                    ev.step.replace('|', "\\|"),
+                    ev.operation.replace('|', "\\|"),
+                    reg,
+                    ev.detail.replace('|', "\\|"),
+                    rev,
+                    rb,
+                );
+            }
+        }
+
         if !self.notes.is_empty() {
             let _ = writeln!(m, "\n### Notes\n");
             for n in &self.notes {
                 let _ = writeln!(m, "- {n}");
             }
+        }
+
+        if let Some(dump) = &self.ec_dump {
+            let _ = writeln!(
+                m,
+                "\n<details><summary>Full EC RAM dump (0x00..=0xFF, {} pass(es))</summary>\n",
+                dump.passes
+            );
+            let _ = writeln!(m, "```text");
+            let _ = writeln!(m, "     00 01 02 03 04 05 06 07 08 09 0A 0B 0C 0D 0E 0F");
+            for row in 0..16usize {
+                let _ = write!(m, "{:02X}: ", row * 16);
+                for col in 0..16usize {
+                    let idx = row * 16 + col;
+                    match dump.bytes.get(idx).copied().flatten() {
+                        Some(b) => {
+                            let _ = write!(m, " {b:02X}");
+                        }
+                        None => {
+                            let _ = write!(m, " ??");
+                        }
+                    }
+                }
+                let _ = writeln!(m);
+            }
+            let _ = writeln!(m, "```");
+            if let Some((reg, reason)) = &dump.aborted_at {
+                let _ = writeln!(m, "\n- **Dump aborted at `{}`:** {reason}", hex(*reg));
+            }
+            if !dump.volatile_regs.is_empty() {
+                let list: Vec<String> = dump.volatile_regs.iter().map(|r| hex(*r)).collect();
+                let _ = writeln!(m, "- **Volatile registers:** {}", list.join(", "));
+            }
+            if !dump.errors.is_empty() {
+                let _ = writeln!(m, "- **Read errors ({}):**", dump.errors.len());
+                for err in dump.errors.iter().take(16) {
+                    let _ = writeln!(
+                        m,
+                        "  - `{}` ({} ms): {}",
+                        hex(err.reg),
+                        err.elapsed_ms,
+                        err.detail
+                    );
+                }
+            }
+            if !self.pulse_diff.is_empty() {
+                let _ = writeln!(m, "- **Cooler Boost pulse diff (non-volatile):**");
+                for (reg, before, during) in &self.pulse_diff {
+                    let _ = writeln!(
+                        m,
+                        "  - `{}`: `{}` -> `{}`",
+                        hex(*reg),
+                        hex(*before),
+                        hex(*during)
+                    );
+                }
+            }
+            let _ = writeln!(m, "\n</details>");
         }
 
         let _ = writeln!(
@@ -902,6 +1288,92 @@ impl ProbeReport {
             self.to_draft_toml()
         );
         m
+    }
+
+    /// Builds a conservative, exact-firmware-pinned [`BoardProfile`] for Trial Mode
+    /// and `boards/drafts/`. Optional features (`charge_limit`, `keyboard_backlight`,
+    /// `fn_swap`) are left `None` and 2-fan GPU banks use telemetry-only (shared curve).
+    pub fn build_conservative_profile(
+        &self,
+        gpu_fan: bool,
+        rpm_formula: RpmFormula,
+    ) -> Result<BoardProfile> {
+        let board_id = if self.board_id().is_empty() || self.board_id() == "unknown" {
+            "MS-DRAFT".to_owned()
+        } else {
+            self.board_id()
+        };
+        let fw_pin = if self.firmware.trim().is_empty() {
+            "UNKNOWN-FW".to_owned()
+        } else {
+            self.firmware.trim().to_owned()
+        };
+        let profile = BoardProfile {
+            board_id,
+            model: self.model(),
+            firmware_prefixes: vec![fw_pin],
+            fan_count: if gpu_fan { 2 } else { 1 },
+            cpu_temp_reg: CPU_BANK.temp,
+            cpu_fan_pct_reg: CPU_BANK.pct,
+            fan_rpm_high_reg: CPU_BANK.rpm_high,
+            fan_rpm_low_reg: CPU_BANK.rpm_low,
+            rpm_formula,
+            rpm_multiplier: match rpm_formula {
+                RpmFormula::PeriodDivisor => DEFAULT_RPM_MULTIPLIER,
+                RpmFormula::LinearFactor => 1,
+            },
+            up_threshold_regs: CPU_BANK.up,
+            down_threshold_regs: CPU_BANK.down,
+            down_threshold_mode: self
+                .down_threshold_mode
+                .unwrap_or(DownThresholdMode::Offset),
+            curve_speed_regs: CPU_BANK.speeds,
+            min_speed: 0,
+            max_speed: 150,
+            shift_mode_reg: SHIFT_REG,
+            fan_mode_reg: FAN_MODE_REG,
+            cooler_boost_reg: COOLER_BOOST_REG,
+            cooler_boost_mask: 0x80,
+            shift_modes: ShiftModeValues {
+                max_battery: DEFAULT_SHIFT[0],
+                silent: DEFAULT_SHIFT[1],
+                balanced: DEFAULT_SHIFT[2],
+                high_performance: DEFAULT_SHIFT[3],
+            },
+            fan_modes: FanModeValues {
+                auto: DEFAULT_FAN_MODES[0],
+                silent: DEFAULT_FAN_MODES[1],
+                basic: DEFAULT_FAN_MODES[2],
+                advanced: DEFAULT_FAN_MODES[3],
+            },
+            charge_limit: None,
+            keyboard_backlight: None,
+            fn_swap: None,
+            webcam: None,
+            usb_share: None,
+            gpu_fan: if gpu_fan {
+                Some(SecondaryFanConfig {
+                    temp_reg: GPU_BANK.temp,
+                    fan_pct_reg: GPU_BANK.pct,
+                    rpm_high_reg: GPU_BANK.rpm_high,
+                    rpm_low_reg: GPU_BANK.rpm_low,
+                    rpm_formula,
+                    rpm_multiplier: match rpm_formula {
+                        RpmFormula::PeriodDivisor => DEFAULT_RPM_MULTIPLIER,
+                        RpmFormula::LinearFactor => 1,
+                    },
+                    up_threshold_regs: None,
+                    down_threshold_regs: None,
+                    curve_speed_regs: None,
+                    min_speed: 0,
+                    max_speed: 150,
+                })
+            } else {
+                None
+            },
+        };
+        profile.validate()?;
+        Ok(profile)
     }
 
     /// Parses [`Self::to_draft_toml`] back into a validated profile.
@@ -1201,5 +1673,122 @@ mod tests {
             let log = b.inner.write_log();
             assert_eq!(log.last().map(|(r, _)| *r), Some(reg), "{log:x?}");
         }
+    }
+
+    #[test]
+    fn ec_dump_records_errors_and_aborts_on_consecutive_failures() {
+        struct FailRangeBackend {
+            inner: MockEcBackend,
+        }
+        impl EcBackend for FailRangeBackend {
+            fn read_firmware_version(&self) -> Result<String> {
+                self.inner.read_firmware_version()
+            }
+            fn read_byte(&self, reg: u8) -> Result<u8> {
+                if (0x10..=0x20).contains(&reg) {
+                    Err(EcError::Backend("bad offset".into()))
+                } else {
+                    self.inner.read_byte(reg)
+                }
+            }
+            fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
+                self.inner.write_byte(reg, val)
+            }
+        }
+        let b = FailRangeBackend {
+            inner: ms_14c4_mock(),
+        };
+        let d = dump_ec_ram(&b, 1, Duration::ZERO, 8, Duration::from_secs(5));
+        assert_eq!(d.aborted_at.as_ref().map(|(r, _)| *r), Some(0x17));
+        assert_eq!(d.errors.len(), 8);
+        assert!(d.bytes[0x10].is_none());
+        assert!(d.bytes[0x00].is_some());
+    }
+
+    #[test]
+    fn conservative_profile_pins_exact_firmware_and_disables_optional_features() {
+        let m = gaming_mock();
+        let mut r = run_probe_readonly(&m, smbios("MS-17S1", "Raider GE78HX")).unwrap();
+        let p = r
+            .build_conservative_profile(true, RpmFormula::PeriodDivisor)
+            .unwrap();
+        assert_eq!(p.firmware_prefixes, vec![r.firmware.clone()]);
+        assert_eq!(p.fan_count, 2);
+        assert!(p.charge_limit.is_none());
+        assert!(p.keyboard_backlight.is_none());
+        assert!(p.fn_swap.is_none());
+        assert!(p.gpu_fan.is_some_and(|g| !g.has_curve_regs()));
+
+        r.events.push(ProbeEvent {
+            step: "trial".into(),
+            operation: "auto_revert".into(),
+            register: Some(0x98),
+            detail: "rpm 0 at 85C".into(),
+            reverted: Some(true),
+            readback: Some(0x02),
+        });
+        r.ec_dump = Some(dump_ec_ram(
+            &m,
+            2,
+            Duration::ZERO,
+            8,
+            Duration::from_secs(5),
+        ));
+        let md = r.to_markdown_report();
+        assert!(md.contains("### Failures & Anomalies"));
+        assert!(md.contains("rpm 0 at 85C"));
+        assert!(md.contains("Full EC RAM dump"));
+    }
+
+    #[test]
+    fn rpm_formula_pulse_detects_period_and_linear_and_restores_cb() {
+        struct TachMock {
+            inner: MockEcBackend,
+            linear: bool,
+        }
+        impl EcBackend for TachMock {
+            fn read_firmware_version(&self) -> Result<String> {
+                self.inner.read_firmware_version()
+            }
+            fn read_byte(&self, reg: u8) -> Result<u8> {
+                let cb_on = (self.inner.peek(COOLER_BOOST_REG) & 0x80) != 0;
+                if reg == CPU_BANK.rpm_high || reg == CPU_BANK.rpm_low {
+                    let val: u16 = match (self.linear, cb_on) {
+                        (false, false) => 200, // ~2390 RPM
+                        (false, true) => 85,   // ~5623 RPM (period drops)
+                        (true, false) => 2000,
+                        (true, true) => 5500, // linear rises
+                    };
+                    let bytes = val.to_be_bytes();
+                    return Ok(if reg == CPU_BANK.rpm_high {
+                        bytes[0]
+                    } else {
+                        bytes[1]
+                    });
+                }
+                self.inner.read_byte(reg)
+            }
+            fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
+                self.inner.write_byte(reg, val)
+            }
+        }
+
+        let p = TachMock {
+            inner: ms_14c4_mock(),
+            linear: false,
+        };
+        let res_p = run_rpm_formula_pulse(&p, None, Duration::ZERO);
+        assert_eq!(res_p.detected_formula, Some(RpmFormula::PeriodDivisor));
+        assert!(!res_p.ambiguous);
+        assert_eq!(p.inner.peek(COOLER_BOOST_REG) & 0x80, 0);
+
+        let l = TachMock {
+            inner: ms_14c4_mock(),
+            linear: true,
+        };
+        let res_l = run_rpm_formula_pulse(&l, None, Duration::ZERO);
+        assert_eq!(res_l.detected_formula, Some(RpmFormula::LinearFactor));
+        assert!(!res_l.ambiguous);
+        assert_eq!(l.inner.peek(COOLER_BOOST_REG) & 0x80, 0);
     }
 }

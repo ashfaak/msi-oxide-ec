@@ -21,7 +21,7 @@ pub const PROTOCOL_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Wire-protocol revision reported in [`Response::Pong`]. Daemons that
 /// predate this field are treated as revision `1`.
-pub const WIRE_PROTOCOL_VERSION: u32 = 2;
+pub const WIRE_PROTOCOL_VERSION: u32 = 3;
 
 fn default_wire_protocol_version() -> u32 {
     1
@@ -299,6 +299,60 @@ pub struct StatusSnapshot {
     /// Human-readable warning about daemon state (e.g. a degraded backend).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_warning: Option<String>,
+    /// Active onboarding trial state (in-memory only until committed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial: Option<OnboardingTrialStatus>,
+}
+
+/// Why the daemon is running in read-only Standby Mode instead of Active Mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StandbyReason {
+    UnsupportedBoard,
+    WmiUnavailable,
+}
+
+/// Status returned by `GetStatus` when the daemon is in read-only Standby Mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandbyStatus {
+    pub reason: StandbyReason,
+    pub firmware: String,
+    pub smbios_model: String,
+    pub smbios_board_id: String,
+    pub known_prefixes: Vec<String>,
+    pub boards_dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_trial_revert_reason: Option<String>,
+}
+
+/// Wire representation of fan RPM decoding formula.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RpmFormulaWire {
+    PeriodDivisor,
+    LinearFactor,
+}
+
+/// Active onboarding trial status (in-memory only, auto-reverts unless committed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingTrialStatus {
+    pub remaining_secs: u64,
+    pub board_id: String,
+    pub firmware: String,
+    pub rpm_formula: RpmFormulaWire,
+    pub gpu_fan: bool,
+}
+
+/// Result of admin-gated onboarding write & RPM-formula verification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardVerifyReport {
+    pub probe_id: String,
+    pub write_checks_ok: bool,
+    pub detected_rpm_formula: Option<RpmFormulaWire>,
+    pub ambiguous_rpm: bool,
+    pub cpu_raw_before: u16,
+    pub cpu_raw_during: u16,
+    pub markdown: String,
 }
 
 /// Static feature set of the active board, returned by `get_capabilities`.
@@ -375,6 +429,10 @@ pub mod error_codes {
     /// The request is valid but cannot run in the current state
     /// (e.g. `start_top_up` on battery power).
     pub const PRECONDITION_FAILED: &str = "precondition_failed";
+    /// Caller is not an elevated local Administrator.
+    pub const ADMIN_REQUIRED: &str = "admin_required";
+    /// Daemon is in read-only Standby Mode (or uncommitted Trial Mode).
+    pub const STANDBY_MODE: &str = "standby_mode";
 }
 
 // ---------------------------------------------------------------------------
@@ -447,6 +505,29 @@ pub enum Request {
     },
     /// Return the active board's [`BoardCapabilities`].
     GetCapabilities,
+    /// Read-only hardware probe with optional 256-byte EC RAM dump.
+    ProbeHardwareEx {
+        #[serde(default)]
+        include_ec_dump: bool,
+    },
+    /// Admin-only: run reversible write-checks + RPM-formula pulse on a cached probe.
+    OnboardVerify {
+        probe_id: String,
+        #[serde(default)]
+        include_ec_dump: bool,
+    },
+    /// Admin-only: start an in-memory Trial Mode with conservative defaults.
+    OnboardStartTrial {
+        probe_id: String,
+        gpu_fan: bool,
+        rpm_formula: RpmFormulaWire,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_secs: Option<u32>,
+    },
+    /// Admin-only: persist the active Trial Mode board to `boards/drafts/`.
+    OnboardCommit,
+    /// Admin-only: revert Trial Mode or a draft board back to EC Auto + Standby.
+    OnboardRevert,
 }
 
 /// Daemon -> client message.
@@ -475,9 +556,27 @@ pub enum Response {
         firmware: String,
         board_id: String,
         fan_count: u8,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        probe_id: Option<String>,
     },
     /// Result of `get_capabilities`.
     Capabilities(BoardCapabilities),
+    /// Daemon is running in read-only Standby Mode (no EC writes).
+    Standby(StandbyStatus),
+    /// Result of `onboard_verify`.
+    OnboardVerified(OnboardVerifyReport),
+    /// Result of `onboard_start_trial`.
+    TrialStarted(OnboardingTrialStatus),
+    /// Result of `onboard_commit`.
+    BoardCommitted {
+        path: String,
+        board_id: String,
+        firmware: String,
+    },
+    /// Result of `onboard_revert`.
+    BoardReverted {
+        note: String,
+    },
     Error(ProtocolError),
 }
 
@@ -601,6 +700,7 @@ mod tests {
             top_up_revert_pct: Some(60),
             top_up_target_pct: Some(100),
             state_warning: None,
+            trial: None,
         }
     }
 
@@ -1159,6 +1259,7 @@ mod tests {
             firmware: "14C4EMS1.116".into(),
             board_id: "MS-14C4".into(),
             fan_count: 1,
+            probe_id: None,
         };
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
@@ -1198,8 +1299,42 @@ mod tests {
                 firmware: "17S1IMS1.10A".into(),
                 board_id: "MS-17S1".into(),
                 fan_count: 2,
+                probe_id: Some("probe-1".into()),
             },
             Response::Capabilities(sample_capabilities()),
+            Response::Standby(StandbyStatus {
+                reason: StandbyReason::UnsupportedBoard,
+                firmware: "16V5EMS1.107".into(),
+                smbios_model: "Stealth 16".into(),
+                smbios_board_id: "MS-16V5".into(),
+                known_prefixes: vec!["14C4EMS1.".into()],
+                boards_dir: r"C:\ProgramData\msi-oxide-ec\boards".into(),
+                last_trial_revert_reason: None,
+            }),
+            Response::OnboardVerified(OnboardVerifyReport {
+                probe_id: "probe-1".into(),
+                write_checks_ok: true,
+                detected_rpm_formula: Some(RpmFormulaWire::PeriodDivisor),
+                ambiguous_rpm: false,
+                cpu_raw_before: 180,
+                cpu_raw_during: 95,
+                markdown: "## Report".into(),
+            }),
+            Response::TrialStarted(OnboardingTrialStatus {
+                remaining_secs: 180,
+                board_id: "MS-16V5".into(),
+                firmware: "16V5EMS1.107".into(),
+                rpm_formula: RpmFormulaWire::PeriodDivisor,
+                gpu_fan: false,
+            }),
+            Response::BoardCommitted {
+                path: r"C:\ProgramData\msi-oxide-ec\boards\drafts\draft-ms-16v5.toml".into(),
+                board_id: "MS-16V5".into(),
+                firmware: "16V5EMS1.107".into(),
+            },
+            Response::BoardReverted {
+                note: "reverted to standby".into(),
+            },
         ];
         for r in &all {
             roundtrip(r);

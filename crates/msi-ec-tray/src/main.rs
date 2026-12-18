@@ -107,6 +107,13 @@ fn run_headless_check(pipe: &str) -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Ok(Response::Standby(sb)) => {
+            println!(
+                "msi-ec-tray check ok: standby ({:?}) fw={} model={}",
+                sb.reason, sb.firmware, sb.smbios_model
+            );
+            ExitCode::SUCCESS
+        }
         Ok(other) => {
             eprintln!("unexpected GetStatus response: {other:?}");
             ExitCode::from(1)
@@ -194,6 +201,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                     };
                     let mut g = shared.lock().unwrap();
                     g.latest_status = Some(st);
+                    g.last_standby = None;
                     g.last_error = None;
                     if let Some((proto, caps)) = info {
                         caps_resolved = true;
@@ -202,11 +210,21 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                     }
                     g.egui_ctx.clone()
                 }
+                Ok(Response::Standby(sb)) => {
+                    caps_resolved = false;
+                    let mut g = shared.lock().unwrap();
+                    g.latest_status = None;
+                    g.last_standby = Some(sb);
+                    g.last_error = None;
+                    g.capabilities = None;
+                    g.egui_ctx.clone()
+                }
                 Ok(_) => shared.lock().unwrap().egui_ctx.clone(),
                 Err(e) => {
                     caps_resolved = false;
                     let mut g = shared.lock().unwrap();
                     g.last_error = Some(e);
+                    g.last_standby = None;
                     g.capabilities = None;
                     g.daemon_protocol_version = None;
                     g.egui_ctx.clone()
@@ -251,6 +269,13 @@ fn spawn_tray_host_poller(shared: Arc<Mutex<SharedState>>, ui_tid: u32) {
                 Ok(Response::Status(st)) => {
                     let mut g = shared.lock().unwrap();
                     g.latest_status = Some(st);
+                    g.last_standby = None;
+                    g.last_error = None;
+                }
+                Ok(Response::Standby(sb)) => {
+                    let mut g = shared.lock().unwrap();
+                    g.latest_status = None;
+                    g.last_standby = Some(sb);
                     g.last_error = None;
                 }
                 Ok(_) => {}
@@ -258,6 +283,7 @@ fn spawn_tray_host_poller(shared: Arc<Mutex<SharedState>>, ui_tid: u32) {
                     let mut g = shared.lock().unwrap();
                     g.last_error = Some(e);
                     g.latest_status = None;
+                    g.last_standby = None;
                 }
             }
             post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
@@ -566,11 +592,15 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
     // SAFETY: standard blocking Win32 message pump on the tray owner thread.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         if msg.message == WM_APP_SYNC_TRAY {
-            let (status, vs) = {
+            let (status, standby, vs) = {
                 let g = shared.lock().unwrap();
-                (g.latest_status.clone(), g.visual_state())
+                (
+                    g.latest_status.clone(),
+                    g.last_standby.clone(),
+                    g.visual_state(),
+                )
             };
-            ui::sync_tray_handles(&mut tray, status.as_ref(), vs);
+            ui::sync_tray_handles(&mut tray, status.as_ref(), standby.as_ref(), vs);
         } else if msg.message == WM_APP_OPEN_DASHBOARD {
             open_or_focus_dashboard(&pipe);
         } else {

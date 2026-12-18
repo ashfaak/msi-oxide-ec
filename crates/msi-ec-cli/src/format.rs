@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use msi_ec_protocol::{
-    BoardCapabilities, FanMode, NoiseBudget, PresenceState, ShiftMode, StatusSnapshot,
-    VerificationReceipt,
+    BoardCapabilities, FanMode, NoiseBudget, PresenceState, RpmFormulaWire, ShiftMode,
+    StandbyReason, StandbyStatus, StatusSnapshot, VerificationReceipt,
 };
 
 use crate::duration::format_duration;
@@ -208,6 +208,24 @@ pub fn render_status(s: &StatusSnapshot) -> String {
     if let Some(w) = &s.state_warning {
         row(&mut out, "WARNING", w);
     }
+    if let Some(t) = &s.trial {
+        let formula = match t.rpm_formula {
+            RpmFormulaWire::PeriodDivisor => "period_divisor",
+            RpmFormulaWire::LinearFactor => "linear_factor",
+        };
+        row(
+            &mut out,
+            "Trial Mode",
+            format!(
+                "{} remaining ({} / {}, {}, gpu_fan={}) — in-memory only; run `msi-ec onboard --commit` to keep or `--revert` to stop",
+                format_duration(t.remaining_secs),
+                t.board_id,
+                t.firmware,
+                formula,
+                yes_no(t.gpu_fan)
+            ),
+        );
+    }
     row(&mut out, "Firmware", &t.firmware);
     row(&mut out, "CPU Temp", format!("{} °C", t.cpu_temp_c));
     row(
@@ -267,6 +285,36 @@ pub fn render_status(s: &StatusSnapshot) -> String {
         },
     };
     row(&mut out, "Last Receipt", last);
+    out
+}
+
+/// Human-readable status view when the daemon is in read-only Standby Mode.
+pub fn render_standby(s: &StandbyStatus) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "msi-oxide-ec status (Standby Mode — read-only)");
+    let reason = match s.reason {
+        StandbyReason::UnsupportedBoard => "unsupported board (no matching board profile)",
+        StandbyReason::WmiUnavailable => "MSI_ACPI WMI unavailable",
+    };
+    row(&mut out, "State", reason);
+    row(&mut out, "Firmware", &s.firmware);
+    row(
+        &mut out,
+        "Model",
+        format!("{} ({})", s.smbios_model, s.smbios_board_id),
+    );
+    row(&mut out, "Boards Dir", &s.boards_dir);
+    if !s.known_prefixes.is_empty() {
+        row(&mut out, "Known Prefixes", s.known_prefixes.join(", "));
+    }
+    if let Some(rev) = &s.last_trial_revert_reason {
+        row(&mut out, "Last Revert", rev);
+    }
+    let _ = writeln!(
+        out,
+        "\nNo EC writes are active. Run `msi-ec onboard` from an elevated PowerShell prompt \
+         to probe this laptop, test a conservative Trial Mode, and export an onboarding bundle."
+    );
     out
 }
 
@@ -425,6 +473,7 @@ mod tests {
             top_up_revert_pct: Some(60),
             top_up_target_pct: Some(100),
             state_warning: None,
+            trial: None,
         }
     }
 

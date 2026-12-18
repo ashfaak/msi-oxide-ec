@@ -335,7 +335,7 @@ fn oversized_line_is_rejected_and_closed() {
 #[test]
 fn pipe_server_shutdown_without_clients_is_fast_and_name_is_exclusive() {
     let name = format!(r"\\.\pipe\msi-oxide-ec-test-{}-bare", std::process::id());
-    let handler: msi_ec_daemon::pipe::RequestHandler = Arc::new(|_| Response::pong());
+    let handler: msi_ec_daemon::pipe::RequestHandler = Arc::new(|_, _| Response::pong());
     let mut server = PipeServer::start(&name, Arc::clone(&handler)).unwrap();
     // FILE_FLAG_FIRST_PIPE_INSTANCE: a second server on the same name fails.
     assert!(PipeServer::start(&name, handler).is_err());

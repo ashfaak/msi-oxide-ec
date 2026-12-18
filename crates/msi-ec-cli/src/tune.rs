@@ -13,6 +13,7 @@ use crate::{connect, emit_to, report, report_client_error, EXIT_FAILURE};
 pub struct TuneArgs {
     pub sweep: bool,
     pub dry_run: bool,
+    pub apply: bool,
     pub out: Option<PathBuf>,
 }
 
@@ -128,6 +129,44 @@ pub fn run_tune(out: &mut dyn Write, json: bool, pipe: &str, args: &TuneArgs) ->
         }
     }
 
+    let mut applied_note: Option<String> = None;
+    if args.apply && !args.dry_run {
+        let mut cfg = match std::fs::read_to_string(crate::doctor::DAEMON_CONFIG_PATH) {
+            Ok(raw) => match DaemonConfig::from_toml_str(&raw) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!(
+                        "error: existing {} is invalid: {e}",
+                        crate::doctor::DAEMON_CONFIG_PATH
+                    );
+                    return EXIT_FAILURE;
+                }
+            },
+            Err(_) => DaemonConfig::default(),
+        };
+        cfg.quiet_max_rpm = result.recommended_quiet_max_rpm;
+        cfg.balanced_max_rpm = result.recommended_balanced_max_rpm;
+        cfg.quiet_anchor = result.recommended_quiet_anchor;
+        cfg.max_anchor = result.recommended_max_anchor;
+        let toml = match cfg.to_toml_string() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: failed to serialize config: {e}");
+                return EXIT_FAILURE;
+            }
+        };
+        let req = Request::SaveConfig { toml };
+        match client.call(&req) {
+            Ok(Response::ConfigReloaded { note }) => {
+                applied_note = Some(note.unwrap_or_else(|| {
+                    format!("saved and reloaded {}", crate::doctor::DAEMON_CONFIG_PATH)
+                }));
+            }
+            Ok(other) => return report(out, json, &req, "tune --apply", pipe, &other),
+            Err(e) => return report_client_error(out, json, &e),
+        }
+    }
+
     if json {
         match serde_json::to_string(&result) {
             Ok(line) => {
@@ -169,9 +208,13 @@ pub fn run_tune(out: &mut dyn Write, json: bool, pipe: &str, args: &TuneArgs) ->
     if let Some(path) = &args.out {
         emit_to(out, &format!("\nSaved snippet to {}\n", path.display()));
     }
-    emit_to(
-        out,
-        "\nMerge the snippet into C:\\ProgramData\\msi-oxide-ec\\config.toml and run `msi-ec reload`.\n",
-    );
+    if let Some(note) = applied_note {
+        emit_to(out, &format!("\nApplied to daemon: {note}\n"));
+    } else {
+        emit_to(
+            out,
+            "\nMerge the snippet into C:\\ProgramData\\msi-oxide-ec\\config.toml and run `msi-ec reload` (or pass `--apply`).\n",
+        );
+    }
     0
 }

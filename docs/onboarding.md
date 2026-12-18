@@ -1,55 +1,59 @@
 # Onboarding a New MSI Laptop & Calibrating Curves
 
-## 1. Probe an unsupported MSI laptop
+## 1. Standby Mode & Guided Onboarding (`msi-ec onboard`)
 
-If your MSI laptop's firmware is not yet built into `msi-oxide-ec`, run the standalone probe from an **Administrator** PowerShell prompt (it reads SMBIOS + `MSI_ACPI` without installing the service):
+When `msi-ec-daemon` starts on an MSI laptop whose EC firmware does not match any profile in `boards\*.toml`, embedded built-ins, or `boards\drafts\*.toml`, it enters read-only **Standby Mode** instead of crashing or looping in Windows SCM:
+
+- **Zero EC writes** occur while in Standby Mode.
+- `msi-ec status`, `msi-ec doctor`, and `msi-ec-tray` report Standby Mode with the detected firmware string and SMBIOS model.
+- On non-MSI hardware where `MSI_ACPI` WMI is absent, the service stops cleanly (`Win32(0)`).
+
+To onboard an unsupported MSI laptop, run from an **Administrator** PowerShell prompt:
+
+```powershell
+msi-ec onboard
+```
+
+The guided workflow runs through the daemon (preventing dual EC writers):
+
+1. **Read-only hardware probe (`probe_hardware_ex`):** inspects CPU and optional GPU fan banks, down-threshold encoding (`offset` vs `absolute`), standard control registers (`0xD2`, `0xD4`, `0x98`, `0xD7`, `0xD3`, `0xE8`), and a bounded 256-byte EC RAM dump (`0x00..=0xFF`, 3-pass volatile detection; pass `--no-ec-dump` to skip). Any register read errors or anomalies are recorded in a `Failures & Anomalies` table.
+2. **Admin-gated write & RPM-formula check (`onboard_verify`):** runs reversible write/read-back checks and a brief Cooler Boost pulse to detect `rpm_formula` (`period_divisor` vs `linear_factor`) and capture a non-volatile before/after EC diff. If run without admin rights, `msi-ec onboard` still exports the read-only Markdown bundle and prints instructions to re-run elevated.
+3. **In-memory Trial Mode (`onboard_start_trial`):** applies a conservative draft profile (pinned to exact EC firmware, telemetry-only shared GPU curve if 2 fans, optional toggles off by default) for `--duration` seconds (default `180`, `30..=300`) with a **dead-man's switch**:
+   - Auto-reverts to EC Auto + Standby if the timer expires without `--commit`, CPU/GPU hits critical temperature, fan reads `0 RPM` at `>= 80 °C` for 3 ticks, or 3 write-readback mismatches occur.
+   - Commit with `msi-ec onboard --commit` (writes to `C:\ProgramData\msi-oxide-ec\boards\drafts\<board>.toml`), or revert immediately with `msi-ec onboard --revert` (or offline `msi-ec-daemon.exe onboard --revert` if the service is stopped).
+4. **Redacted bundle export:** writes `msi-oxide-ec-onboarding-<board>.md` containing a privacy notice, probe/failures/EC-dump/pulse-diff report, `doctor` summary, and the last 300 lines of the daemon log (redacted for `%USERPROFILE%`, usernames, host/domain names, `OneDrive - <Org>`, and Windows SIDs), plus a short pre-filled GitHub Issue URL.
+
+## 2. Board Precedence & Draft Profiles
+
+1. `C:\ProgramData\msi-oxide-ec\boards\*.toml` — explicit user overrides (highest priority).
+2. Embedded built-in board profiles.
+3. `C:\ProgramData\msi-oxide-ec\boards\drafts\*.toml` — fallback-only profiles pinned to an exact firmware string; never override embedded profiles.
+
+To run standalone probing without the service installed (refuses to run if `\\.\pipe\msi-oxide-ec` is already active):
 
 ```powershell
 msi-ec-daemon.exe probe --out-toml my-board.toml --out-md report.md
 ```
 
-- By default `probe` is **read-only**. It inspects the CPU and GPU/second fan banks, detects whether down-thresholds are `offset` (hysteresis delta) or `absolute` (°C), and reads standard control registers (`0xD2`, `0xD4`, `0x98`, `0xD7`, `0xD3`, `0xE8`).
-- Add `--verify-writes` if you also want a reversible write + read-back check on `0xD2` (Shift) and `0x78` (top curve point). A drop guard restores the original bytes even on error.
-- If the daemon is already running on a supported board, you can run `msi-ec probe` without admin rights.
-
-## 2. Test the draft board profile locally
-
-Copy your generated file into `C:\ProgramData\msi-oxide-ec\boards\`:
-
-```powershell
-New-Item -ItemType Directory -Path "C:\ProgramData\msi-oxide-ec\boards" -Force | Out-Null
-Copy-Item my-board.toml "C:\ProgramData\msi-oxide-ec\boards\"
-```
-
-Files in `C:\ProgramData\msi-oxide-ec\boards\*.toml` take precedence over embedded profiles, so you can test and tweak your board map without recompiling.
-
 ### Dual-fan (CPU + dGPU) laptops
 
-When `probe` finds a second fan bank it emits a `[gpu_fan]` table. Check two things before testing:
+When `probe` finds a second fan bank it emits a `[gpu_fan]` table:
 
-- **Shared vs. separate GPU curve.** Many MSI gaming boards drive both fans from the one CPU curve. For those, keep `[gpu_fan]` **without** the three curve register arrays (`up_threshold_regs`, `down_threshold_regs`, `curve_speed_regs`). They must be all present or all absent. A shared-curve bank gives GPU temp / fan % / RPM telemetry, and its GPU pressure still raises the shared `blend_t`, but the daemon never writes GPU curve registers and `get_capabilities` reports `gpu_curve_writable: false`. Only add the arrays if the board really has separate GPU curve registers. If the firmware then ignores the writes, the daemon downgrades to read-only after 3 consecutive failed verifications.
-- **`rpm_formula`.** RPM decoding is set per bank (top level for the CPU fan, inside `[gpu_fan]` for the GPU fan): `period_divisor` (default, `rpm = rpm_multiplier / raw`) for tach-period registers, or `linear_factor` (`rpm = raw × rpm_multiplier`) for scaled-speed registers. If `msi-ec status` shows an RPM that falls as the fan audibly speeds up, switch the formula.
+- **Shared vs. separate GPU curve:** Many MSI laptops drive both fans from the CPU curve. Draft profiles omit the GPU curve register arrays (`up_threshold_regs`, `down_threshold_regs`, `curve_speed_regs`) so `[gpu_fan]` provides telemetry only (`gpu_curve_writable: false`). Only add those arrays if the board has separate writable GPU curve registers.
+- **`rpm_formula`:** `period_divisor` (default, `rpm = rpm_multiplier / raw`) or `linear_factor` (`rpm = raw × rpm_multiplier`).
 
-`[gpu_fan]` `min_speed` / `max_speed` (default `0` / `150`) bound GPU curve speeds and appear as `gpu_speed_range` in `msi-ec capabilities`.
+## 3. Calibrate Fan Noise & Anchors (`msi-ec tune`)
 
-## 3. Calibrate fan noise & anchors (`msi-ec tune`)
-
-Once the daemon is running, measure your laptop's idle thermal floor and PWM → RPM curve:
+Once a board profile is active, measure your laptop's idle thermal floor and PWM → RPM curve and apply directly:
 
 ```powershell
-msi-ec tune --sweep --out tuned.toml
+msi-ec tune --sweep --apply
 ```
 
 - `--sweep` tests four safe fan duties (`25%`, `40%`, `55%`, `70%`) using `preview_curve` with a hard `85 °C → 100%` / `90 °C → 130%` thermal safety backstop and a 10-second TTL, then restores Auto-Mode automatically.
-- Use `--dry-run` to sample only the current idle baseline without writing any test curves.
-- Merge the printed `quiet_max_rpm`, `balanced_max_rpm`, `[quiet_anchor]`, and `[max_anchor]` block into `C:\ProgramData\msi-oxide-ec\config.toml`, then apply live:
+- `--apply` merges `quiet_max_rpm`, `balanced_max_rpm`, `[quiet_anchor]`, and `[max_anchor]` into `C:\ProgramData\msi-oxide-ec\config.toml` and reloads the daemon atomically.
+- Use `--dry-run` to sample only the idle baseline, or `--out tuned.toml` to save the snippet without applying.
 
-```powershell
-msi-ec reload
-```
+## 4. Contribute Your Board Profile
 
-## 4. Contribute your board profile
-
-The easiest path is the **Submit `msi-ec probe` report** issue form ([`.github/ISSUE_TEMPLATE/board-probe.yml`](../.github/ISSUE_TEMPLATE/board-probe.yml)). It asks for your laptop model, the EC firmware string, fan count, the full `report.md`, the draft `boards/<board_id>.toml`, and whether you ran `--verify-writes`. A maintainer reviews it and adds the verified profile to `boards/`.
-
-You can also open a pull request adding `boards/<board_id>.toml` directly and paste the generated `report.md` summary into the PR description.
+Open the pre-filled GitHub Issue URL printed by `msi-ec onboard` (or use [`.github/ISSUE_TEMPLATE/board-probe.yml`](../.github/ISSUE_TEMPLATE/board-probe.yml)) and drag-and-drop your redacted `msi-oxide-ec-onboarding-<board>.md` file.

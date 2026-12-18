@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve, TopUpSchedule, Weekday};
 use msi_ec_protocol::{
-    BoardCapabilities, ContextHint, FanCurveSpec, FanTarget, NoiseBudget, OverrideDuration,
-    Request, Response, ShiftMode, StatusSnapshot, TelemetrySnapshot, WIRE_PROTOCOL_VERSION,
+    error_codes, BoardCapabilities, ContextHint, FanCurveSpec, FanTarget, NoiseBudget,
+    OverrideDuration, Request, Response, ShiftMode, StandbyStatus, StatusSnapshot,
+    TelemetrySnapshot, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::icon::{build_tray_icon, TrayVisualState};
@@ -251,6 +252,7 @@ pub struct TrayHandles {
 pub struct SharedState {
     pub pipe_name: String,
     pub latest_status: Option<StatusSnapshot>,
+    pub last_standby: Option<StandbyStatus>,
     pub last_error: Option<String>,
     pub last_action_msg: Option<String>,
     pub rules: TrayRulesConfig,
@@ -271,6 +273,7 @@ impl SharedState {
         Self {
             pipe_name,
             latest_status: None,
+            last_standby: None,
             last_error: None,
             last_action_msg: None,
             rules: TrayRulesConfig::load_or_default(),
@@ -584,8 +587,9 @@ impl TrayApp {
             ui.selectable_value(&mut self.tab, ActiveTab::Automation, "Settings");
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (pill_text, pill_col) = match status {
-                    Some(st) => {
+                let last_standby = self.shared.lock().unwrap().last_standby.clone();
+                let (pill_text, pill_col) = match (status, last_standby) {
+                    (Some(st), _) => {
                         let verified = st.last_receipt.as_ref().map(|r| r.verified).unwrap_or(true);
                         let fw = st.telemetry.firmware.chars().take(7).collect::<String>();
                         if verified {
@@ -594,7 +598,11 @@ impl TrayApp {
                             (format!("● Mismatch • {fw}"), COL_UNCAPPED)
                         }
                     }
-                    None => ("● Disconnected".to_owned(), p.text_muted),
+                    (None, Some(sb)) => {
+                        let fw = sb.firmware.chars().take(7).collect::<String>();
+                        (format!("● Standby • {fw}"), COL_UNCAPPED)
+                    }
+                    (None, None) => ("● Disconnected".to_owned(), p.text_muted),
                 };
                 egui::Frame::new()
                     .fill(p.well)
@@ -659,10 +667,11 @@ impl TrayApp {
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let (status, last_err, active_hint, caps, daemon_proto) = {
+        let (status, standby, last_err, active_hint, caps, daemon_proto) = {
             let g = self.shared.lock().unwrap();
             (
                 g.latest_status.clone(),
+                g.last_standby.clone(),
                 g.last_error.clone(),
                 g.last_hint.clone(),
                 g.capabilities.clone(),
@@ -674,6 +683,48 @@ impl TrayApp {
         let fn_swap_ok = fn_swap_supported(caps.as_ref());
 
         let Some(st) = status else {
+            if let Some(sb) = standby {
+                card_frame(p).show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Standby Mode (unsupported board)")
+                            .size(15.0)
+                            .strong()
+                            .color(COL_UNCAPPED),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Firmware: {}  •  Model: {} ({})",
+                            sb.firmware, sb.smbios_model, sb.smbios_board_id
+                        ))
+                        .size(12.5)
+                        .color(p.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "No EC writes are active. Run `msi-ec onboard` from an elevated \
+                             PowerShell prompt to probe this laptop, test a conservative Trial Mode, \
+                             and export an onboarding bundle.",
+                        )
+                        .size(12.0)
+                        .color(p.text_muted),
+                    );
+                    if let Some(rev) = sb.last_trial_revert_reason {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("Last trial revert: {rev}"))
+                                .size(11.5)
+                                .color(COL_UNCAPPED),
+                        );
+                    }
+                    ui.add_space(8.0);
+                    if ui.button("Refresh Status").clicked() {
+                        self.send_command(Request::GetStatus, "GetStatus");
+                    }
+                });
+                return;
+            }
             card_frame(p).show(ui, |ui| {
                 ui.label(
                     egui::RichText::new("Service not running")
@@ -710,11 +761,20 @@ impl TrayApp {
         }
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // 0. Daemon warnings (degraded state, protocol mismatch).
+            // 0. Daemon warnings (degraded state, Trial Mode, protocol mismatch).
             let banners: Vec<(String, egui::Color32)> = st
                 .state_warning
                 .iter()
                 .map(|w| (format!("⚠ {w}"), COL_UNCAPPED))
+                .chain(st.trial.iter().map(|t| {
+                    (
+                        format!(
+                            "Trial Mode ({}s remaining) — in-memory only; run `msi-ec onboard --commit` to keep",
+                            t.remaining_secs
+                        ),
+                        COL_UNCAPPED,
+                    )
+                }))
                 .chain(protocol_mismatch_note(daemon_proto).map(|n| (n, p.text_muted)))
                 .collect();
             for (text, col) in banners {
@@ -1572,6 +1632,9 @@ impl TrayApp {
                     ),
                 ));
             }
+            Ok(Response::Error(e)) if e.code == error_codes::STANDBY_MODE => {
+                out.push((true, "[WARN] ec_verify: skipped in Standby Mode".to_owned()));
+            }
             Ok(other) => out.push((false, format!("[FAIL] ec_verify: {other:?}"))),
             Err(e) => out.push((false, format!("[FAIL] ec_verify: {e}"))),
         }
@@ -1601,6 +1664,15 @@ impl TrayApp {
                         st.telemetry.cpu_temp_c,
                         st.telemetry.fan_rpm,
                         st.presence
+                    ),
+                ));
+            }
+            Ok(Response::Standby(sb)) => {
+                out.push((
+                    true,
+                    format!(
+                        "[WARN] standby_mode: Unsupported board ({}) — run `msi-ec onboard`",
+                        sb.firmware
                     ),
                 ));
             }
@@ -2255,10 +2327,11 @@ impl eframe::App for TrayApp {
 pub fn sync_tray_handles(
     tray: &mut TrayHandles,
     status: Option<&StatusSnapshot>,
+    standby: Option<&StandbyStatus>,
     visual_state: TrayVisualState,
 ) {
-    let (tooltip, menu_status) = match status {
-        Some(st) => {
+    let (tooltip, menu_status) = match (status, standby) {
+        (Some(st), _) => {
             let mode = if st.telemetry.cooler_boost {
                 "Cooler Boost"
             } else if st.auto_mode_enabled {
@@ -2286,7 +2359,11 @@ pub fn sync_tray_handles(
             );
             (tip, menu_str)
         }
-        None => (
+        (None, Some(sb)) => (
+            format!("Oxide EC: Standby ({}) — run msi-ec onboard", sb.firmware),
+            format!("Standby ({}) • run msi-ec onboard", sb.firmware),
+        ),
+        (None, None) => (
             "Oxide EC: disconnected".to_owned(),
             "Oxide EC: disconnected".to_owned(),
         ),
@@ -2863,6 +2940,7 @@ mod tests {
             top_up_revert_pct: None,
             top_up_target_pct: None,
             state_warning: None,
+            trial: None,
         }
     }
 

@@ -36,15 +36,22 @@ use windows::Win32::Foundation::{
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows::Win32::Security::{
+    CheckTokenMembership, CreateWellKnownSid, GetTokenInformation, RevertToSelf, TokenElevation,
+    WinBuiltinAdministratorsSid, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+    SECURITY_MAX_SID_SIZE, TOKEN_ELEVATION, TOKEN_QUERY,
+};
 use windows::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, ImpersonateNamedPipeClient,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT,
 };
-use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, OpenThreadToken, SetEvent, WaitForMultipleObjects, INFINITE,
+};
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// Pipe DACL: SYSTEM, Administrators and the pipe's owner (`OW`, the
@@ -78,9 +85,90 @@ const PIPE_BUFFER_BYTES: u32 = 64 * 1024;
 /// Read chunk size.
 const READ_CHUNK: usize = 8 * 1024;
 
+/// Caller privilege metadata resolved from the connected pipe client.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PeerIdentity {
+    /// True iff the connected pipe client's token is elevated AND a member
+    /// of `BUILTIN\Administrators`.
+    pub is_elevated_admin: bool,
+}
+
 /// Request handler invoked once per request line, possibly from several
 /// client threads at the same time.
-pub type RequestHandler = Arc<dyn Fn(Request) -> Response + Send + Sync + 'static>;
+pub type RequestHandler = Arc<dyn Fn(Request, PeerIdentity) -> Response + Send + Sync + 'static>;
+
+fn peer_is_elevated_admin(pipe: HANDLE) -> bool {
+    struct RevertGuard;
+    impl Drop for RevertGuard {
+        fn drop(&mut self) {
+            // SAFETY: always paired with a successful `ImpersonateNamedPipeClient`.
+            unsafe {
+                let _ = RevertToSelf();
+            }
+        }
+    }
+
+    // SAFETY: `pipe` is a connected server Named Pipe handle.
+    if unsafe { ImpersonateNamedPipeClient(pipe) }.is_err() {
+        return false;
+    }
+    let _revert = RevertGuard;
+
+    let mut token = HANDLE::default();
+    // SAFETY: `GetCurrentThread()` is a pseudo-handle; `token` is closed via `OwnedHandle`.
+    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, true, &mut token) }.is_err() {
+        return false;
+    }
+    let token = OwnedHandle(token);
+
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    // SAFETY: `elev` is sized for `TOKEN_ELEVATION`.
+    let elev_ok = unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenElevation,
+            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    }
+    .is_ok();
+    if !elev_ok || elev.TokenIsElevated == 0 {
+        return false;
+    }
+
+    let mut sid_buf = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
+    let mut sid_len = sid_buf.len() as u32;
+    // SAFETY: `sid_buf` has `SECURITY_MAX_SID_SIZE` bytes.
+    if unsafe {
+        CreateWellKnownSid(
+            WinBuiltinAdministratorsSid,
+            None,
+            Some(PSID(sid_buf.as_mut_ptr().cast())),
+            &mut sid_len,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+
+    let mut is_member = windows::core::BOOL::default();
+    // SAFETY: `token` is an impersonation token and `sid_buf` holds a valid SID.
+    if unsafe {
+        CheckTokenMembership(
+            Some(token.raw()),
+            PSID(sid_buf.as_mut_ptr().cast()),
+            &mut is_member,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    is_member.as_bool()
+}
 
 // ---------------------------------------------------------------------------
 // RAII wrappers
@@ -497,10 +585,13 @@ fn handle_line(
     let resp = match decode_line::<Request>(text) {
         Ok(req) => {
             debug!(?req, "pipe request");
+            let peer = PeerIdentity {
+                is_elevated_admin: peer_is_elevated_admin(pipe),
+            };
             let handler = Arc::clone(handler);
             // A panicking handler must not take the connection thread down
             // without an answer.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || handler(req)))
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || handler(req, peer)))
                 .unwrap_or_else(|_| {
                     Response::error(error_codes::INTERNAL, "request handler panicked")
                 })

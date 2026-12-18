@@ -21,19 +21,21 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use msi_ec_core::{
-    run_probe_readonly, AutoModeEngine, BoardProfile, BoardRegistry, ControllerConfig,
-    DaemonConfig, EcBackend, EcController, EcError, ExpectedState, FanCurve, MockEcBackend,
-    PolicyDecision, SmbiosInfo, SystemSignals,
+    dump_ec_ram, run_probe_readonly, run_probe_with_write_check_timed, run_rpm_formula_pulse,
+    AutoModeEngine, BoardProfile, BoardRegistry, ControllerConfig, DaemonConfig, EcBackend,
+    EcController, EcError, ExpectedState, FanCurve, MockEcBackend, PolicyDecision, ProbeEvent,
+    ProbeReport, RpmFormula, SmbiosInfo, SystemSignals,
 };
 use msi_ec_protocol::{
     error_codes, BoardCapabilities, FanCurveSpec, FanMode, FanTarget, NoiseBudget,
-    OverrideDuration, OverrideSpec, PresenceState, RegisterVerification, Request, Response,
-    ShiftMode, StatusSnapshot, VerificationReceipt, PIPE_NAME,
+    OnboardVerifyReport, OnboardingTrialStatus, OverrideDuration, OverrideSpec, PresenceState,
+    RegisterVerification, Request, Response, RpmFormulaWire, ShiftMode, StandbyReason,
+    StandbyStatus, StatusSnapshot, VerificationReceipt, PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
 use crate::os_power::{NoopOsPowerActuator, OsPowerActuator, WindowsOsPowerActuator};
-use crate::pipe::{PipeServer, RequestHandler};
+use crate::pipe::{PeerIdentity, PipeServer, RequestHandler};
 use crate::presence::PresenceTracker;
 use crate::state_store::{
     self, LocalWallClock, PersistedState, PersistedTopUp, DEFAULT_TOP_UP_UNPLUG_DEBOUNCE,
@@ -83,6 +85,11 @@ pub fn data_dir() -> PathBuf {
         .join("msi-oxide-ec")
 }
 
+/// `%ProgramData%\msi-oxide-ec`.
+pub fn default_data_dir() -> PathBuf {
+    data_dir()
+}
+
 /// `%ProgramData%\msi-oxide-ec\config.toml`.
 pub fn default_config_path() -> PathBuf {
     data_dir().join("config.toml")
@@ -106,22 +113,32 @@ pub fn default_boards_dir() -> PathBuf {
 }
 
 /// Loads the [`BoardRegistry`] (logging skipped files) and picks the profile
-/// matching `fw`, or fails with [`EcError::FirmwareMismatch`].
-pub fn resolve_board(boards_dir: Option<&Path>, fw: &str) -> Result<BoardProfile, EcError> {
+/// matching `fw`, also reporting whether it came from `boards/drafts/`.
+pub fn resolve_board_with_source(
+    boards_dir: Option<&Path>,
+    fw: &str,
+) -> Result<(BoardProfile, bool), EcError> {
     let registry = BoardRegistry::load(boards_dir);
     for (path, e) in registry.load_errors() {
         warn!(path = %path.display(), "skipping board profile: {e}");
     }
     match registry.find_for_firmware(fw) {
         Some(b) => {
+            let is_draft = registry.is_draft(b);
             info!(
                 board = %b.board_id,
                 model = %b.model,
                 firmware = %fw,
-                source = if registry.is_external(b) { "external file" } else { "embedded" },
+                source = if is_draft {
+                    "draft"
+                } else if registry.is_external(b) {
+                    "external file"
+                } else {
+                    "embedded"
+                },
                 "board profile selected"
             );
-            Ok(b.clone())
+            Ok((b.clone(), is_draft))
         }
         None => Err(EcError::FirmwareMismatch {
             board: "any known board".into(),
@@ -129,6 +146,12 @@ pub fn resolve_board(boards_dir: Option<&Path>, fw: &str) -> Result<BoardProfile
             actual: fw.to_owned(),
         }),
     }
+}
+
+/// Loads the [`BoardRegistry`] (logging skipped files) and picks the profile
+/// matching `fw`, or fails with [`EcError::FirmwareMismatch`].
+pub fn resolve_board(boards_dir: Option<&Path>, fw: &str) -> Result<BoardProfile, EcError> {
+    resolve_board_with_source(boards_dir, fw).map(|(b, _)| b)
 }
 
 /// Loads and validates the config at `path`. If the file does not exist, a
@@ -155,7 +178,7 @@ pub fn load_or_create_config(
             "# msi-oxide-ec daemon configuration. Every key is optional;\n\
              # missing keys use the built-in defaults shown here.\n\n{body}"
         );
-        std::fs::write(path, text)?;
+        crate::state_store::write_bytes_atomic(path, text.as_bytes())?;
         info!(path = %path.display(), "wrote default config");
         c
     };
@@ -293,7 +316,34 @@ fn apply_battery_health(t: &mut msi_ec_protocol::TelemetrySnapshot, h: BatteryHe
     t.battery_cycle_count = h.cycle_count;
 }
 
-struct State {
+#[derive(Debug, Clone)]
+struct CachedProbe {
+    probe_id: String,
+    firmware: String,
+    issued_at: Instant,
+    report: ProbeReport,
+    verified: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TrialState {
+    board: BoardProfile,
+    deadline: Instant,
+    rpm_formula: RpmFormulaWire,
+    gpu_fan: bool,
+    zero_rpm_hot_strikes: u8,
+    mismatch_strikes: u8,
+}
+
+struct State<B: EcBackend> {
+    controller: Option<Arc<EcController<Arc<B>>>>,
+    standby: Option<StandbyStatus>,
+    active_is_draft: bool,
+    committed_draft_path: Option<PathBuf>,
+    cached_probe: Option<CachedProbe>,
+    trial: Option<TrialState>,
+    next_probe_seq: u64,
+    onboarding_events: Vec<ProbeEvent>,
     engine: AutoModeEngine,
     presence: PresenceTracker,
     sensors: Box<dyn OsSensors>,
@@ -348,8 +398,10 @@ struct State {
 }
 
 struct Shared<B: EcBackend> {
-    controller: EcController<B>,
+    backend: Arc<B>,
     firmware: String,
+    controller_config: ControllerConfig,
+    boards_dir: Option<PathBuf>,
     /// Source for `reload_config`.
     config_path: PathBuf,
     /// Crash-safe top-up state (`None`: in-memory only).
@@ -359,10 +411,31 @@ struct Shared<B: EcBackend> {
     top_up_unplug_debounce: Duration,
     /// SMBIOS identity for `probe_hardware` (lazily read from WMI).
     smbios: Mutex<Option<SmbiosInfo>>,
-    state: Mutex<State>,
+    state: Mutex<State<B>>,
     wake: Condvar,
     epoch: Instant,
     tick_interval: Duration,
+}
+
+fn standby_error() -> Response {
+    Response::error(
+        error_codes::STANDBY_MODE,
+        "daemon is in Standby Mode (no active board profile); run `msi-ec onboard`",
+    )
+}
+
+fn formula_from_wire(w: RpmFormulaWire) -> RpmFormula {
+    match w {
+        RpmFormulaWire::PeriodDivisor => RpmFormula::PeriodDivisor,
+        RpmFormulaWire::LinearFactor => RpmFormula::LinearFactor,
+    }
+}
+
+fn formula_to_wire(f: RpmFormula) -> RpmFormulaWire {
+    match f {
+        RpmFormula::PeriodDivisor => RpmFormulaWire::PeriodDivisor,
+        RpmFormula::LinearFactor => RpmFormulaWire::LinearFactor,
+    }
 }
 
 /// Which registers an `applied` receipt audits after the tick.
@@ -374,6 +447,9 @@ enum Audit {
 }
 
 fn ec_error_response(e: &EcError) -> Response {
+    if matches!(e, EcError::Unsupported("daemon is in Standby Mode")) {
+        return standby_error();
+    }
     let code = match e {
         EcError::VerificationMismatch { .. } => error_codes::VERIFICATION_FAILED,
         EcError::FirmwareMismatch { .. } => error_codes::UNSUPPORTED_FIRMWARE,
@@ -439,7 +515,7 @@ fn merge_override(
 }
 
 impl<B: EcBackend> Shared<B> {
-    fn lock_state(&self) -> MutexGuard<'_, State> {
+    fn lock_state(&self) -> MutexGuard<'_, State<B>> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -447,19 +523,22 @@ impl<B: EcBackend> Shared<B> {
         self.epoch.elapsed().as_secs_f64()
     }
 
-    fn wake(&self, st: &mut State) {
+    fn wake(&self, st: &mut State<B>) {
         st.wake_pending = true;
         self.wake.notify_all();
     }
 
-    fn should_pause_for_standby(st: &State) -> bool {
+    fn should_pause_for_standby(st: &State<B>) -> bool {
         !st.presence.display_on()
             && !(st.engine.config().away_boost_enabled
                 && st.presence.lid_open()
                 && st.last_os.ac_online)
     }
 
-    fn enter_standby_locked(&self, st: &mut State) {
+    fn enter_standby_locked(&self, st: &mut State<B>) {
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return;
+        };
         let os = st.sensors.sample();
         st.last_os = os;
         st.presence.set_ac_online(os.ac_online);
@@ -477,13 +556,13 @@ impl<B: EcBackend> Shared<B> {
         } else {
             ShiftMode::MaxBattery
         };
-        if let Err(e) = self.controller.set_cooler_boost(false) {
+        if let Err(e) = ctrl.set_cooler_boost(false) {
             warn!("standby handover: failed to disable cooler boost: {e}");
         }
-        if let Err(e) = self.controller.set_shift_mode(shift) {
+        if let Err(e) = ctrl.set_shift_mode(shift) {
             warn!("standby handover: failed to set shift mode: {e}");
         }
-        if let Err(e) = self.controller.set_fan_mode(FanMode::Auto) {
+        if let Err(e) = ctrl.set_fan_mode(FanMode::Auto) {
             warn!("standby handover: failed to set FanMode::Auto: {e}");
         }
         st.expected.shift_mode = Some(shift);
@@ -502,7 +581,10 @@ impl<B: EcBackend> Shared<B> {
     /// Ends an active top-up once the battery reached `top_up_complete_pct`
     /// or AC has been gone for `top_up_unplug_debounce`, restoring the revert
     /// limit. A failed write keeps the top-up active so the next tick retries.
-    fn check_top_up_locked(&self, st: &mut State, os: OsSample) {
+    fn check_top_up_locked(&self, st: &mut State<B>, os: OsSample) {
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return;
+        };
         if !st.top_up_active {
             return;
         }
@@ -537,7 +619,7 @@ impl<B: EcBackend> Shared<B> {
         let revert = st
             .top_up_revert_pct
             .unwrap_or_else(|| Self::fallback_revert_pct(st));
-        match self.controller.set_charge_limit(revert) {
+        match ctrl.set_charge_limit(revert) {
             Ok(v) => {
                 self.clear_top_up_locked(st);
                 st.expected.charge_limit_pct = Some(revert);
@@ -552,7 +634,7 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
-    fn fallback_revert_pct(st: &State) -> u8 {
+    fn fallback_revert_pct(st: &State<B>) -> u8 {
         st.engine
             .config()
             .default_charge_limit_pct
@@ -561,14 +643,14 @@ impl<B: EcBackend> Shared<B> {
 
     /// When a pending AC-offline debounce expires (the standby ticker must
     /// wake for it even though it otherwise sleeps until an event).
-    fn top_up_debounce_deadline(&self, st: &State) -> Option<Instant> {
+    fn top_up_debounce_deadline(&self, st: &State<B>) -> Option<Instant> {
         st.top_up_ac_offline_since
             .filter(|_| st.top_up_active)
             .map(|since| since + self.top_up_unplug_debounce)
     }
 
     /// The active top-up as it is (or would be) persisted.
-    fn current_top_up(st: &State) -> Option<PersistedTopUp> {
+    fn current_top_up(st: &State<B>) -> Option<PersistedTopUp> {
         if !st.top_up_active {
             return None;
         }
@@ -583,6 +665,7 @@ impl<B: EcBackend> Shared<B> {
     /// `state.json` when both are `None`. A no-op without a state path.
     fn persist_top_up_state(
         &self,
+        st: &State<B>,
         top_up: Option<PersistedTopUp>,
         last_scheduled_top_up_date: Option<&str>,
     ) -> Result<(), String> {
@@ -593,11 +676,16 @@ impl<B: EcBackend> Shared<B> {
             state_store::remove(path);
             return Ok(());
         }
+        let board_id = st
+            .controller
+            .as_ref()
+            .map(|c| c.board().board_id.clone())
+            .unwrap_or_default();
         state_store::save(
             path,
             &PersistedState {
                 schema_version: STATE_SCHEMA_VERSION,
-                board_id: self.controller.board().board_id.clone(),
+                board_id,
                 top_up,
                 last_scheduled_top_up_date: last_scheduled_top_up_date.map(str::to_owned),
             },
@@ -606,8 +694,10 @@ impl<B: EcBackend> Shared<B> {
     }
 
     /// Persists "no active top-up" (keeping the last scheduled date).
-    fn persist_no_top_up_locked(&self, st: &State) {
-        if let Err(e) = self.persist_top_up_state(None, st.last_scheduled_top_up_date.as_deref()) {
+    fn persist_no_top_up_locked(&self, st: &State<B>) {
+        if let Err(e) =
+            self.persist_top_up_state(st, None, st.last_scheduled_top_up_date.as_deref())
+        {
             warn!("cannot update persisted top-up state: {e}");
         }
     }
@@ -615,7 +705,7 @@ impl<B: EcBackend> Shared<B> {
     /// Forgets the top-up in memory and on disk (the persisted state is now
     /// known-good, so any earlier state warning is resolved too). Callers
     /// own the EC write and `expected.charge_limit_pct`.
-    fn clear_top_up_locked(&self, st: &mut State) {
+    fn clear_top_up_locked(&self, st: &mut State<B>) {
         st.top_up_active = false;
         st.top_up_revert_pct = None;
         st.top_up_target_pct = None;
@@ -631,11 +721,14 @@ impl<B: EcBackend> Shared<B> {
     /// the raised limit is provably ours); otherwise the state is dropped and
     /// the user's cap is left alone. Unreadable state is reported via
     /// `state_warning` and kept on disk for inspection.
-    fn recover_top_up_locked(&self, st: &mut State) {
+    fn recover_top_up_locked(&self, st: &mut State<B>) {
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return;
+        };
         let Some(path) = self.state_path.as_deref() else {
             return;
         };
-        let untrusted = |st: &mut State, why: String| {
+        let untrusted = |st: &mut State<B>, why: String| {
             warn!("{why}; EC charge limit left untouched");
             st.state_warning = Some(format!(
                 "Persisted top-up state ignored: {why}. The charge limit was left unchanged."
@@ -646,7 +739,7 @@ impl<B: EcBackend> Shared<B> {
             Ok(Some(s)) => s,
             Err(e) => return untrusted(st, e),
         };
-        let board = self.controller.board();
+        let board = ctrl.board();
         if persisted.board_id != board.board_id {
             warn!(
                 persisted = %persisted.board_id,
@@ -673,7 +766,7 @@ impl<B: EcBackend> Shared<B> {
                 format!("{}: target {target}% <= revert {revert}%", path.display()),
             );
         }
-        match self.controller.read_charge_limit() {
+        match ctrl.read_charge_limit() {
             Ok(Some(cur)) if cur == target => {}
             Ok(cur) => {
                 info!(
@@ -687,7 +780,7 @@ impl<B: EcBackend> Shared<B> {
             Err(e) => return untrusted(st, format!("cannot read the EC charge limit: {e}")),
         }
         if let Some(why) = top_up.expiry_reason(state_store::now_unix_secs()) {
-            match self.controller.set_charge_limit(revert) {
+            match ctrl.set_charge_limit(revert) {
                 Ok(_) => {
                     info!("persisted top-up expired ({why}): charge limit restored to {revert}%");
                     st.expected.charge_limit_pct = Some(revert);
@@ -718,11 +811,15 @@ impl<B: EcBackend> Shared<B> {
     /// * Keyboard backlight / Win/Fn swap: `expected` adopts the new value.
     ///
     /// No-op unless an event is pending. Never writes to the EC.
-    fn adopt_hardware_hotkeys_locked(&self, st: &mut State) {
+    fn adopt_hardware_hotkeys_locked(&self, st: &mut State<B>) {
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            st.hotkey_pending = false;
+            return;
+        };
         if !std::mem::take(&mut st.hotkey_pending) {
             return;
         }
-        match self.controller.read_cooler_boost() {
+        match ctrl.read_cooler_boost() {
             Ok(on) if st.expected.cooler_boost.is_some_and(|e| e != on) => {
                 let now = self.now();
                 if on {
@@ -750,7 +847,7 @@ impl<B: EcBackend> Shared<B> {
             Err(e) => warn!("hotkey adoption: reading Cooler Boost failed: {e}"),
         }
         if let Some(want) = st.expected.keyboard_backlight {
-            match self.controller.read_keyboard_backlight() {
+            match ctrl.read_keyboard_backlight() {
                 Ok(Some(level)) if level != want => {
                     info!(
                         from = want,
@@ -766,7 +863,7 @@ impl<B: EcBackend> Shared<B> {
             }
         }
         if let Some(want) = st.expected.fn_swapped {
-            match self.controller.read_fn_swap() {
+            match ctrl.read_fn_swap() {
                 Ok(Some(swapped)) if swapped != want => {
                     info!(swapped, "Win/Fn swap changed by hardware key: adopted");
                     st.expected.fn_swapped = Some(swapped);
@@ -790,18 +887,44 @@ impl<B: EcBackend> Shared<B> {
     }
 
     /// Read-only probe of the live EC (serialised with policy traffic).
-    fn probe_hardware(&self) -> Response {
-        info!("IPC: probe_hardware");
+    fn probe_hardware(&self, include_ec_dump: bool) -> Response {
+        info!(include_ec_dump, "IPC: probe_hardware");
         let smbios = self.smbios();
-        let _st = self.lock_state();
-        match run_probe_readonly(self.controller.backend(), smbios) {
-            Ok(r) => Response::ProbeReport {
-                draft_toml: r.to_draft_toml(),
-                markdown: r.to_markdown_report(),
-                firmware: r.firmware.clone(),
-                board_id: r.board_id(),
-                fan_count: r.fan_count(),
-            },
+        let mut st = self.lock_state();
+        match run_probe_readonly(self.backend.as_ref(), smbios) {
+            Ok(mut r) => {
+                if include_ec_dump {
+                    let (delay, budget) = if self.controller_config.min_write_spacing.is_zero() {
+                        (Duration::ZERO, Duration::from_secs(5))
+                    } else {
+                        (Duration::from_millis(200), Duration::from_secs(10))
+                    };
+                    r.ec_dump = Some(dump_ec_ram(self.backend.as_ref(), 3, delay, 8, budget));
+                }
+                r.events.extend(st.onboarding_events.iter().cloned());
+                st.next_probe_seq += 1;
+                let probe_id = format!("probe-{}", st.next_probe_seq);
+                let draft_toml = r.to_draft_toml();
+                let markdown = r.to_markdown_report();
+                let firmware = r.firmware.clone();
+                let board_id = r.board_id();
+                let fan_count = r.fan_count();
+                st.cached_probe = Some(CachedProbe {
+                    probe_id: probe_id.clone(),
+                    firmware: firmware.clone(),
+                    issued_at: Instant::now(),
+                    report: r,
+                    verified: false,
+                });
+                Response::ProbeReport {
+                    draft_toml,
+                    markdown,
+                    firmware,
+                    board_id,
+                    fan_count,
+                    probe_id: Some(probe_id),
+                }
+            }
             Err(e) => {
                 warn!("probe_hardware failed: {e}");
                 ec_error_response(&e)
@@ -809,16 +932,343 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
+    #[allow(clippy::result_large_err)]
+    fn require_admin(peer: PeerIdentity) -> Result<(), Response> {
+        if peer.is_elevated_admin {
+            Ok(())
+        } else {
+            Err(Response::error(
+                error_codes::ADMIN_REQUIRED,
+                "administrator privileges required (run from an elevated PowerShell)",
+            ))
+        }
+    }
+
+    fn onboard_verify(
+        &self,
+        probe_id: &str,
+        include_ec_dump: bool,
+        peer: PeerIdentity,
+    ) -> Response {
+        if let Err(r) = Self::require_admin(peer) {
+            return r;
+        }
+        info!(probe_id, include_ec_dump, "IPC: onboard_verify");
+        let smbios = self.smbios();
+        let mut st = self.lock_state();
+        let Some(cached) = st.cached_probe.as_ref() else {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "no cached probe; run probe_hardware first",
+            );
+        };
+        if cached.probe_id != probe_id {
+            return Response::error(
+                error_codes::INVALID_ARGUMENT,
+                format!("probe_id {probe_id:?} does not match active probe"),
+            );
+        }
+        if cached.issued_at.elapsed() > Duration::from_secs(15 * 60) {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "cached probe expired; re-run probe_hardware",
+            );
+        }
+        if cached.firmware != self.firmware {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "EC firmware changed since probe; re-run probe_hardware",
+            );
+        }
+        let baseline_dump = if include_ec_dump {
+            cached.report.ec_dump.clone().or_else(|| {
+                let (delay, budget) = if self.controller_config.min_write_spacing.is_zero() {
+                    (Duration::ZERO, Duration::from_secs(5))
+                } else {
+                    (Duration::from_millis(200), Duration::from_secs(10))
+                };
+                Some(dump_ec_ram(self.backend.as_ref(), 3, delay, 8, budget))
+            })
+        } else {
+            None
+        };
+
+        let settle = self.controller_config.min_write_spacing;
+        let mut report =
+            match run_probe_with_write_check_timed(self.backend.as_ref(), smbios, settle) {
+                Ok(r) => r,
+                Err(e) => {
+                    st.onboarding_events.push(ProbeEvent {
+                        step: "onboard_verify".into(),
+                        operation: "write_check".into(),
+                        register: None,
+                        detail: e.to_string(),
+                        reverted: Some(true),
+                        readback: None,
+                    });
+                    return ec_error_response(&e);
+                }
+            };
+        let pulse_dur = if self.controller_config.min_write_spacing.is_zero() {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(2500)
+        };
+        let pulse = run_rpm_formula_pulse(self.backend.as_ref(), baseline_dump.as_ref(), pulse_dur);
+        report.ec_dump = baseline_dump;
+        report.pulse_diff = pulse.pulse_diff;
+        st.onboarding_events.extend(pulse.events.iter().cloned());
+        report.events.extend(st.onboarding_events.iter().cloned());
+
+        let write_checks_ok = !report.write_checks.is_empty()
+            && report
+                .write_checks
+                .iter()
+                .all(|c| c.writable() && c.restored());
+        let markdown = report.to_markdown_report();
+        if let Some(c) = st.cached_probe.as_mut() {
+            c.report = report;
+            c.verified = true;
+        }
+        Response::OnboardVerified(OnboardVerifyReport {
+            probe_id: probe_id.to_owned(),
+            write_checks_ok,
+            detected_rpm_formula: pulse.detected_formula.map(formula_to_wire),
+            ambiguous_rpm: pulse.ambiguous,
+            cpu_raw_before: pulse.cpu_raw_before,
+            cpu_raw_during: pulse.cpu_raw_during,
+            markdown,
+        })
+    }
+
+    fn onboard_start_trial(
+        &self,
+        probe_id: &str,
+        gpu_fan: bool,
+        rpm_formula: RpmFormulaWire,
+        duration_secs: Option<u32>,
+        peer: PeerIdentity,
+    ) -> Response {
+        if let Err(r) = Self::require_admin(peer) {
+            return r;
+        }
+        info!(probe_id, gpu_fan, ?rpm_formula, "IPC: onboard_start_trial");
+        let mut st = self.lock_state();
+        if st.controller.is_some() && st.trial.is_none() {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "a board profile is already active",
+            );
+        }
+        let Some(cached) = st.cached_probe.as_ref() else {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "no cached probe; run probe_hardware first",
+            );
+        };
+        if cached.probe_id != probe_id {
+            return Response::error(
+                error_codes::INVALID_ARGUMENT,
+                format!("probe_id {probe_id:?} does not match active probe"),
+            );
+        }
+        let board = match cached
+            .report
+            .build_conservative_profile(gpu_fan, formula_from_wire(rpm_formula))
+        {
+            Ok(b) => b,
+            Err(e) => return ec_error_response(&e),
+        };
+
+        let config = DaemonConfig::default();
+        if let Err(e) = config.validate(&board) {
+            return Response::error(error_codes::INVALID_CONFIG, e.to_string());
+        }
+
+        let ctrl = Arc::new(EcController::with_config(
+            Arc::clone(&self.backend),
+            board.clone(),
+            self.controller_config,
+        ));
+        if let Err(e) = ctrl
+            .set_cooler_boost(false)
+            .and_then(|_| ctrl.apply_fan_curve(&config.safe_fallback_curve))
+        {
+            let _ = ctrl.set_cooler_boost(false);
+            let _ = ctrl.set_fan_mode(FanMode::Auto);
+            st.onboarding_events.push(ProbeEvent {
+                step: "trial_start".into(),
+                operation: "startup_safety_apply".into(),
+                register: None,
+                detail: e.to_string(),
+                reverted: Some(true),
+                readback: None,
+            });
+            return ec_error_response(&e);
+        }
+
+        let secs = u64::from(duration_secs.unwrap_or(180).clamp(30, 600));
+        st.controller = Some(ctrl);
+        st.standby = None;
+        st.active_is_draft = false;
+        st.engine = AutoModeEngine::new(config.clone());
+        st.expected = ExpectedState {
+            shift_mode: None,
+            fan_mode: Some(FanMode::Advanced),
+            cooler_boost: Some(false),
+            fan_curve: Some(config.safe_fallback_curve),
+            gpu_fan_curve: None,
+            ..Default::default()
+        };
+        st.gpu_curve_writable = false;
+        st.gpu_write_mismatch_strikes = 0;
+        st.gpu_write_pending = false;
+        st.force_reapply = true;
+        st.trial = Some(TrialState {
+            board: board.clone(),
+            deadline: Instant::now() + Duration::from_secs(secs),
+            rpm_formula,
+            gpu_fan,
+            zero_rpm_hot_strikes: 0,
+            mismatch_strikes: 0,
+        });
+        if let Err(e) = self.tick_locked(&mut st) {
+            warn!("initial trial tick failed (reverting to standby): {e}");
+            self.revert_to_standby_locked(&mut st, format!("initial trial tick failed: {e}"));
+            return ec_error_response(&e);
+        }
+        self.wake(&mut st);
+        Response::TrialStarted(OnboardingTrialStatus {
+            remaining_secs: secs,
+            board_id: board.board_id,
+            firmware: self.firmware.clone(),
+            rpm_formula,
+            gpu_fan,
+        })
+    }
+
+    fn onboard_commit(&self, peer: PeerIdentity) -> Response {
+        if let Err(r) = Self::require_admin(peer) {
+            return r;
+        }
+        info!("IPC: onboard_commit");
+        let mut st = self.lock_state();
+        let Some(trial) = st.trial.as_ref() else {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "no active onboarding trial to commit",
+            );
+        };
+        let boards_dir = self.boards_dir.clone().unwrap_or_else(default_boards_dir);
+        let drafts_dir = boards_dir.join("drafts");
+        let slug: String = trial
+            .board
+            .board_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let path = drafts_dir.join(format!("draft-{slug}.toml"));
+        let toml_body = match trial.board.to_toml_string() {
+            Ok(s) => s,
+            Err(e) => return ec_error_response(&e),
+        };
+        if let Err(e) = crate::state_store::write_bytes_atomic(&path, toml_body.as_bytes()) {
+            return Response::error(
+                error_codes::INTERNAL,
+                format!("failed to write {}: {e}", path.display()),
+            );
+        }
+        let board_id = trial.board.board_id.clone();
+        st.trial = None;
+        st.active_is_draft = true;
+        st.committed_draft_path = Some(path.clone());
+        Response::BoardCommitted {
+            path: path.display().to_string(),
+            board_id,
+            firmware: self.firmware.clone(),
+        }
+    }
+
+    fn onboard_revert(&self, peer: PeerIdentity) -> Response {
+        if let Err(r) = Self::require_admin(peer) {
+            return r;
+        }
+        info!("IPC: onboard_revert");
+        let mut st = self.lock_state();
+        if st.controller.is_none() {
+            return Response::BoardReverted {
+                note: "already in Standby Mode".into(),
+            };
+        }
+        if st.trial.is_none() && !st.active_is_draft {
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                "active board is an embedded/explicit profile, not an onboarding draft",
+            );
+        }
+        if let Some(path) = st.committed_draft_path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+        st.active_is_draft = false;
+        self.revert_to_standby_locked(&mut st, "reverted by user".into());
+        Response::BoardReverted {
+            note: "reverted to EC Auto and returned to Standby Mode".into(),
+        }
+    }
+
+    fn revert_to_standby_locked(&self, st: &mut State<B>, reason: String) {
+        if let Some(ctrl) = st.controller.take() {
+            let _ = ctrl.set_cooler_boost(false);
+            let _ = ctrl.set_fan_mode(FanMode::Auto);
+        }
+        let _ = st.os_power.restore();
+        st.trial = None;
+        st.preview_curve = None;
+        st.in_standby = false;
+        st.expected = ExpectedState::default();
+        st.onboarding_events.push(ProbeEvent {
+            step: "trial".into(),
+            operation: "revert_to_standby".into(),
+            register: None,
+            detail: reason.clone(),
+            reverted: Some(true),
+            readback: None,
+        });
+        let smbios = self.smbios();
+        let registry = BoardRegistry::load(self.boards_dir.as_deref());
+        let boards_dir = self
+            .boards_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| default_boards_dir().display().to_string());
+        st.standby = Some(StandbyStatus {
+            reason: StandbyReason::UnsupportedBoard,
+            firmware: self.firmware.clone(),
+            smbios_model: smbios.model,
+            smbios_board_id: smbios.board_id,
+            known_prefixes: registry.known_prefixes(),
+            boards_dir,
+            last_trial_revert_reason: Some(reason),
+        });
+    }
+
     /// Writes `curve` to the GPU fan bank. A read-back mismatch is not an
     /// error here: it counts a strike (see [`Self::record_gpu_mismatch`]) and
     /// the write is retried on the next tick. Other errors propagate.
     fn write_gpu_curve_locked(
         &self,
-        st: &mut State,
+        ctrl: &EcController<Arc<B>>,
+        st: &mut State<B>,
         curve: &FanCurve,
         ops: &mut Vec<RegisterVerification>,
     ) -> Result<(), EcError> {
-        match self.controller.apply_gpu_fan_curve(curve) {
+        match ctrl.apply_gpu_fan_curve(curve) {
             Ok(r) => {
                 st.gpu_write_mismatch_strikes = 0;
                 st.gpu_write_pending = false;
@@ -837,7 +1287,7 @@ impl<B: EcBackend> Shared<B> {
     /// Counts a GPU curve verification failure; at
     /// [`GPU_MISMATCH_STRIKE_LIMIT`] GPU curve control is downgraded to
     /// read-only for good (resume / reapply never re-enable it).
-    fn record_gpu_mismatch(st: &mut State, e: &EcError) {
+    fn record_gpu_mismatch(st: &mut State<B>, e: &EcError) {
         st.gpu_write_mismatch_strikes = st.gpu_write_mismatch_strikes.saturating_add(1);
         if st.gpu_write_mismatch_strikes < GPU_MISMATCH_STRIKE_LIMIT {
             st.gpu_write_pending = true;
@@ -867,8 +1317,13 @@ impl<B: EcBackend> Shared<B> {
     /// record the intended state. Returns the write receipt and decision.
     fn tick_locked(
         &self,
-        st: &mut State,
+        st: &mut State<B>,
     ) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
+        let ctrl = st
+            .controller
+            .as_ref()
+            .cloned()
+            .ok_or(EcError::Unsupported("daemon is in Standby Mode"))?;
         let os = st.sensors.sample();
         st.last_os = os;
         self.check_top_up_locked(st, os);
@@ -880,7 +1335,7 @@ impl<B: EcBackend> Shared<B> {
         st.presence.set_ac_online(os.ac_online);
         st.presence.set_cpu_idle(os.cpu_util_pct < low_load);
 
-        let mut telem = self.controller.read_telemetry_ec(
+        let mut telem = ctrl.read_telemetry_ec(
             os.ac_online,
             os.battery_pct,
             os.charge_rate_mw,
@@ -953,26 +1408,23 @@ impl<B: EcBackend> Shared<B> {
         let mut ops = Vec::new();
         let mut result: Result<(), EcError> = (|| {
             if d.should_write_shift || reapply || shift_drift {
-                ops.push(self.controller.set_shift_mode(d.shift_mode)?);
+                ops.push(ctrl.set_shift_mode(d.shift_mode)?);
             }
             if active_preview.is_none() && (d.should_write_curve || reapply || curve_drift) {
-                ops.extend(self.controller.apply_fan_curve(&d.curve)?.operations);
+                ops.extend(ctrl.apply_fan_curve(&d.curve)?.operations);
             } else if active_preview.is_some() && (reapply || curve_drift) {
-                ops.extend(self.controller.apply_fan_curve(&target_curve)?.operations);
+                ops.extend(ctrl.apply_fan_curve(&target_curve)?.operations);
             }
             Ok(())
         })();
         if result.is_ok() && st.gpu_curve_writable {
             let policy_write = active_gpu_preview.is_none() && d.should_write_gpu_curve;
             if policy_write || reapply || curve_drift || st.gpu_write_pending {
-                result = self.write_gpu_curve_locked(st, &target_gpu_curve, &mut ops);
+                result = self.write_gpu_curve_locked(&ctrl, st, &target_gpu_curve, &mut ops);
             }
         }
         if result.is_ok() && (reapply || boost_drift) {
-            result = self
-                .controller
-                .set_cooler_boost(d.cooler_boost)
-                .map(|v| ops.push(v));
+            result = ctrl.set_cooler_boost(d.cooler_boost).map(|v| ops.push(v));
         }
 
         st.expected.shift_mode = Some(d.shift_mode);
@@ -987,6 +1439,48 @@ impl<B: EcBackend> Shared<B> {
                 }
             }
         }
+
+        // Trial Mode dead-man's switch: auto-revert to EC Auto + Standby on
+        // expiry, thermal/tach anomaly, or repeated verification mismatch.
+        if let Some(trial) = st.trial.as_mut() {
+            let crit = st.engine.config().critical_temp_c;
+            let mut revert_why: Option<String> = None;
+            if Instant::now() >= trial.deadline {
+                revert_why = Some("trial window expired without commit".into());
+            } else if telem.cpu_temp_c == 0 || telem.cpu_temp_c >= crit {
+                revert_why = Some(format!(
+                    "telemetry anomaly / critical temp ({} C)",
+                    telem.cpu_temp_c
+                ));
+            } else {
+                if telem.cpu_temp_c >= 80 && telem.fan_rpm == 0 {
+                    trial.zero_rpm_hot_strikes = trial.zero_rpm_hot_strikes.saturating_add(1);
+                    if trial.zero_rpm_hot_strikes >= 3 {
+                        revert_why = Some("fan RPM stayed 0 at >= 80 C".into());
+                    }
+                } else {
+                    trial.zero_rpm_hot_strikes = 0;
+                }
+                if revert_why.is_none() {
+                    if let Err(ref e) = result {
+                        trial.mismatch_strikes = trial.mismatch_strikes.saturating_add(1);
+                        if trial.mismatch_strikes >= 3 {
+                            revert_why = Some(format!("repeated EC verification failure: {e}"));
+                        }
+                    } else {
+                        trial.mismatch_strikes = 0;
+                    }
+                }
+            }
+            if let Some(why) = revert_why {
+                warn!(reason = %why, "onboarding trial auto-reverting to Standby Mode");
+                self.revert_to_standby_locked(st, why);
+                return Err(EcError::Unsupported(
+                    "onboarding trial auto-reverted to Standby Mode",
+                ));
+            }
+        }
+
         if let Err(e) = result {
             st.force_reapply = true;
             return Err(e);
@@ -1006,6 +1500,11 @@ impl<B: EcBackend> Shared<B> {
         mutate: impl FnOnce(&mut AutoModeEngine, f64),
     ) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
         let mut st = self.lock_state();
+        let ctrl = st
+            .controller
+            .as_ref()
+            .cloned()
+            .ok_or(EcError::Unsupported("daemon is in Standby Mode"))?;
         // Adopt a pending hardware-key change first, so this explicit
         // request is applied on top of it rather than undone by it.
         self.adopt_hardware_hotkeys_locked(&mut st);
@@ -1023,16 +1522,29 @@ impl<B: EcBackend> Shared<B> {
             },
             Audit::Full => e.clone(),
         };
-        let audit = self.controller.verify_expected_state(&scope)?;
+        let audit = ctrl.verify_expected_state(&scope)?;
         let r = merge_receipts(written, audit);
         st.last_receipt = Some(r.clone());
         Ok((r, d))
     }
 
-    fn status(&self) -> Result<StatusSnapshot, EcError> {
+    fn status(&self) -> Result<Response, EcError> {
         let st = self.lock_state();
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return Ok(Response::Standby(st.standby.clone().unwrap_or_else(|| {
+                StandbyStatus {
+                    reason: StandbyReason::UnsupportedBoard,
+                    firmware: self.firmware.clone(),
+                    smbios_model: String::new(),
+                    smbios_board_id: String::new(),
+                    known_prefixes: Vec::new(),
+                    boards_dir: default_boards_dir().display().to_string(),
+                    last_trial_revert_reason: None,
+                }
+            })));
+        };
         let os = st.last_os;
-        let mut telemetry = self.controller.read_telemetry_ec(
+        let mut telemetry = ctrl.read_telemetry_ec(
             os.ac_online,
             os.battery_pct,
             os.charge_rate_mw,
@@ -1043,7 +1555,17 @@ impl<B: EcBackend> Shared<B> {
         telemetry.os_epp_percent = epp;
         telemetry.os_boost_mode = boost;
         let d = st.last_decision.as_ref();
-        Ok(StatusSnapshot {
+        let trial = st.trial.as_ref().map(|t| OnboardingTrialStatus {
+            remaining_secs: t
+                .deadline
+                .saturating_duration_since(Instant::now())
+                .as_secs(),
+            board_id: t.board.board_id.clone(),
+            firmware: self.firmware.clone(),
+            rpm_formula: t.rpm_formula,
+            gpu_fan: t.gpu_fan,
+        });
+        Ok(Response::Status(StatusSnapshot {
             telemetry,
             auto_mode_enabled: st.engine.active_override().is_none(),
             noise_budget: d.map_or(st.engine.config().default_noise_budget, |d| {
@@ -1058,13 +1580,14 @@ impl<B: EcBackend> Shared<B> {
             top_up_revert_pct: st.top_up_revert_pct.filter(|_| st.top_up_active),
             top_up_target_pct: st.top_up_target_pct.filter(|_| st.top_up_active),
             state_warning: st.state_warning.clone(),
-        })
+            trial,
+        }))
     }
 
     /// Records a single verified preference write as the last receipt.
     fn preference_applied(
         &self,
-        st: &mut State,
+        st: &mut State<B>,
         v: RegisterVerification,
         note: String,
     ) -> Response {
@@ -1108,10 +1631,17 @@ impl<B: EcBackend> Shared<B> {
     }
 
     fn reload_config(&self) -> Response {
+        let ctrl = {
+            let st = self.lock_state();
+            match st.controller.as_ref().cloned() {
+                Some(c) => c,
+                None => return standby_error(),
+            }
+        };
         let path = self.config_path.display().to_string();
         info!(%path, "IPC: reload_config");
         let loaded = DaemonConfig::from_path(&self.config_path)
-            .and_then(|c| c.validate(self.controller.board()).map(|()| c));
+            .and_then(|c| c.validate(ctrl.board()).map(|()| c));
         let new_cfg = match loaded {
             Ok(c) => c,
             Err(e) => {
@@ -1126,10 +1656,23 @@ impl<B: EcBackend> Shared<B> {
     }
 
     fn save_config(&self, toml_str: &str) -> Response {
+        let ctrl = {
+            let st = self.lock_state();
+            if st.trial.is_some() {
+                return Response::error(
+                    error_codes::STANDBY_MODE,
+                    "commit onboarding trial (`msi-ec onboard --commit`) before saving config.toml",
+                );
+            }
+            match st.controller.as_ref().cloned() {
+                Some(c) => c,
+                None => return standby_error(),
+            }
+        };
         let path = self.config_path.display().to_string();
         info!(%path, "IPC: save_config");
         let parsed = DaemonConfig::from_toml_str(toml_str)
-            .and_then(|c| c.validate(self.controller.board()).map(|()| c));
+            .and_then(|c| c.validate(ctrl.board()).map(|()| c));
         let new_cfg = match parsed {
             Ok(c) => c,
             Err(e) => {
@@ -1161,7 +1704,7 @@ impl<B: EcBackend> Shared<B> {
                 );
             }
         }
-        if let Err(e) = std::fs::write(&self.config_path, body) {
+        if let Err(e) = crate::state_store::write_bytes_atomic(&self.config_path, body.as_bytes()) {
             return Response::error(
                 error_codes::INTERNAL,
                 format!("failed to write {path}: {e}"),
@@ -1173,7 +1716,10 @@ impl<B: EcBackend> Shared<B> {
     fn set_charge_limit(&self, percent: u8) -> Response {
         info!(percent, "IPC: set_charge_limit");
         let mut st = self.lock_state();
-        match self.controller.set_charge_limit(percent) {
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return standby_error();
+        };
+        match ctrl.set_charge_limit(percent) {
             Ok(v) => {
                 let mut note = format!("charge limit set to {percent}%");
                 if st.top_up_active {
@@ -1194,7 +1740,11 @@ impl<B: EcBackend> Shared<B> {
 
     fn start_top_up(&self, target_opt: Option<u8>, explicit: Option<u8>) -> Response {
         info!(target = ?target_opt, revert = ?explicit, "IPC: start_top_up");
-        let Some(cl) = self.controller.board().charge_limit else {
+        let mut st = self.lock_state();
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return standby_error();
+        };
+        let Some(cl) = ctrl.board().charge_limit else {
             return ec_error_response(&EcError::Unsupported("charge limit"));
         };
         let target = match target_opt {
@@ -1207,7 +1757,6 @@ impl<B: EcBackend> Shared<B> {
             Some(p) => p,
             None => cl.max_pct,
         };
-        let mut st = self.lock_state();
         let os = st.sensors.sample();
         st.last_os = os;
         let complete = if target >= cl.max_pct {
@@ -1268,8 +1817,12 @@ impl<B: EcBackend> Shared<B> {
 
     /// Revert limit for a top-up to `target` when none is given: the
     /// current EC limit if it is below `target`, else the config fallback.
-    fn default_revert_pct(&self, st: &State, target: u8) -> Result<u8, EcError> {
-        match self.controller.read_charge_limit() {
+    fn default_revert_pct(&self, st: &State<B>, target: u8) -> Result<u8, EcError> {
+        let ctrl = st
+            .controller
+            .as_ref()
+            .ok_or(EcError::Unsupported("daemon is in Standby Mode"))?;
+        match ctrl.read_charge_limit() {
             Ok(Some(cur)) if cur < target => Ok(cur),
             Ok(_) | Err(EcError::UnknownRegisterValue { .. }) => Ok(Self::fallback_revert_pct(st)),
             Err(e) => Err(e),
@@ -1286,10 +1839,11 @@ impl<B: EcBackend> Shared<B> {
     #[allow(clippy::result_large_err)]
     fn begin_top_up_locked(
         &self,
-        st: &mut State,
+        st: &mut State<B>,
         target: u8,
         revert: u8,
     ) -> Result<RegisterVerification, Response> {
+        let ctrl = st.controller.as_ref().cloned().ok_or_else(standby_error)?;
         let previous = Self::current_top_up(st);
         let started_at_unix = state_store::now_unix_secs();
         let next = PersistedTopUp {
@@ -1298,7 +1852,7 @@ impl<B: EcBackend> Shared<B> {
             started_at_unix,
         };
         if let Err(e) =
-            self.persist_top_up_state(Some(next), st.last_scheduled_top_up_date.as_deref())
+            self.persist_top_up_state(st, Some(next), st.last_scheduled_top_up_date.as_deref())
         {
             warn!("start top-up: {e}; charge limit unchanged");
             return Err(Response::error(
@@ -1307,7 +1861,7 @@ impl<B: EcBackend> Shared<B> {
             ));
         }
         st.state_warning = None;
-        match self.controller.set_charge_limit(target) {
+        match ctrl.set_charge_limit(target) {
             Ok(v) => {
                 st.top_up_active = true;
                 st.top_up_revert_pct = Some(revert);
@@ -1319,9 +1873,11 @@ impl<B: EcBackend> Shared<B> {
             }
             Err(e) => {
                 warn!("start top-up failed: {e}");
-                if let Err(re) =
-                    self.persist_top_up_state(previous, st.last_scheduled_top_up_date.as_deref())
-                {
+                if let Err(re) = self.persist_top_up_state(
+                    st,
+                    previous,
+                    st.last_scheduled_top_up_date.as_deref(),
+                ) {
                     warn!("start top-up: rolling back persisted state failed: {re}");
                 }
                 Err(ec_error_response(&e))
@@ -1336,14 +1892,17 @@ impl<B: EcBackend> Shared<B> {
     /// the completion threshold. The fired date is persisted with the
     /// write-ahead state; a failed start forgets it so the next tick
     /// inside the window retries.
-    fn maybe_trigger_scheduled_top_up_locked(&self, st: &mut State, os: OsSample) {
+    fn maybe_trigger_scheduled_top_up_locked(&self, st: &mut State<B>, os: OsSample) {
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return;
+        };
         let Some(schedule) = st.engine.config().top_up_schedule.clone() else {
             return;
         };
         if !os.ac_online || st.top_up_active {
             return;
         }
-        let Some(cl) = self.controller.board().charge_limit else {
+        let Some(cl) = ctrl.board().charge_limit else {
             return;
         };
         let now = (st.clock)();
@@ -1412,8 +1971,11 @@ impl<B: EcBackend> Shared<B> {
     /// pre-dim level is restored once both triggers have cleared, but only
     /// if the EC still holds the level the daemon wrote: a manual change in
     /// between (Fn key, IPC, another tool) wins.
-    fn update_kbd_auto_dim_locked(&self, st: &mut State, ac_online: bool, lid_open: bool) {
-        let Some(kb) = self.controller.board().keyboard_backlight else {
+    fn update_kbd_auto_dim_locked(&self, st: &mut State<B>, ac_online: bool, lid_open: bool) {
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return;
+        };
+        let Some(kb) = ctrl.board().keyboard_backlight else {
             return;
         };
         let cfg = st.engine.config();
@@ -1444,7 +2006,7 @@ impl<B: EcBackend> Shared<B> {
         }
 
         if dim {
-            let current = match self.controller.read_keyboard_backlight() {
+            let current = match ctrl.read_keyboard_backlight() {
                 Ok(Some(l)) => l,
                 Ok(None) => return,
                 Err(e) => {
@@ -1462,7 +2024,7 @@ impl<B: EcBackend> Shared<B> {
             s.on_lid_closed = on_lid_closed;
             let target = if on_lid_closed { 0 } else { battery_level };
             if current > target {
-                match self.controller.set_keyboard_backlight(target) {
+                match ctrl.set_keyboard_backlight(target) {
                     Ok(_) => {
                         info!(
                             from = current,
@@ -1495,12 +2057,12 @@ impl<B: EcBackend> Shared<B> {
             return;
         }
         st.kbd_auto_dim = None;
-        match self.controller.read_keyboard_backlight() {
+        match ctrl.read_keyboard_backlight() {
             Ok(Some(cur)) if cur == s.written_level => {
                 if cur == s.saved_level {
                     return;
                 }
-                match self.controller.set_keyboard_backlight(s.saved_level) {
+                match ctrl.set_keyboard_backlight(s.saved_level) {
                     Ok(_) => {
                         info!(
                             level = s.saved_level,
@@ -1526,6 +2088,9 @@ impl<B: EcBackend> Shared<B> {
     fn cancel_top_up(&self) -> Response {
         info!("IPC: cancel_top_up");
         let mut st = self.lock_state();
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return standby_error();
+        };
         if !st.top_up_active {
             return Response::Applied(
                 VerificationReceipt::from_operations(vec![]).with_note("no top-up was active"),
@@ -1534,7 +2099,7 @@ impl<B: EcBackend> Shared<B> {
         let revert = st
             .top_up_revert_pct
             .unwrap_or_else(|| Self::fallback_revert_pct(&st));
-        match self.controller.set_charge_limit(revert) {
+        match ctrl.set_charge_limit(revert) {
             Ok(v) => {
                 self.clear_top_up_locked(&mut st);
                 st.expected.charge_limit_pct = Some(revert);
@@ -1551,7 +2116,7 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
-    fn handle(&self, req: Request) -> Response {
+    fn handle(&self, req: Request, peer: PeerIdentity) -> Response {
         let applied =
             |r: Result<(VerificationReceipt, PolicyDecision), EcError>,
              check: &dyn Fn(&PolicyDecision) -> Option<String>| match r {
@@ -1567,7 +2132,7 @@ impl<B: EcBackend> Shared<B> {
         match req {
             Request::Ping => Response::pong(),
             Request::GetStatus => match self.status() {
-                Ok(s) => Response::Status(s),
+                Ok(resp) => resp,
                 Err(e) => ec_error_response(&e),
             },
             Request::SetAutoMode => {
@@ -1627,7 +2192,10 @@ impl<B: EcBackend> Shared<B> {
             }
             Request::VerifyState => {
                 let st = self.lock_state();
-                match self.controller.verify_expected_state(&st.expected) {
+                let Some(ctrl) = st.controller.as_ref() else {
+                    return standby_error();
+                };
+                match ctrl.verify_expected_state(&st.expected) {
                     Ok(r) => Response::Verified(r),
                     Err(e) => ec_error_response(&e),
                 }
@@ -1651,7 +2219,10 @@ impl<B: EcBackend> Shared<B> {
             Request::SetKeyboardBacklight { level } => {
                 info!(level, "IPC: set_keyboard_backlight");
                 let mut st = self.lock_state();
-                match self.controller.set_keyboard_backlight(level) {
+                let Some(ctrl) = st.controller.as_ref().cloned() else {
+                    return standby_error();
+                };
+                match ctrl.set_keyboard_backlight(level) {
                     Ok(v) => {
                         st.expected.keyboard_backlight = Some(level);
                         // An explicit level ends any auto-dim (no restore).
@@ -1671,7 +2242,10 @@ impl<B: EcBackend> Shared<B> {
             Request::SetFnSwap { swapped } => {
                 info!(swapped, "IPC: set_fn_swap");
                 let mut st = self.lock_state();
-                match self.controller.set_fn_swap(swapped) {
+                let Some(ctrl) = st.controller.as_ref().cloned() else {
+                    return standby_error();
+                };
+                match ctrl.set_fn_swap(swapped) {
                     Ok(v) => {
                         st.expected.fn_swapped = Some(swapped);
                         let note = if swapped {
@@ -1687,15 +2261,32 @@ impl<B: EcBackend> Shared<B> {
                     }
                 }
             }
-            Request::ProbeHardware => self.probe_hardware(),
+            Request::ProbeHardware => self.probe_hardware(false),
+            Request::ProbeHardwareEx { include_ec_dump } => self.probe_hardware(include_ec_dump),
+            Request::OnboardVerify {
+                probe_id,
+                include_ec_dump,
+            } => self.onboard_verify(&probe_id, include_ec_dump, peer),
+            Request::OnboardStartTrial {
+                probe_id,
+                gpu_fan,
+                rpm_formula,
+                duration_secs,
+            } => self.onboard_start_trial(&probe_id, gpu_fan, rpm_formula, duration_secs, peer),
+            Request::OnboardCommit => self.onboard_commit(peer),
+            Request::OnboardRevert => self.onboard_revert(peer),
             Request::PreviewCurve {
                 curve,
                 ttl_secs,
                 fan,
             } => self.preview_curve(curve, ttl_secs, fan),
             Request::GetCapabilities => {
-                let gpu_curve_writable = self.lock_state().gpu_curve_writable;
-                let b = self.controller.board();
+                let st = self.lock_state();
+                let Some(ctrl) = st.controller.as_ref() else {
+                    return standby_error();
+                };
+                let gpu_curve_writable = st.gpu_curve_writable;
+                let b = ctrl.board();
                 Response::Capabilities(BoardCapabilities {
                     board_id: b.board_id.clone(),
                     model: b.model.clone(),
@@ -1718,7 +2309,11 @@ impl<B: EcBackend> Shared<B> {
 
     fn preview_curve(&self, curve: FanCurveSpec, ttl_secs: u64, fan: FanTarget) -> Response {
         let fan_curve = FanCurve::from(curve);
-        let board = self.controller.board();
+        let mut st = self.lock_state();
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return standby_error();
+        };
+        let board = ctrl.board();
         let valid = match fan {
             FanTarget::Cpu => fan_curve.validate_for_board(board),
             FanTarget::Gpu => match board.gpu_fan.filter(|g| g.has_curve_regs()) {
@@ -1735,7 +2330,6 @@ impl<B: EcBackend> Shared<B> {
             return Response::error(error_codes::INVALID_ARGUMENT, e.to_string());
         }
         let ttl = ttl_secs.clamp(1, PREVIEW_MAX_TTL_SECS);
-        let mut st = self.lock_state();
         if fan == FanTarget::Gpu && !st.gpu_curve_writable {
             return Response::error(
                 error_codes::UNSUPPORTED,
@@ -1749,7 +2343,7 @@ impl<B: EcBackend> Shared<B> {
             );
         }
         let os = st.sensors.sample();
-        let telem = match self.controller.read_telemetry_ec(
+        let telem = match ctrl.read_telemetry_ec(
             os.ac_online,
             os.battery_pct,
             os.charge_rate_mw,
@@ -1778,8 +2372,8 @@ impl<B: EcBackend> Shared<B> {
             );
         }
         let applied = match fan {
-            FanTarget::Cpu => self.controller.apply_fan_curve(&fan_curve),
-            FanTarget::Gpu => self.controller.apply_gpu_fan_curve(&fan_curve),
+            FanTarget::Cpu => ctrl.apply_fan_curve(&fan_curve),
+            FanTarget::Gpu => ctrl.apply_gpu_fan_curve(&fan_curve),
         };
         match applied {
             Ok(r) => {
@@ -1854,6 +2448,11 @@ impl<B: EcBackend> Shared<B> {
                     .0;
             }
             st.wake_pending = false;
+            if st.controller.is_none() {
+                drop(st);
+                next = Instant::now() + self.tick_interval;
+                continue;
+            }
             if Self::should_pause_for_standby(&st) {
                 // Standby hands the EC to firmware and resume re-applies
                 // everything; a hotkey seen now must not be adopted later.
@@ -1879,10 +2478,12 @@ impl<B: EcBackend> Shared<B> {
                         ShiftMode::MaxBattery
                     };
                     if st.expected.shift_mode != Some(shift) {
-                        if let Err(e) = self.controller.set_shift_mode(shift) {
-                            warn!("standby power update: failed to set shift mode: {e}");
-                        } else {
-                            st.expected.shift_mode = Some(shift);
+                        if let Some(ctrl) = st.controller.as_ref().cloned() {
+                            if let Err(e) = ctrl.set_shift_mode(shift) {
+                                warn!("standby power update: failed to set shift mode: {e}");
+                            } else {
+                                st.expected.shift_mode = Some(shift);
+                            }
                         }
                     }
                 }
@@ -1918,7 +2519,7 @@ pub struct DaemonRuntime<B: EcBackend + 'static> {
 impl<B: EcBackend + 'static> std::fmt::Debug for DaemonRuntime<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonRuntime")
-            .field("controller", &self.shared.controller)
+            .field("firmware", &self.shared.firmware)
             .field("pipe", &self.pipe)
             .field("stopped", &self.stopped)
             .finish()
@@ -1944,74 +2545,157 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         sensors: Box<dyn OsSensors>,
         opts: RuntimeOptions,
     ) -> Result<Self, DaemonError> {
-        let fw = backend.read_firmware_version()?;
-        let board = resolve_board(opts.boards_dir.as_deref(), &fw)?;
-        let config = load_or_create_config(&opts.config_path, &board)?;
-        let controller = EcController::with_config(backend, board, opts.controller_config);
-
-        let fw = controller.check_firmware()?;
-        info!(firmware = %fw, board = %controller.board().board_id, "EC firmware verified");
-        controller.set_cooler_boost(false)?;
-        let safe = controller.apply_fan_curve(&config.safe_fallback_curve)?;
-        info!(
-            writes = safe.operations.len(),
-            "startup: cooler boost off, safe fallback curve applied"
-        );
-        // GPU fan (separate curve registers only). Firmware that ignores
-        // the registers must not stop the daemon: count a strike instead.
-        let gpu_curve_writable = controller
-            .board()
-            .gpu_fan
-            .is_some_and(|g| g.has_curve_regs());
-        let mut gpu_write_mismatch_strikes = 0u8;
-        let mut gpu_expected = None;
-        let mut startup_ops = safe.operations;
-        if gpu_curve_writable {
-            let gpu_safe = config.effective_gpu_safe_fallback_curve();
-            match controller.apply_gpu_fan_curve(&gpu_safe) {
-                Ok(r) => {
-                    info!(
-                        writes = r.operations.len(),
-                        "startup: GPU safe fallback curve applied"
-                    );
-                    startup_ops.extend(r.operations);
-                    gpu_expected = Some(gpu_safe);
-                }
-                Err(e @ EcError::VerificationMismatch { .. }) => {
-                    gpu_write_mismatch_strikes = 1;
-                    warn!("startup: GPU safe fallback curve failed verification (will retry): {e}");
-                }
-                Err(e) => return Err(e.into()),
-            }
+        if opts.config_path == default_config_path() {
+            let data = default_data_dir();
+            let boards = default_boards_dir();
+            crate::state_store::lock_data_dir_acl(&data);
+            crate::state_store::lock_data_dir_acl(&boards);
+            crate::state_store::lock_data_dir_acl(&boards.join("drafts"));
         }
-        let safe = VerificationReceipt::from_operations(startup_ops);
 
-        let default_budget: NoiseBudget = config.default_noise_budget;
+        let backend = Arc::new(backend);
+        let fw = backend.read_firmware_version()?;
         let lock_state_acl = opts.state_path.as_deref() == Some(default_state_path().as_path());
-        let shared = Arc::new(Shared {
+        let mut smbios_cache = opts.smbios.clone();
+
+        let (
             controller,
-            firmware: fw,
-            config_path: opts.config_path.clone(),
-            state_path: opts.state_path.clone(),
-            lock_state_acl,
-            top_up_unplug_debounce: opts.top_up_unplug_debounce,
-            smbios: Mutex::new(opts.smbios.clone()),
-            state: Mutex::new(State {
-                engine: AutoModeEngine::new(config.clone()),
-                presence: PresenceTracker::new(),
-                sensors,
-                last_os: OsSample::default(),
-                last_decision: None,
-                last_receipt: Some(safe.with_note("startup: safe fallback curve")),
-                expected: ExpectedState {
+            standby,
+            active_is_draft,
+            config,
+            safe_receipt,
+            expected,
+            gpu_curve_writable,
+            gpu_write_mismatch_strikes,
+        ) = match resolve_board_with_source(opts.boards_dir.as_deref(), &fw) {
+            Ok((board, is_draft)) => {
+                let config = load_or_create_config(&opts.config_path, &board)?;
+                let controller = Arc::new(EcController::with_config(
+                    Arc::clone(&backend),
+                    board,
+                    opts.controller_config,
+                ));
+
+                let fw = controller.check_firmware()?;
+                info!(firmware = %fw, board = %controller.board().board_id, "EC firmware verified");
+                controller.set_cooler_boost(false)?;
+                let safe = controller.apply_fan_curve(&config.safe_fallback_curve)?;
+                info!(
+                    writes = safe.operations.len(),
+                    "startup: cooler boost off, safe fallback curve applied"
+                );
+                let gpu_curve_writable = controller
+                    .board()
+                    .gpu_fan
+                    .is_some_and(|g| g.has_curve_regs());
+                let mut gpu_write_mismatch_strikes = 0u8;
+                let mut gpu_expected = None;
+                let mut startup_ops = safe.operations;
+                if gpu_curve_writable {
+                    let gpu_safe = config.effective_gpu_safe_fallback_curve();
+                    match controller.apply_gpu_fan_curve(&gpu_safe) {
+                        Ok(r) => {
+                            info!(
+                                writes = r.operations.len(),
+                                "startup: GPU safe fallback curve applied"
+                            );
+                            startup_ops.extend(r.operations);
+                            gpu_expected = Some(gpu_safe);
+                        }
+                        Err(e @ EcError::VerificationMismatch { .. }) => {
+                            gpu_write_mismatch_strikes = 1;
+                            warn!("startup: GPU safe fallback curve failed verification (will retry): {e}");
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let safe = VerificationReceipt::from_operations(startup_ops);
+                let expected = ExpectedState {
                     shift_mode: None,
                     fan_mode: Some(FanMode::Advanced),
                     cooler_boost: Some(false),
                     fan_curve: Some(config.safe_fallback_curve),
                     gpu_fan_curve: gpu_expected,
-                    // Hardware preferences are only tracked once set over IPC.
                     ..Default::default()
-                },
+                };
+                (
+                    Some(controller),
+                    None,
+                    is_draft,
+                    config,
+                    Some(safe.with_note("startup: safe fallback curve")),
+                    expected,
+                    gpu_curve_writable,
+                    gpu_write_mismatch_strikes,
+                )
+            }
+            Err(EcError::FirmwareMismatch {
+                expected, actual, ..
+            }) => {
+                let smbios = smbios_cache
+                    .get_or_insert_with(crate::smbios::read_smbios)
+                    .clone();
+                let boards_dir_str = opts
+                    .boards_dir
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| default_boards_dir().display().to_string());
+                warn!(
+                    firmware = %actual,
+                    model = %smbios.model,
+                    board = %smbios.board_id,
+                    "unrecognized EC firmware; starting in read-only Standby Mode (zero EC writes)"
+                );
+                (
+                    None,
+                    Some(StandbyStatus {
+                        reason: StandbyReason::UnsupportedBoard,
+                        firmware: actual,
+                        smbios_model: smbios.model,
+                        smbios_board_id: smbios.board_id,
+                        known_prefixes: expected,
+                        boards_dir: boards_dir_str,
+                        last_trial_revert_reason: None,
+                    }),
+                    false,
+                    DaemonConfig::default(),
+                    None,
+                    ExpectedState::default(),
+                    false,
+                    0,
+                )
+            }
+            Err(e) => return Err(e.into()),
+        };
+
+        let default_budget: NoiseBudget = config.default_noise_budget;
+        let is_active = controller.is_some();
+        let shared = Arc::new(Shared {
+            backend,
+            firmware: fw,
+            controller_config: opts.controller_config,
+            boards_dir: opts.boards_dir.clone(),
+            config_path: opts.config_path.clone(),
+            state_path: opts.state_path.clone(),
+            lock_state_acl,
+            top_up_unplug_debounce: opts.top_up_unplug_debounce,
+            smbios: Mutex::new(smbios_cache),
+            state: Mutex::new(State {
+                controller,
+                standby,
+                active_is_draft,
+                committed_draft_path: None,
+                cached_probe: None,
+                trial: None,
+                next_probe_seq: 0,
+                onboarding_events: Vec::new(),
+                engine: AutoModeEngine::new(config),
+                presence: PresenceTracker::new(),
+                sensors,
+                last_os: OsSample::default(),
+                last_decision: None,
+                last_receipt: safe_receipt,
+                expected,
                 in_standby: false,
                 force_reapply: false,
                 top_up_active: false,
@@ -2043,10 +2727,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             tick_interval: opts.tick_interval,
         });
 
-        // Resume a persisted top-up, then make the first policy decision
-        // synchronously so status is populated at once (that tick also
-        // starts the unplug debounce if AC is already offline).
-        {
+        if is_active {
             let mut st = shared.lock_state();
             shared.recover_top_up_locked(&mut st);
             match shared.tick_locked(&mut st) {
@@ -2076,7 +2757,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         }
 
         let h = Arc::clone(&rt.shared);
-        let handler: RequestHandler = Arc::new(move |req| h.handle(req));
+        let handler: RequestHandler = Arc::new(move |req, peer| h.handle(req, peer));
         match PipeServer::start(&opts.pipe_name, handler) {
             Ok(p) => rt.pipe = Some(p),
             Err(e) => {
@@ -2088,9 +2769,19 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         Ok(rt)
     }
 
-    /// Handles one request in-process (same path as the pipe).
+    /// Handles one request in-process as an elevated admin (same path as the pipe).
     pub fn handle_request(&self, req: Request) -> Response {
-        self.shared.handle(req)
+        self.shared.handle(
+            req,
+            PeerIdentity {
+                is_elevated_admin: true,
+            },
+        )
+    }
+
+    /// Handles one request in-process with an explicit [`PeerIdentity`].
+    pub fn handle_request_as(&self, req: Request, peer: PeerIdentity) -> Response {
+        self.shared.handle(req, peer)
     }
 
     /// Forwards an OS presence / power notification and wakes the ticker.
@@ -2129,8 +2820,12 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         self.shared.lock_state().presence.state()
     }
 
-    pub fn controller(&self) -> &EcController<B> {
-        &self.shared.controller
+    pub fn controller(&self) -> Arc<EcController<Arc<B>>> {
+        self.shared
+            .lock_state()
+            .controller
+            .clone()
+            .expect("controller is not active (Standby Mode)")
     }
 
     pub fn pipe_name(&self) -> Option<&str> {
@@ -2165,15 +2860,16 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         if let Err(e) = st.os_power.restore() {
             warn!("shutdown: failed to restore OS power plan settings: {e}");
         }
+        let ctrl = st.controller.take();
         drop(st);
-        let _st = self.shared.lock_state();
-        let c = &self.shared.controller;
-        if let Err(e) = c.set_cooler_boost(false) {
-            error!("shutdown: failed to disable cooler boost: {e}");
-        }
-        match c.set_fan_mode(FanMode::Auto) {
-            Ok(_) => info!("shutdown: EC returned to firmware fan control (auto)"),
-            Err(e) => error!("shutdown: failed to restore fan mode auto: {e}"),
+        if let Some(c) = ctrl {
+            if let Err(e) = c.set_cooler_boost(false) {
+                error!("shutdown: failed to disable cooler boost: {e}");
+            }
+            match c.set_fan_mode(FanMode::Auto) {
+                Ok(_) => info!("shutdown: EC returned to firmware fan control (auto)"),
+                Err(e) => error!("shutdown: failed to restore fan mode auto: {e}"),
+            }
         }
     }
 }
@@ -2266,18 +2962,28 @@ mod tests {
     }
 
     #[test]
-    fn refuses_wrong_firmware() {
-        let mock = seeded_mock_backend();
+    fn enters_standby_on_unknown_firmware_with_zero_writes() {
+        let mock = Arc::new(seeded_mock_backend());
         mock.set_firmware("16V5EMS1.107");
         let opts = RuntimeOptions::hermetic(
             format!(r"\\.\pipe\msi-oxide-ec-unit-fw-{}", std::process::id()),
             temp_config("fw"),
             Duration::from_secs(3600),
         );
-        let r = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts);
+        let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(FixedSensors::default()), opts)
+            .unwrap();
+        assert!(mock.write_log().is_empty(), "standby must not write EC");
         assert!(matches!(
-            r,
-            Err(DaemonError::Ec(EcError::FirmwareMismatch { .. }))
+            rt.handle_request(Request::GetStatus),
+            Response::Standby(StandbyStatus {
+                reason: StandbyReason::UnsupportedBoard,
+                firmware,
+                ..
+            }) if firmware == "16V5EMS1.107"
+        ));
+        assert!(matches!(
+            rt.handle_request(Request::SetAutoMode),
+            Response::Error(e) if e.code == error_codes::STANDBY_MODE
         ));
     }
 
@@ -3334,6 +4040,7 @@ mod tests {
             firmware,
             board_id,
             fan_count,
+            probe_id,
         } = rt.handle_request(Request::ProbeHardware)
         else {
             panic!()
@@ -3354,6 +4061,7 @@ mod tests {
             firmware,
             board_id,
             fan_count,
+            probe_id,
         })
         .unwrap();
         assert!(
@@ -3592,14 +4300,15 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
         assert!(log.iter().any(|&(r, _)| r == b.up_threshold_regs[0]));
         let caps = capabilities(&rt);
         assert!(caps.has_gpu_fan && caps.gpu_curve_writable);
-        {
+        let d = {
             let st = rt.shared.lock_state();
             let d = st.last_decision.clone().unwrap();
             assert_eq!(st.expected.gpu_fan_curve, Some(d.gpu_curve));
             assert_eq!(st.expected.fan_curve, Some(d.curve));
-            assert!(gpu_regs_hold(&rt, &d.gpu_curve));
             assert_eq!(st.gpu_write_mismatch_strikes, 0);
-        }
+            d
+        };
+        assert!(gpu_regs_hold(&rt, &d.gpu_curve));
         let r = verified(&rt);
         assert!(r.verified, "{r:?}");
         let gpu_regs: Vec<u8> = g.curve_regs().collect();
@@ -3617,12 +4326,13 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
             "{log:?}"
         );
         assert!(status_of(&rt).reason.contains("GPU 87°C"));
-        {
+        let d = {
             let st = rt.shared.lock_state();
             let d = st.last_decision.clone().unwrap();
             assert_eq!(st.expected.gpu_fan_curve, Some(d.gpu_curve));
-            assert!(gpu_regs_hold(&rt, &d.gpu_curve));
-        }
+            d
+        };
+        assert!(gpu_regs_hold(&rt, &d.gpu_curve));
 
         // GPU preview: applied when cool, then aborted once the dGPU runs hot.
         mock.poke(DUAL_GPU_TEMP_REG, 60);
@@ -4010,5 +4720,150 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
         );
         tick(&rt);
         assert_eq!(rt.controller().read_keyboard_backlight().unwrap(), Some(2));
+    }
+
+    #[test]
+    fn onboard_admin_gate_trial_commit_and_revert() {
+        let mock = Arc::new(seeded_mock_backend());
+        mock.set_firmware("16V5EMS1.107");
+        let boards_dir =
+            std::env::temp_dir().join(format!("msi-oxide-ec-onb-boards-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&boards_dir);
+        std::fs::create_dir_all(&boards_dir).unwrap();
+        let mut opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-onb-{}", std::process::id()),
+            temp_config("onb"),
+            Duration::from_secs(3600),
+        );
+        opts.boards_dir = Some(boards_dir.clone());
+        let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(FixedSensors::default()), opts)
+            .unwrap();
+
+        let probe_id = match rt.handle_request(Request::ProbeHardwareEx {
+            include_ec_dump: true,
+        }) {
+            Response::ProbeReport {
+                probe_id: Some(id),
+                markdown,
+                ..
+            } => {
+                assert!(markdown.contains("Full EC RAM dump"));
+                id
+            }
+            other => panic!("unexpected probe response: {other:?}"),
+        };
+
+        // Non-admin caller must be rejected for OnboardVerify / StartTrial / Commit / Revert.
+        let non_admin = PeerIdentity {
+            is_elevated_admin: false,
+        };
+        assert!(matches!(
+            rt.handle_request_as(
+                Request::OnboardVerify {
+                    probe_id: probe_id.clone(),
+                    include_ec_dump: false,
+                },
+                non_admin
+            ),
+            Response::Error(e) if e.code == error_codes::ADMIN_REQUIRED
+        ));
+
+        // Admin verify succeeds.
+        assert!(matches!(
+            rt.handle_request(Request::OnboardVerify {
+                probe_id: probe_id.clone(),
+                include_ec_dump: true,
+            }),
+            Response::OnboardVerified(v) if v.write_checks_ok
+        ));
+
+        // Start trial -> status includes trial, SaveConfig is blocked until committed.
+        assert!(matches!(
+            rt.handle_request(Request::OnboardStartTrial {
+                probe_id: probe_id.clone(),
+                gpu_fan: false,
+                rpm_formula: RpmFormulaWire::PeriodDivisor,
+                duration_secs: Some(120),
+            }),
+            Response::TrialStarted(_)
+        ));
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Status(s) if s.trial.is_some()
+        ));
+        assert!(matches!(
+            rt.handle_request(Request::SaveConfig {
+                toml: String::new(),
+            }),
+            Response::Error(e) if e.code == error_codes::STANDBY_MODE
+        ));
+
+        // Commit writes pinned draft TOML into boards/drafts/ and clears trial.
+        let committed_path = match rt.handle_request(Request::OnboardCommit) {
+            Response::BoardCommitted { path, firmware, .. } => {
+                assert_eq!(firmware, "16V5EMS1.107");
+                PathBuf::from(path)
+            }
+            other => panic!("unexpected commit response: {other:?}"),
+        };
+        assert!(committed_path.exists());
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Status(s) if s.trial.is_none()
+        ));
+
+        // Revert removes committed draft, returns EC to Auto, and enters Standby.
+        assert!(matches!(
+            rt.handle_request(Request::OnboardRevert),
+            Response::BoardReverted { .. }
+        ));
+        assert!(!committed_path.exists());
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Standby(_)
+        ));
+        let _ = std::fs::remove_dir_all(&boards_dir);
+    }
+
+    #[test]
+    fn trial_dead_mans_switch_auto_reverts_on_critical_temp() {
+        let mock = Arc::new(seeded_mock_backend());
+        mock.set_firmware("16V5EMS1.107");
+        let opts = RuntimeOptions::hermetic(
+            format!(
+                r"\\.\pipe\msi-oxide-ec-unit-trial-rev-{}",
+                std::process::id()
+            ),
+            temp_config("trial-rev"),
+            Duration::from_secs(3600),
+        );
+        let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(FixedSensors::default()), opts)
+            .unwrap();
+        let probe_id = match rt.handle_request(Request::ProbeHardware) {
+            Response::ProbeReport {
+                probe_id: Some(id), ..
+            } => id,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert!(matches!(
+            rt.handle_request(Request::OnboardStartTrial {
+                probe_id,
+                gpu_fan: false,
+                rpm_formula: RpmFormulaWire::PeriodDivisor,
+                duration_secs: Some(120),
+            }),
+            Response::TrialStarted(_)
+        ));
+
+        // Simulate critical CPU temperature -> dead-man's switch reverts to Standby + EC Auto.
+        mock.poke(BoardProfile::ms_14c4().cpu_temp_reg, 97);
+        {
+            let mut st = rt.shared.lock_state();
+            assert!(rt.shared.tick_locked(&mut st).is_err());
+        }
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Standby(s) if s.last_trial_revert_reason.is_some()
+        ));
     }
 }

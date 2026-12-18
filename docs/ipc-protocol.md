@@ -154,6 +154,8 @@ wakes an Optimus dGPU. `gpu_fan_rpm` uses the bank's `rpm_formula`
 
 ### `StatusSnapshot`
 
+Includes optional `"trial": { ...OnboardingTrialStatus }` when an uncommitted onboarding trial is active.
+
 ```json
 {
   "telemetry": { "...": "TelemetrySnapshot" },
@@ -368,8 +370,20 @@ Any request can return `error` instead.
 | `verified`      | `{"type":"verified","verified":false,"operations":[...],"note":"1 register(s) differ from expected state"}` |
 | `hint_accepted` | `{"type":"hint_accepted"}`                                   |
 | `config_reloaded` | `{"type":"config_reloaded","note":"reloaded ..."}` (`note` optional) |
-| `probe_report`  | `{"type":"probe_report","draft_toml":"...","markdown":"...","firmware":"...","board_id":"...","fan_count":1}` |
+| `probe_report`  | `{"type":"probe_report","draft_toml":"...","markdown":"...","firmware":"...","board_id":"...","fan_count":1,"probe_id":"..."}` (`probe_id` optional) |
+| `standby`       | `{"type":"standby","reason":"unsupported_board","firmware":"...","smbios_model":"...","smbios_board_id":"...","known_prefixes":[...],"boards_dir":"..."}` |
+| `onboard_verified` | `{"type":"onboard_verified","probe_id":"...","write_checks_ok":true,"detected_rpm_formula":"period_divisor","ambiguous_rpm":false,"cpu_raw_before":180,"cpu_raw_during":95,"markdown":"..."}` |
+| `trial_started` | `{"type":"trial_started","remaining_secs":180,"board_id":"...","firmware":"...","rpm_formula":"period_divisor","gpu_fan":false}` |
+| `board_committed` | `{"type":"board_committed","path":"...","board_id":"...","firmware":"..."}` |
+| `board_reverted` | `{"type":"board_reverted","note":"..."}` |
 | `error`         | `{"type":"error","code":"bad_request","message":"..."}`      |
+
+### Onboarding & Standby Extensions (Wire Protocol v3)
+
+- `WIRE_PROTOCOL_VERSION = 3` adds `error_codes::ADMIN_REQUIRED` (`"admin_required"`) and `error_codes::STANDBY_MODE` (`"standby_mode"`).
+- `GetStatus` returns `Response::Standby` when the daemon is in read-only Standby Mode.
+- `probe_hardware_ex` (`{"type":"probe_hardware_ex","include_ec_dump":true}`) runs a read-only probe with optional bounded 256-byte EC RAM dump (`0x00..=0xFF`) and returns `probe_report` with a cached `probe_id`.
+- `onboard_verify`, `onboard_start_trial`, `onboard_commit`, and `onboard_revert` require an elevated local Administrator caller, verified on the Named Pipe via `ImpersonateNamedPipeClient` + `TokenElevation` + `CheckTokenMembership(WinBuiltinAdministratorsSid)` (otherwise `admin_required`).
 
 The payload's fields sit at the top level, next to `"type"`.
 

@@ -28,10 +28,17 @@ pub const TOP_UP_FUTURE_SKEW_SECS: u64 = 60;
 /// connector wiggle or a resume-time power-status glitch does not cancel it.
 pub const DEFAULT_TOP_UP_UNPLUG_DEBOUNCE: Duration = Duration::from_secs(15);
 
-/// Protected DACL: full control for `SYSTEM` and `Administrators` only,
-/// inherited by files and subfolders.
+/// Protected DACL for `state\`: full control for `SYSTEM` and
+/// `Administrators` only, inherited by files and subfolders.
 #[cfg(windows)]
 const STATE_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// Protected DACL for `%ProgramData%\msi-oxide-ec` and `boards\`: full control
+/// for `SYSTEM` and `Administrators`, read-only for `Builtin Users` so CLI/tray
+/// can read `config.toml` and `logs\` without elevation while preventing
+/// unprivileged users from planting files in `boards\`.
+#[cfg(windows)]
+pub const DATA_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FRFX;;;BU)";
 
 /// Contents of `state.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -279,9 +286,43 @@ fn replace_file(from: &Path, to: &Path) -> io::Result<()> {
     fs::rename(from, to)
 }
 
+/// Atomically writes `bytes` to `path` (creating parent dirs if needed) via
+/// a synced `.tmp` file and `MoveFileExW` / `rename`.
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let tmp = tmp_path(path);
+    write_synced(&tmp, bytes)
+        .and_then(|()| replace_file(&tmp, path))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
+}
+
+/// Ensures `dir` exists and applies [`DATA_DIR_SDDL`] (non-fatal on failure).
+#[cfg(windows)]
+pub fn lock_data_dir_acl(dir: &Path) {
+    if let Err(e) = fs::create_dir_all(dir) {
+        warn!(dir = %dir.display(), "cannot create data directory: {e}");
+        return;
+    }
+    if let Err(e) = try_apply_sddl(dir, DATA_DIR_SDDL) {
+        warn!(
+            dir = %dir.display(),
+            "cannot restrict data directory ACL to SYSTEM + Admins + Read-Only Users: {e}"
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn lock_data_dir_acl(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+}
+
 #[cfg(windows)]
 fn lock_dir_acl(dir: &Path) {
-    if let Err(e) = try_lock_dir_acl(dir) {
+    if let Err(e) = try_apply_sddl(dir, STATE_DIR_SDDL) {
         warn!(
             dir = %dir.display(),
             "cannot restrict state directory to SYSTEM + Administrators: {e}"
@@ -292,9 +333,9 @@ fn lock_dir_acl(dir: &Path) {
 #[cfg(not(windows))]
 fn lock_dir_acl(_dir: &Path) {}
 
-/// Applies [`STATE_DIR_SDDL`] as a protected (non-inheriting) DACL.
+/// Applies `sddl` as a protected (non-inheriting) DACL.
 #[cfg(windows)]
-fn try_lock_dir_acl(dir: &Path) -> io::Result<()> {
+fn try_apply_sddl(dir: &Path, sddl: &str) -> io::Result<()> {
     use windows::core::{BOOL, HSTRING, PCWSTR};
     use windows::Win32::Security::Authorization::{SetNamedSecurityInfoW, SE_FILE_OBJECT};
     use windows::Win32::Security::{
@@ -304,7 +345,7 @@ fn try_lock_dir_acl(dir: &Path) -> io::Result<()> {
 
     use crate::pipe::{win_err, SecurityDescriptor};
 
-    let sd = SecurityDescriptor::from_sddl(STATE_DIR_SDDL)?;
+    let sd = SecurityDescriptor::from_sddl(sddl)?;
     let mut present = BOOL::default();
     let mut defaulted = BOOL::default();
     let mut dacl: *mut ACL = std::ptr::null_mut();

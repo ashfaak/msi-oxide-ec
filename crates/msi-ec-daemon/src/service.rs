@@ -253,16 +253,41 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         Duration::from_secs(30),
     ))?;
 
-    let rt = MsiAcpiBackend::connect()
-        .map_err(crate::runtime::DaemonError::from)
-        .and_then(|backend| {
-            DaemonRuntime::start(
-                backend,
-                Box::new(NativeSensors::new(true)),
-                RuntimeOptions::default(),
-            )
-        });
-    let mut rt = match rt {
+    let backend = match MsiAcpiBackend::connect() {
+        Ok(b) => b,
+        Err(e) => {
+            let smbios = crate::smbios::read_smbios();
+            let mfr = smbios.manufacturer.to_ascii_lowercase();
+            let non_msi = !mfr.is_empty() && !mfr.contains("msi") && !mfr.contains("micro-star");
+            if non_msi {
+                error!(
+                    manufacturer = %smbios.manufacturer,
+                    model = %smbios.model,
+                    "MSI_ACPI is unavailable on non-MSI hardware; stopping cleanly without restart loop: {e}"
+                );
+                status_handle.set_service_status(status(
+                    ServiceState::Stopped,
+                    ServiceControlAccept::empty(),
+                    ServiceExitCode::Win32(0),
+                    Duration::ZERO,
+                ))?;
+                return Ok(());
+            }
+            error!("startup failed: {e}");
+            status_handle.set_service_status(status(
+                ServiceState::Stopped,
+                ServiceControlAccept::empty(),
+                ServiceExitCode::ServiceSpecific(EXIT_STARTUP_FAILED),
+                Duration::ZERO,
+            ))?;
+            return Err(e.into());
+        }
+    };
+    let mut rt = match DaemonRuntime::start(
+        backend,
+        Box::new(NativeSensors::new(true)),
+        RuntimeOptions::default(),
+    ) {
         Ok(rt) => rt,
         Err(e) => {
             error!("startup failed: {e}");
@@ -371,6 +396,12 @@ pub fn install() -> windows_service::Result<()> {
     service.update_failure_actions(failure_actions())?;
     // Also restart when the service stops itself with a non-zero exit code.
     service.set_failure_actions_on_non_crash_failures(true)?;
+    let data_dir = crate::runtime::default_data_dir();
+    let boards_dir = crate::runtime::default_boards_dir();
+    crate::state_store::lock_data_dir_acl(&data_dir);
+    crate::state_store::lock_data_dir_acl(&boards_dir);
+    crate::state_store::lock_data_dir_acl(&boards_dir.join("drafts"));
+
     if existed {
         info!(exe = %exe.display(), "updated existing service {SERVICE_NAME}");
     } else {
