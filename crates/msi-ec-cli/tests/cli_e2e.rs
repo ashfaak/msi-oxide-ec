@@ -680,10 +680,13 @@ fn standby_mode_cli_e2e() {
                 .lines()
                 .last()
                 .unwrap_or_else(|| panic!("expected JSON output on exit 0:\n{verify_out:#?}"));
-            match decode_line(last) {
-                Ok(Response::ProbeReport { .. }) => {}
-                other => panic!("expected ProbeReport on elevated verify, got {other:?}"),
-            }
+            let val: serde_json::Value = serde_json::from_str(last)
+                .unwrap_or_else(|e| panic!("expected JSON verify payload ({e}):\n{verify_out:#?}"));
+            assert_eq!(
+                val.get("write_checks_ok").and_then(|v| v.as_bool()),
+                Some(true),
+                "expected write_checks_ok=true on elevated verify:\n{verify_out:#?}"
+            );
         }
         other => {
             panic!("unexpected exit code {other} from onboard --verify-only:\n{verify_out:#?}")
