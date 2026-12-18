@@ -384,6 +384,7 @@ impl<B: EcBackend> EcController<B> {
             battery_cycle_count: None,
             os_epp_percent: None,
             os_boost_mode: None,
+            os_autonomous_mode: None,
         })
     }
 
@@ -853,6 +854,7 @@ mod tests {
                 battery_cycle_count: None,
                 os_epp_percent: None,
                 os_boost_mode: None,
+                os_autonomous_mode: None,
             }
         );
         // Undecodable preference bytes read as None without failing telemetry.

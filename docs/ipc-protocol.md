@@ -151,6 +151,7 @@ wakes an Optimus dGPU. `gpu_fan_rpm` uses the bank's `rpm_formula`
 | `battery_cycle_count`        | `u32` | Charge cycle count (omitted when `0` / unsupported)       |
 | `os_epp_percent`             | `u8`  | Active Windows power-scheme `PERFEPP` (`0..=100`)         |
 | `os_boost_mode`              | `u8`  | Active Windows power-scheme `PERFBOOSTMODE` (`0` = Off, `2` = Aggressive, ...) |
+| `os_autonomous_mode`         | `bool` | Active Windows power-scheme `PERFAUTONOMOUS` (Autonomous CPPC); omitted when unknown |
 
 ### `StatusSnapshot`
 

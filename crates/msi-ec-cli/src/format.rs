@@ -142,13 +142,24 @@ pub fn boost_mode_name(mode: u8) -> &'static str {
 }
 
 fn os_power_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
-    match (t.os_epp_percent, t.os_boost_mode) {
+    let base = match (t.os_epp_percent, t.os_boost_mode) {
         (Some(epp), Some(boost)) => Some(format!(
             "EPP {epp}%  |  Boost {} ({boost})",
             boost_mode_name(boost)
         )),
         (Some(epp), None) => Some(format!("EPP {epp}%")),
         (None, Some(boost)) => Some(format!("Boost {} ({boost})", boost_mode_name(boost))),
+        (None, None) => None,
+    };
+    let autonomous = match t.os_autonomous_mode {
+        Some(true) => Some("Autonomous on"),
+        Some(false) => Some("Autonomous off (PERFEPP inactive)"),
+        None => None,
+    };
+    match (base, autonomous) {
+        (Some(b), Some(a)) => Some(format!("{b}  |  {a}")),
+        (Some(b), None) => Some(b),
+        (None, Some(a)) => Some(a.to_owned()),
         (None, None) => None,
     }
 }
@@ -519,6 +530,7 @@ mod tests {
                 battery_cycle_count: None,
                 os_epp_percent: None,
                 os_boost_mode: None,
+                os_autonomous_mode: None,
             },
             auto_mode_enabled: false,
             noise_budget: NoiseBudget::Quiet,
@@ -793,6 +805,19 @@ mod tests {
                 && out.contains("39.0 / 52.4 Wh")
                 && out.contains("142 cycles")
                 && out.contains("OS Power      EPP 50%  |  Boost Aggressive (2)"),
+            "{out}"
+        );
+
+        s.telemetry.os_autonomous_mode = Some(true);
+        let out = render_status(&s);
+        assert!(
+            out.contains("OS Power      EPP 50%  |  Boost Aggressive (2)  |  Autonomous on"),
+            "{out}"
+        );
+        s.telemetry.os_autonomous_mode = Some(false);
+        let out = render_status(&s);
+        assert!(
+            out.contains("Boost Aggressive (2)  |  Autonomous off (PERFEPP inactive)"),
             "{out}"
         );
     }

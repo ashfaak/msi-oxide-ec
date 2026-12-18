@@ -3388,8 +3388,11 @@ impl TrayApp {
                         "Sync Windows power mode (PERFEPP / PERFBOOSTMODE)",
                     )
                     .on_hover_text(
-                        "config.toml: os_power_hints_enabled — steers Windows processor EPP and boost mode to match your noise budget.",
+                        "config.toml: os_power_hints_enabled — steers Windows processor EPP (PERFEPP + PERFEPP1 for hybrid P-core/E-core CPUs) and boost mode (PERFBOOSTMODE) to match your noise budget. When PERFAUTONOMOUS = 1 (Autonomous CPPC), PERFEPP steers boost aggressiveness while PERFBOOSTMODE 1..=4 all act as Boost Enabled.",
                     );
+                    let autonomous_live = latest_status
+                        .as_ref()
+                        .and_then(|s| s.telemetry.os_autonomous_mode);
                     let os_pwr_live = latest_status
                         .as_ref()
                         .and_then(|s| format_os_power(&s.telemetry));
@@ -3404,6 +3407,9 @@ impl TrayApp {
                     };
                     ui.indent("os_power_limits_indent", |ui| {
                         ui.label(egui::RichText::new(live_line).size(11.5).color(p.text_muted));
+                        if let Some(text) = autonomous_status_label(autonomous_live) {
+                            ui.label(egui::RichText::new(text).size(11.5).color(p.text_muted));
+                        }
                         ui.add_space(4.0);
                         ui.add_enabled_ui(self.daemon_cfg.os_power_hints_enabled, |ui| {
                             ui.label(
@@ -3413,7 +3419,7 @@ impl TrayApp {
                                     .color(p.text_muted),
                             )
                             .on_hover_text(
-                                "Per-budget PERFEPP (0% = max performance, 100% = max efficiency) and PERFBOOSTMODE (0..=6). Greyed out when 'Sync Windows power mode' is disabled.",
+                                "Per-budget PERFEPP (0% = max performance, 100% = max efficiency; also written to PERFEPP1 for hybrid P-core/E-core CPUs) and PERFBOOSTMODE (0 = Disabled, 1 = Enabled, 2 = Aggressive, ..6). When PERFAUTONOMOUS = 1 (Autonomous CPPC), PERFEPP steers boost aggressiveness while PERFBOOSTMODE 1..=4 all act as Boost Enabled. Greyed out when 'Sync Windows power mode' is disabled.",
                             );
                             egui::Grid::new("os_power_limits_grid")
                                 .num_columns(3)
@@ -4157,7 +4163,7 @@ fn draw_cpu_card(
                     .color(p.text_muted),
             )
             .on_hover_text(
-                "Active Windows power-scheme PERFEPP (0% = max performance, 100% = max efficiency) and PERFBOOSTMODE. Managed automatically only when Settings -> Advanced -> Sync Windows power mode is enabled.",
+                "Active Windows power-scheme PERFEPP (0% = max performance, 100% = max efficiency; mirrored to PERFEPP1 for hybrid P-core/E-core CPUs) and PERFBOOSTMODE. When PERFAUTONOMOUS = 1 (Autonomous CPPC), PERFEPP steers boost aggressiveness while PERFBOOSTMODE 1..=4 all act as Boost Enabled. Managed automatically only when Settings -> Advanced -> Sync Windows power mode is enabled.",
             );
         }
     });
@@ -4742,6 +4748,19 @@ fn os_boost_label(b: u8) -> &'static str {
     }
 }
 
+/// Live `PERFAUTONOMOUS` (Autonomous CPPC) status line for Settings -> Advanced.
+fn autonomous_status_label(mode: Option<bool>) -> Option<&'static str> {
+    match mode {
+        Some(true) => {
+            Some("Autonomous CPPC: Enabled (PERFEPP/PERFEPP1 active; Boost 1-4 behave identically)")
+        }
+        Some(false) => {
+            Some("Autonomous CPPC: Disabled (PERFEPP ignored; Boost Enabled vs Aggressive active)")
+        }
+        None => None,
+    }
+}
+
 fn format_os_power(t: &TelemetrySnapshot) -> Option<String> {
     match (t.os_epp_percent, t.os_boost_mode) {
         (Some(epp), Some(b)) => Some(format!("EPP {epp}% • Boost: {}", os_boost_label(b))),
@@ -4802,6 +4821,7 @@ mod tests {
                 battery_cycle_count: None,
                 os_epp_percent: None,
                 os_boost_mode: None,
+                os_autonomous_mode: None,
             },
             auto_mode_enabled,
             noise_budget,
@@ -5164,6 +5184,17 @@ mod tests {
             format_os_power(&st.telemetry).as_deref(),
             Some("EPP 50% • Boost: Aggressive")
         );
+
+        assert_eq!(
+            autonomous_status_label(st.telemetry.os_autonomous_mode),
+            None
+        );
+        assert!(autonomous_status_label(Some(true))
+            .unwrap()
+            .starts_with("Autonomous CPPC: Enabled"));
+        assert!(autonomous_status_label(Some(false))
+            .unwrap()
+            .starts_with("Autonomous CPPC: Disabled"));
     }
 
     #[test]

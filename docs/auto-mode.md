@@ -269,4 +269,24 @@ When `os_power_hints_enabled = true` in `config.toml` (disabled by default), the
 - **Policy budgets:** uses per-budget targets `os_epp_{quiet,balanced,uncapped}` (defaults `75`, `50`, `15`) and `os_boost_{quiet,balanced,uncapped}` (default `2` — Aggressive, `0..=6`).
 - **Safety overrides:** `BagGuard` forces `epp_percent = 100, boost_mode = 0` (Off); sustained `Emergency` forces `boost_mode = 0` (Off).
 
+### Settings written
+
+| Setting | GUID | Notes |
+| --- | --- | --- |
+| `PERFEPP` | `36687f9e-e3a5-4dbf-b1dc-15eb381c6863` | Processor energy performance preference, `0` = max performance .. `100` = max efficiency. |
+| `PERFEPP1` | `36687f9e-e3a5-4dbf-b1dc-15eb381c6864` | Same preference for processor power-efficiency class 1, i.e. the **E-cores** on hybrid CPUs (Intel 12th-gen+ P-cores + E-cores). Written with the same value as `PERFEPP` on a best-effort basis: older Windows builds or schemes that don't expose it don't fail the apply. Snapshotted and restored alongside `PERFEPP`. |
+| `PERFBOOSTMODE` | `be337238-0d82-4146-a960-4f3749d470c7` | `0` = Disabled, `1` = Enabled, `2` = Aggressive, `3` = Efficient Enabled, `4` = Efficient Aggressive, `5`/`6` = Aggressive / Efficient Aggressive At Guaranteed. |
+| `PERFAUTONOMOUS` | `8baa4a8a-14c6-4451-8e8b-14bdbd197537` | **Read-only.** The daemon reports it as `os_autonomous_mode` in telemetry; it never writes it. |
+
+### Autonomous CPPC (`PERFAUTONOMOUS`)
+
+How Windows uses these indices depends on whether the active scheme has Autonomous CPPC enabled:
+
+- **`PERFAUTONOMOUS = 1` (typical on modern Intel/AMD laptops):** the CPU firmware picks P-states itself and `PERFEPP` / `PERFEPP1` steer how aggressively it boosts. `PERFBOOSTMODE` only gates boost on or off: `0` disables it, and `1..=4` all behave the same, as Boost Enabled. Under autonomous mode, Enabled vs Aggressive (`1` vs `2`) makes no difference, so tune EPP instead.
+- **`PERFAUTONOMOUS = 0`:** Windows ignores the `PERFEPP` / `PERFEPP1` writes, and `PERFBOOSTMODE` `1` (Enabled) vs `2` (Aggressive) becomes the main way to control boost aggressiveness.
+
+`msi-ec status` adds `Autonomous on` or `Autonomous off (PERFEPP inactive)` to the `OS Power` row. `msi-ec doctor` reports a `[WARN] os_power_autonomous` check when autonomous mode is off. The tray shows the live state under **Settings → Advanced → Windows Power Mode Limits**.
+
+> **Windows 11 Settings → Power Mode overlays:** the *Best power efficiency* / *Balanced* / *Best performance* slider applies an overlay on top of the active scheme, and the overlay can override the scheme's `PERFEPP` / `PERFBOOSTMODE` values. If the live readout doesn't match the configured per-budget limits, check the Power Mode slider. *Balanced* (no overlay) gives the most predictable results.
+
 Original AC/DC power-scheme indices are snapshotted before the first write and restored automatically on daemon shutdown, `save_config` / `reload` when `os_power_hints_enabled` is turned off, or revert. See [`docs/diagnostics.md`](diagnostics.md) and [`docs/tray-gui.md`](tray-gui.md) for configuration and live UI readouts.

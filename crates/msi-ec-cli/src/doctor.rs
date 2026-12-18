@@ -605,6 +605,15 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
                     detail: w.clone(),
                 });
             }
+            if st.telemetry.os_autonomous_mode == Some(false) {
+                checks.push(DoctorCheck {
+                    name: "os_power_autonomous".into(),
+                    status: CheckStatus::Warn,
+                    detail: "PERFAUTONOMOUS is disabled on the active Windows power scheme, so \
+                             PERFEPP/PERFEPP1 writes are ignored (PERFBOOSTMODE 1 vs 2 applies instead)"
+                        .into(),
+                });
+            }
             status_snapshot = Some(st);
         }
         Ok(Response::Standby(sb)) => {

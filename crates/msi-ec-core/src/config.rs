@@ -42,11 +42,14 @@ pub struct DaemonConfig {
     pub os_epp_balanced: u8,
     /// `PERFEPP` (0..=100) for Uncapped budget.
     pub os_epp_uncapped: u8,
-    /// `PERFBOOSTMODE` (0..=6) for Quiet budget (2 = Enabled).
+    /// `PERFBOOSTMODE` (0..=6) for Quiet budget: 0 = Disabled, 1 = Enabled, 2 = Aggressive
+    /// (under Autonomous CPPC / `PERFAUTONOMOUS`=1, indices 1..=4 behave identically as Boost Enabled).
     pub os_boost_quiet: u8,
-    /// `PERFBOOSTMODE` (0..=6) for Balanced budget (2 = Enabled).
+    /// `PERFBOOSTMODE` (0..=6) for Balanced budget: 0 = Disabled, 1 = Enabled, 2 = Aggressive
+    /// (under Autonomous CPPC / `PERFAUTONOMOUS`=1, indices 1..=4 behave identically as Boost Enabled).
     pub os_boost_balanced: u8,
-    /// `PERFBOOSTMODE` (0..=6) for Uncapped budget (2 = Enabled).
+    /// `PERFBOOSTMODE` (0..=6) for Uncapped budget: 0 = Disabled, 1 = Enabled, 2 = Aggressive
+    /// (under Autonomous CPPC / `PERFAUTONOMOUS`=1, indices 1..=4 behave identically as Boost Enabled).
     pub os_boost_uncapped: u8,
     /// Minimum hysteresis (°C) at the lowest fan threshold of every blended
     /// curve. Both anchors must satisfy it.

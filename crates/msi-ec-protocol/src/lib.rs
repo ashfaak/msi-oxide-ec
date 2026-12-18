@@ -270,6 +270,11 @@ pub struct TelemetrySnapshot {
     /// Active Windows power-scheme `PERFBOOSTMODE` (0 = Disabled, 2 = Aggressive, ...).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_boost_mode: Option<u8>,
+    /// Active Windows power-scheme `PERFAUTONOMOUS` (Autonomous CPPC): `Some(true)` when
+    /// the CPU firmware governs P-states autonomously (PERFEPP/PERFEPP1 steer boost
+    /// aggressiveness; `PERFBOOSTMODE` `1..=4` all act as Boost Enabled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_autonomous_mode: Option<bool>,
 }
 
 /// Full daemon status: telemetry plus policy state.
@@ -806,6 +811,7 @@ mod tests {
             battery_cycle_count: None,
             os_epp_percent: None,
             os_boost_mode: None,
+            os_autonomous_mode: None,
         }
     }
 
@@ -1051,6 +1057,30 @@ mod tests {
         let status: StatusSnapshot =
             serde_json::from_value(serde_json::to_value(sample_status()).unwrap()).unwrap();
         assert_eq!(status.telemetry.battery_health_pct, None);
+    }
+
+    #[test]
+    fn os_autonomous_mode_roundtrip_and_backward_compatible() {
+        let with = TelemetrySnapshot {
+            os_autonomous_mode: Some(true),
+            ..sample_telemetry()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["os_autonomous_mode"], true);
+        roundtrip(&with);
+        roundtrip(&TelemetrySnapshot {
+            os_autonomous_mode: Some(false),
+            ..sample_telemetry()
+        });
+
+        // Omitted when unknown; an older daemon payload without the key parses as `None`.
+        let without = sample_telemetry();
+        let mut v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("os_autonomous_mode").is_none());
+        v.as_object_mut().unwrap().remove("os_autonomous_mode");
+        let back: TelemetrySnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(back.os_autonomous_mode, None);
+        assert_eq!(back, without);
     }
 
     #[test]

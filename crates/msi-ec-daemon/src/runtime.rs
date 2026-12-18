@@ -2379,6 +2379,7 @@ impl<B: EcBackend> Shared<B> {
         let (epp, boost) = st.os_power.read_current(os.ac_online);
         telemetry.os_epp_percent = epp;
         telemetry.os_boost_mode = boost;
+        telemetry.os_autonomous_mode = st.os_power.read_autonomous(os.ac_online);
         let d = st.last_decision.as_ref();
         let trial = st.trial.as_ref().map(|t| OnboardingTrialStatus {
             remaining_secs: t

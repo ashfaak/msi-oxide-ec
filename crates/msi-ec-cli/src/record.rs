@@ -418,6 +418,7 @@ mod tests {
                 battery_cycle_count: None,
                 os_epp_percent: None,
                 os_boost_mode: None,
+                os_autonomous_mode: None,
             },
             auto_mode_enabled: true,
             noise_budget: NoiseBudget::Balanced,
