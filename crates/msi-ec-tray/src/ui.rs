@@ -281,6 +281,38 @@ impl WizardStep {
 /// The wizard step the daemon's onboarding summary resumes on.
 ///
 /// `Standby` (or no summary from an older daemon) -> Identify & Probe;
+/// Whether the Dashboard should show the Guided Onboarding card.
+pub fn should_show_dashboard_wizard(
+    trial_active: bool,
+    is_draft_active: bool,
+    draft_dismissed: bool,
+) -> bool {
+    trial_active || (is_draft_active && !draft_dismissed)
+}
+
+fn dismissed_marker_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("msi-oxide-ec").join("onboarding_dismissed.txt"))
+}
+
+fn is_draft_dismissed_for_fw(firmware: &str) -> bool {
+    let Some(path) = dismissed_marker_path() else {
+        return false;
+    };
+    std::fs::read_to_string(path).is_ok_and(|s| s.trim() == firmware.trim())
+}
+
+fn persist_draft_dismissed_for_fw(firmware: &str) {
+    let Some(path) = dismissed_marker_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, firmware.trim());
+}
+
 /// `Probed` -> Verify; `Verified` -> Safe Trial when the write checks passed
 /// (else stay on Verify to show the failure); `Trial` -> Safe Trial;
 /// `DraftActive` -> Export & Calibrate.
@@ -540,6 +572,10 @@ pub struct TrayApp {
     /// Largest `remaining_secs` observed for the current trial (its window
     /// as far as this dashboard knows); `None` outside Trial Mode.
     trial_max_remaining: Option<u64>,
+    /// User dismissed (or navigated away from) the post-commit Step 4 card.
+    draft_wizard_dismissed: bool,
+    /// Firmware for which `draft_wizard_dismissed` was loaded from disk.
+    draft_dismiss_checked_fw: Option<String>,
 }
 
 impl TrayApp {
@@ -592,6 +628,8 @@ impl TrayApp {
             wizard_open: false,
             wizard_auto_checked: false,
             trial_max_remaining: None,
+            draft_wizard_dismissed: false,
+            draft_dismiss_checked_fw: None,
         }
     }
 
@@ -731,9 +769,23 @@ impl TrayApp {
             );
 
             ui.add_space(16.0);
+            let prev_tab = self.tab;
             ui.selectable_value(&mut self.tab, ActiveTab::Dashboard, "Dashboard");
             ui.selectable_value(&mut self.tab, ActiveTab::CurveEditor, "Curves");
             ui.selectable_value(&mut self.tab, ActiveTab::Automation, "Settings");
+            if self.tab != prev_tab && self.tab != ActiveTab::Dashboard {
+                if let Some(st) = status {
+                    if let Some(o) = st
+                        .onboarding
+                        .as_ref()
+                        .filter(|o| o.phase == OnboardingPhase::DraftActive)
+                    {
+                        self.draft_wizard_dismissed = true;
+                        self.draft_dismiss_checked_fw = Some(o.firmware.clone());
+                        persist_draft_dismissed_for_fw(&o.firmware);
+                    }
+                }
+            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let last_standby = self.shared.lock().unwrap().last_standby.clone();
@@ -742,16 +794,16 @@ impl TrayApp {
                         let verified = st.last_receipt.as_ref().map(|r| r.verified).unwrap_or(true);
                         let fw = st.telemetry.firmware.chars().take(7).collect::<String>();
                         if verified {
-                            (format!("● Verified • {fw}"), COL_QUIET)
+                            (format!("Verified • {fw}"), COL_QUIET)
                         } else {
-                            (format!("● Mismatch • {fw}"), COL_UNCAPPED)
+                            (format!("Mismatch • {fw}"), COL_UNCAPPED)
                         }
                     }
                     (None, Some(sb)) => {
                         let fw = sb.firmware.chars().take(7).collect::<String>();
-                        (format!("● Standby • {fw}"), COL_UNCAPPED)
+                        (format!("Standby • {fw}"), COL_UNCAPPED)
                     }
-                    (None, None) => ("● Disconnected".to_owned(), p.text_muted),
+                    (None, None) => ("Disconnected".to_owned(), p.text_muted),
                 };
                 egui::Frame::new()
                     .fill(p.well)
@@ -759,10 +811,16 @@ impl TrayApp {
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
-                        ui.label(egui::RichText::new(pill_text).size(11.5).color(pill_col))
-                            .on_hover_text(
-                                "Live EC read-back verification status and active firmware ID.",
-                            );
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(7.0, 7.0), egui::Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, pill_col);
+                            ui.label(egui::RichText::new(pill_text).size(11.5).color(pill_col))
+                                .on_hover_text(
+                                    "Live EC read-back verification status and active firmware ID.",
+                                );
+                        });
                     });
             });
         });
@@ -865,10 +923,7 @@ impl TrayApp {
                         ui.add_space(4.0);
                         ui.label(
                             egui::RichText::new(
-                                "No EC writes are active. The Guided Onboarding Wizard probes this \
-                                 laptop (read-only), verifies it with Administrator approval, runs a \
-                                 conservative auto-reverting Trial Mode, and exports a redacted \
-                                 onboarding bundle.",
+                                "No EC writes active. Run Guided Onboarding to safely probe, test, and save a draft profile.",
                             )
                             .size(12.0)
                             .color(p.text_muted),
@@ -952,15 +1007,33 @@ impl TrayApp {
             .trial
             .as_ref()
             .map(|t| prev_max.map_or(t.remaining_secs, |m| m.max(t.remaining_secs)));
-        let onboarding_active = st.trial.is_some()
-            || st
+        let is_draft_active = st
+            .onboarding
+            .as_ref()
+            .is_some_and(|o| o.phase == OnboardingPhase::DraftActive);
+        if is_draft_active {
+            let fw = &st
                 .onboarding
                 .as_ref()
-                .is_some_and(|o| o.phase == OnboardingPhase::DraftActive);
+                .map(|o| o.firmware.as_str())
+                .unwrap_or("");
+            if self.draft_dismiss_checked_fw.as_deref() != Some(*fw) {
+                self.draft_dismiss_checked_fw = Some((*fw).to_owned());
+                self.draft_wizard_dismissed = is_draft_dismissed_for_fw(fw);
+            }
+        } else {
+            self.draft_wizard_dismissed = false;
+            self.draft_dismiss_checked_fw = None;
+        }
+        let wizard_visible = should_show_dashboard_wizard(
+            st.trial.is_some(),
+            is_draft_active,
+            self.draft_wizard_dismissed,
+        );
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Guided onboarding (Trial Mode / committed draft board).
-            if onboarding_active {
+            // Guided onboarding (Trial Mode / newly committed draft board).
+            if wizard_visible {
                 let summary = st.onboarding.clone();
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Guided Onboarding")
@@ -975,20 +1048,25 @@ impl TrayApp {
                 ui.add_space(8.0);
             }
 
-            // 0. Daemon warnings (degraded state, Trial Mode, protocol mismatch).
+            // 0. Daemon warnings (degraded state, Trial Mode when wizard hidden, protocol mismatch).
             let banners: Vec<(String, egui::Color32)> = st
                 .state_warning
                 .iter()
-                .map(|w| (format!("⚠ {w}"), COL_UNCAPPED))
-                .chain(st.trial.iter().map(|t| {
-                    (
-                        format!(
-                            "Trial Mode ({}s remaining) — in-memory only; run `msi-ec onboard --commit` to keep",
-                            t.remaining_secs
-                        ),
-                        COL_UNCAPPED,
-                    )
-                }))
+                .map(|w| (format!("[!] {w}"), COL_UNCAPPED))
+                .chain(
+                    st.trial
+                        .iter()
+                        .filter(|_| !wizard_visible)
+                        .map(|t| {
+                            (
+                                format!(
+                                    "Trial Mode ({}s remaining) — in-memory only; run `msi-ec onboard --commit` to keep",
+                                    t.remaining_secs
+                                ),
+                                COL_UNCAPPED,
+                            )
+                        }),
+                )
                 .chain(protocol_mismatch_note(daemon_proto).map(|n| (n, p.text_muted)))
                 .collect();
             for (text, col) in banners {
@@ -1550,7 +1628,7 @@ impl TrayApp {
                     } else {
                         p.text_muted
                     };
-                    let mark = if s <= step { "●" } else { "·" };
+                    let mark = if s <= step { "•" } else { "·" };
                     let mut text =
                         egui::RichText::new(format!("{mark} {}. {}", s.number(), s.title()))
                             .size(12.0)
@@ -1560,7 +1638,7 @@ impl TrayApp {
                     }
                     ui.label(text);
                     if s != WizardStep::ExportCalibrate {
-                        ui.label(egui::RichText::new("›").size(12.0).color(p.text_muted));
+                        ui.label(egui::RichText::new(">").size(12.0).color(p.text_muted));
                     }
                 }
             });
@@ -1627,12 +1705,9 @@ impl TrayApp {
             });
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(
-                "Reads EC registers, SMBIOS identity and fan tachometers without writing \
-                 anything. No Administrator rights needed.",
-            )
-            .size(12.0)
-            .color(p.text_muted),
+            egui::RichText::new("Read-only EC check — no registers written.")
+                .size(12.0)
+                .color(p.text_muted),
         );
         if let Some(id) = summary.and_then(|s| s.probe_id.as_deref()) {
             ui.label(
@@ -1674,9 +1749,7 @@ impl TrayApp {
         ui.add_space(2.0);
         ui.label(
             egui::RichText::new(
-                "Runs reversible register write-checks (every test value is read back and \
-                 restored) and a short Cooler Boost pulse to identify how this EC reports fan \
-                 RPM. Windows asks for Administrator approval.",
+                "Run write & fan pulse check (UAC) to confirm registers and RPM formula.",
             )
             .size(12.0)
             .color(p.text_muted),
@@ -1729,20 +1802,20 @@ impl TrayApp {
                 let (pd_d, lf_d) = rpm_formula_preview(during);
                 ui.label(
                     egui::RichText::new(format!(
-                        "Raw CPU fan tach: {before} → {during} during the Cooler Boost pulse"
+                        "Raw CPU fan tach: {before} -> {during} during the Cooler Boost pulse"
                     ))
                     .size(11.5)
                     .color(p.text_muted),
                 );
                 (
                     format!(
-                        "PeriodDivisor (478000 / raw): {} → {}{}",
+                        "PeriodDivisor (478000 / raw): {} -> {}{}",
                         fmt(pd_b),
                         fmt(pd_d),
                         tag(RpmFormulaWire::PeriodDivisor)
                     ),
                     format!(
-                        "LinearFactor (raw): {lf_b} RPM → {lf_d} RPM{}",
+                        "LinearFactor (raw): {lf_b} RPM -> {lf_d} RPM{}",
                         tag(RpmFormulaWire::LinearFactor)
                     ),
                 )
@@ -1799,9 +1872,7 @@ impl TrayApp {
         let Some((st, t)) = live else {
             ui.label(
                 egui::RichText::new(format!(
-                    "Starts a conservative in-memory Trial Mode ({WIZARD_TRIAL_SECS}s) on a safe \
-                     fallback fan curve. It auto-reverts to EC Auto on expiry, overheating, a \
-                     stalled fan or a write mismatch unless you keep it."
+                    "Runs a conservative {WIZARD_TRIAL_SECS}s in-memory Trial Mode; auto-reverts to EC Auto if not kept."
                 ))
                 .size(12.0)
                 .color(p.text_muted),
@@ -1971,48 +2042,75 @@ impl TrayApp {
         ui.add_space(2.0);
         if let Some(s) = summary.filter(|s| s.phase == OnboardingPhase::DraftActive) {
             ui.label(
-                egui::RichText::new("Draft board active")
+                egui::RichText::new("Draft saved. You're set up.")
                     .size(12.5)
                     .strong()
                     .color(COL_QUIET),
             );
-            if let Some(path) = &s.draft_path {
-                ui.label(egui::RichText::new(path).size(11.5).color(p.text_muted));
-            }
-            ui.label(
-                egui::RichText::new(
-                    "The Draft Probation watchdog stays armed: the board auto-reverts to EC Auto \
-                     on a stalled fan or a write mismatch.",
-                )
-                .size(12.0)
-                .color(p.text_muted),
-            );
-            ui.label(
-                egui::RichText::new(
-                    "Next: calibrate the fan anchor curves in the Curves tab and review Settings \
-                     (or run `msi-ec tune --sweep --apply` to measure PWM → RPM).",
-                )
-                .size(12.0)
-                .color(p.text_primary),
-            );
-            ui.add_space(6.0);
-            if ui
-                .add(
-                    egui::Button::new(
-                        egui::RichText::new("Revert Draft (Admin)")
-                            .strong()
-                            .color(egui::Color32::WHITE),
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Done")
+                                .strong()
+                                .color(egui::Color32::BLACK),
+                        )
+                        .fill(COL_QUIET),
                     )
-                    .fill(COL_BOOST),
-                )
-                .on_hover_text(
-                    "Delete the draft and return to Standby Mode (`msi-ec onboard --revert`).",
-                )
-                .clicked()
-            {
-                self.launch_admin_step(&["onboard", "--revert"], "Revert Draft");
-            }
-            ui.add_space(6.0);
+                    .clicked()
+                {
+                    self.draft_wizard_dismissed = true;
+                    self.draft_dismiss_checked_fw = Some(s.firmware.clone());
+                    persist_draft_dismissed_for_fw(&s.firmware);
+                }
+                if ui.button("Export Bundle").clicked() {
+                    self.export_bundle();
+                }
+                if ui.button("Open GitHub Issue").clicked() {
+                    self.open_issue(board_id, firmware);
+                }
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new("Revert Draft (Admin)").color(egui::Color32::WHITE),
+                        )
+                        .fill(COL_BOOST),
+                    )
+                    .on_hover_text(
+                        "Delete the draft and return to Standby Mode (`msi-ec onboard --revert`).",
+                    )
+                    .clicked()
+                {
+                    self.launch_admin_step(&["onboard", "--revert"], "Revert Draft");
+                }
+            });
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new(
+                egui::RichText::new("Details").size(11.5).color(p.text_muted),
+            )
+            .id_salt("wizard_export_details")
+            .default_open(false)
+            .show(ui, |ui| {
+                if let Some(path) = &s.draft_path {
+                    ui.label(egui::RichText::new(path).size(11.5).color(p.text_muted));
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Draft Probation watchdog stays armed (auto-reverts on stalled fan, critical temp, or write mismatch).",
+                    )
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+                ui.label(
+                    egui::RichText::new(
+                        "Tune curves in Curves or run `msi-ec tune --sweep --apply` to measure PWM -> RPM.",
+                    )
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+            });
+            return;
         }
         self.wizard_export_row(ui, p, board_id, firmware);
     }
@@ -2658,7 +2756,7 @@ impl TrayApp {
                                 );
                             }
                         });
-                    ui.label("→");
+                    ui.label("->");
                     egui::ComboBox::from_id_salt("qh_end")
                         .width(72.0)
                         .selected_text(format!("{:02}:00", rules.quiet_hours_end_hour % 24))
@@ -3134,6 +3232,52 @@ impl TrayApp {
                     });
                 });
             });
+
+            let draft_summary = {
+                self.shared
+                    .lock()
+                    .unwrap()
+                    .latest_status
+                    .as_ref()
+                    .and_then(|st| st.onboarding.clone())
+                    .filter(|o| o.phase == OnboardingPhase::DraftActive)
+            };
+            if let Some(s) = draft_summary {
+                ui.add_space(10.0);
+                card_frame(p).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Draft board active ({}) • Probation watchdog armed",
+                                s.board_id
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(COL_QUIET),
+                        );
+                        if ui.small_button("Export Bundle").clicked() {
+                            self.export_bundle();
+                        }
+                        if ui.small_button("Open GitHub Issue").clicked() {
+                            self.open_issue(&s.board_id, &s.firmware);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Revert Draft (Admin)")
+                                        .size(11.5)
+                                        .color(egui::Color32::WHITE),
+                                )
+                                .fill(COL_BOOST),
+                            )
+                            .clicked()
+                        {
+                            self.launch_admin_step(&["onboard", "--revert"], "Revert Draft");
+                        }
+                    });
+                });
+            }
         });
     }
 }
@@ -4155,5 +4299,13 @@ mod tests {
             format_os_power(&st.telemetry).as_deref(),
             Some("EPP 50% • Boost: Aggressive")
         );
+    }
+
+    #[test]
+    fn dashboard_wizard_hides_after_draft_dismissal_but_stays_for_trial() {
+        assert!(!should_show_dashboard_wizard(false, false, false));
+        assert!(should_show_dashboard_wizard(true, false, true));
+        assert!(should_show_dashboard_wizard(false, true, false));
+        assert!(!should_show_dashboard_wizard(false, true, true));
     }
 }
