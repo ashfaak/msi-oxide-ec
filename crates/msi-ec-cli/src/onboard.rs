@@ -1,11 +1,12 @@
 //! `msi-ec onboard`: guided onboarding for unsupported MSI laptops.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use msi_ec_protocol::{
-    error_codes, OnboardVerifyReport, Request, Response, RpmFormulaWire, StatusSnapshot,
+    error_codes, OnboardVerifyReport, OnboardingPhase, Request, Response, RpmFormulaWire,
+    StatusSnapshot,
 };
 
 use crate::client::PipeClient;
@@ -19,9 +20,55 @@ pub struct OnboardArgs {
     pub no_ec_dump: bool,
     pub revert: bool,
     pub commit: bool,
+    /// Single step: probe + `OnboardVerify`, then exit.
+    pub verify_only: bool,
+    /// Single step: `OnboardStartTrial` on the cached verified probe, then exit.
+    pub start_trial: bool,
+    /// Single step: read-only probe + doctor + log tail bundle, then exit.
+    pub export_only: bool,
+    /// RPM formula for `--start-trial` (`None`: verified detection, else
+    /// period-divisor).
+    pub formula: Option<RpmFormulaWire>,
     pub bundle: Option<PathBuf>,
     pub duration: u32,
     pub non_interactive: bool,
+}
+
+impl OnboardArgs {
+    /// Rejects combinations of the single-purpose step flags.
+    pub fn validate(&self) -> Result<(), String> {
+        let steps: Vec<&str> = [
+            (self.verify_only, "--verify-only"),
+            (self.start_trial, "--start-trial"),
+            (self.export_only, "--export-only"),
+            (self.commit, "--commit"),
+            (self.revert, "--revert"),
+        ]
+        .into_iter()
+        .filter_map(|(on, name)| on.then_some(name))
+        .collect();
+        if steps.len() > 1 {
+            return Err(format!(
+                "{} cannot be used together (pick one onboarding step)",
+                steps.join(", ")
+            ));
+        }
+        if self.formula.is_some() && !self.start_trial {
+            return Err("`--formula` only applies to `--start-trial`".into());
+        }
+        Ok(())
+    }
+}
+
+/// Exit code for a single-step helper whose step failed.
+const EXIT_STEP_FAILED: u8 = EXIT_FAILURE;
+
+/// When the helper was launched in its own (UAC) console window, keep the
+/// window open briefly on error so the user can read the message.
+fn pause_on_error(non_interactive: bool) {
+    if !non_interactive {
+        std::thread::sleep(Duration::from_secs(6));
+    }
 }
 
 fn sanitize_slug(raw: &str) -> String {
@@ -66,11 +113,34 @@ pub fn build_issue_url(board_id: &str, firmware: &str) -> String {
     )
 }
 
+fn bundle_file_name(board_id: &str) -> String {
+    format!("msi-oxide-ec-onboarding-{}.md", sanitize_slug(board_id))
+}
+
+/// `<user_profile>\Desktop\msi-oxide-ec-onboarding-<slug>.md` when that
+/// Desktop folder exists, else the bare file name (current directory).
+pub fn default_bundle_path_in(board_id: &str, user_profile: Option<&Path>) -> PathBuf {
+    let name = bundle_file_name(board_id);
+    match user_profile
+        .map(|p| p.join("Desktop"))
+        .filter(|d| d.is_dir())
+    {
+        Some(desktop) => desktop.join(name),
+        None => PathBuf::from(name),
+    }
+}
+
+/// Default bundle location: `%USERPROFILE%\Desktop` when it exists (an
+/// elevated prompt often starts in `C:\Windows\System32`), else the current
+/// directory.
 pub fn default_bundle_path(board_id: &str) -> PathBuf {
-    PathBuf::from(format!(
-        "msi-oxide-ec-onboarding-{}.md",
-        sanitize_slug(board_id)
-    ))
+    let profile = std::env::var_os("USERPROFILE").map(PathBuf::from);
+    default_bundle_path_in(board_id, profile.as_deref())
+}
+
+/// Absolute form of `p` for display (falls back to `p` as given).
+fn display_path(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
 pub fn assemble_onboarding_bundle(
@@ -160,7 +230,7 @@ fn write_bundle_and_print_next_steps(
         &format!(
             "\nOnboarding bundle written to: {}\n\
              Open this URL and drag-and-drop the .md file to share your board profile:\n  {issue_url}\n",
-            bundle_path.display()
+            display_path(bundle_path).display()
         ),
     );
     0
@@ -202,16 +272,370 @@ fn fetch_trial_status(client: &mut PipeClient) -> Option<StatusSnapshot> {
     }
 }
 
-pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardArgs) -> u8 {
-    if args.revert && args.commit {
-        eprintln!("error: `--revert` and `--commit` cannot be used together");
-        return 2;
+/// Both candidate decodings of a raw CPU fan tachometer value:
+/// `(PeriodDivisor = 478000 / raw, LinearFactor = raw)`. `raw == 0` (fan
+/// stopped / no reading) has no period-divisor value.
+pub fn rpm_decodings(raw: u16) -> (Option<u32>, u32) {
+    let period = (raw != 0).then(|| 478_000 / u32::from(raw));
+    (period, u32::from(raw))
+}
+
+fn fmt_rpm(v: Option<u32>) -> String {
+    v.map_or_else(|| "n/a".to_owned(), |r| format!("{r} RPM"))
+}
+
+/// Reports a failed single step and returns a non-zero exit code (keeping a
+/// UAC console window open briefly so the message can be read).
+fn step_failed(
+    out: &mut dyn Write,
+    json: bool,
+    req: &Request,
+    label: &str,
+    pipe: &str,
+    resp: &Response,
+    args: &OnboardArgs,
+) -> u8 {
+    let code = handle_admin_or_other_error(out, json, req, label, pipe, resp);
+    pause_on_error(args.non_interactive || json);
+    if code == 0 {
+        EXIT_STEP_FAILED
+    } else {
+        code
     }
+}
+
+fn step_message_failed(msg: &str, args: &OnboardArgs, json: bool) -> u8 {
+    eprintln!("error: {msg}");
+    pause_on_error(args.non_interactive || json);
+    EXIT_STEP_FAILED
+}
+
+/// `ProbeHardwareEx`, falling back to a probe without the (admin-only) EC
+/// RAM dump when the caller is not elevated.
+fn probe_with_fallback(
+    out: &mut dyn Write,
+    json: bool,
+    client: &mut PipeClient,
+    no_ec_dump: bool,
+) -> (Request, Result<Response, crate::client::ClientError>) {
+    let req = Request::ProbeHardwareEx {
+        include_ec_dump: !no_ec_dump,
+    };
+    let resp = client.call(&req);
+    if !no_ec_dump
+        && matches!(&resp, Ok(Response::Error(e)) if e.code == error_codes::ADMIN_REQUIRED)
+    {
+        if !json {
+            emit_to(
+                out,
+                "Note: the full EC RAM dump needs an elevated prompt; probing without it.\n",
+            );
+        }
+        let req = Request::ProbeHardwareEx {
+            include_ec_dump: false,
+        };
+        let resp = client.call(&req);
+        return (req, resp);
+    }
+    (req, resp)
+}
+
+/// `--verify-only`: fresh probe + admin write / RPM-formula verification.
+fn run_verify_only(
+    out: &mut dyn Write,
+    json: bool,
+    pipe: &str,
+    client: &mut PipeClient,
+    args: &OnboardArgs,
+) -> u8 {
+    let (probe_req, probe_resp) = probe_with_fallback(out, json, client, args.no_ec_dump);
+    let (probe_id, board_id, firmware) = match probe_resp {
+        Ok(Response::ProbeReport {
+            probe_id: Some(id),
+            board_id,
+            firmware,
+            ..
+        }) => (id, board_id, firmware),
+        Ok(Response::ProbeReport { probe_id: None, .. }) => {
+            return step_message_failed(
+                "the daemon did not cache this probe (a verified administrator probe is \
+                 protected, or the daemon is outdated); re-run from an elevated prompt",
+                args,
+                json,
+            )
+        }
+        Ok(other) => {
+            return step_failed(
+                out,
+                json,
+                &probe_req,
+                "onboard --verify-only (probe)",
+                pipe,
+                &other,
+                args,
+            )
+        }
+        Err(e) => {
+            let code = report_client_error(out, json, &e);
+            pause_on_error(args.non_interactive || json);
+            return code;
+        }
+    };
+    if !json {
+        emit_to(
+            out,
+            &format!(
+                "Probed {board_id} (firmware {firmware}) as {probe_id}; running write & RPM-formula verification...\n"
+            ),
+        );
+    }
+    let req = Request::OnboardVerify {
+        probe_id,
+        include_ec_dump: !args.no_ec_dump,
+    };
+    match client.call(&req) {
+        Ok(Response::OnboardVerified(v)) => {
+            if json {
+                emit_to(
+                    out,
+                    &format!("{}\n", serde_json::to_string(&v).unwrap_or_default()),
+                );
+            } else {
+                let (pd_before, lf_before) = rpm_decodings(v.cpu_raw_before);
+                let (pd_during, lf_during) = rpm_decodings(v.cpu_raw_during);
+                emit_to(
+                    out,
+                    &format!(
+                        "Write checks:        {}\n\
+                         Detected formula:    {:?}{}\n\
+                         Raw tach:            {} -> {} (Cooler Boost pulse)\n\
+                         PeriodDivisor:       {} -> {}\n\
+                         LinearFactor:        {lf_before} RPM -> {lf_during} RPM\n",
+                        if v.write_checks_ok { "PASS" } else { "FAIL" },
+                        v.detected_rpm_formula,
+                        if v.ambiguous_rpm { " (ambiguous)" } else { "" },
+                        v.cpu_raw_before,
+                        v.cpu_raw_during,
+                        fmt_rpm(pd_before),
+                        fmt_rpm(pd_during),
+                    ),
+                );
+            }
+            if v.write_checks_ok {
+                if !json {
+                    emit_to(
+                        out,
+                        "Verification complete. Next: `msi-ec onboard --start-trial` (as Administrator).\n",
+                    );
+                }
+                0
+            } else {
+                step_message_failed(
+                    "write verification failed: registers did not accept or restore test values \
+                     (Trial Mode will be refused)",
+                    args,
+                    json,
+                )
+            }
+        }
+        Ok(other) => step_failed(out, json, &req, "onboard --verify-only", pipe, &other, args),
+        Err(e) => {
+            let code = report_client_error(out, json, &e);
+            pause_on_error(args.non_interactive || json);
+            code
+        }
+    }
+}
+
+/// `--start-trial`: start Trial Mode on the cached, verified probe.
+fn run_start_trial(
+    out: &mut dyn Write,
+    json: bool,
+    pipe: &str,
+    client: &mut PipeClient,
+    args: &OnboardArgs,
+) -> u8 {
+    let summary = match client.call(&Request::GetStatus) {
+        Ok(Response::Standby(sb)) => sb.onboarding,
+        Ok(Response::Status(st)) if st.trial.is_some() => {
+            return step_message_failed(
+                "Trial Mode is already running; use `--commit` or `--revert`",
+                args,
+                json,
+            )
+        }
+        Ok(Response::Status(_)) => {
+            return step_message_failed(
+                "a board profile is active; Trial Mode only starts from Standby Mode \
+                 (`msi-ec onboard --revert` first for a draft board)",
+                args,
+                json,
+            )
+        }
+        Ok(other) => {
+            return step_failed(
+                out,
+                json,
+                &Request::GetStatus,
+                "onboard --start-trial (status)",
+                pipe,
+                &other,
+                args,
+            )
+        }
+        Err(e) => {
+            let code = report_client_error(out, json, &e);
+            pause_on_error(args.non_interactive || json);
+            return code;
+        }
+    };
+    let Some(summary) = summary.filter(|s| s.phase == OnboardingPhase::Verified) else {
+        return step_message_failed(
+            "no verified probe is cached (or it expired); run `msi-ec onboard --verify-only` \
+             as Administrator first",
+            args,
+            json,
+        );
+    };
+    let Some(probe_id) = summary.probe_id.clone() else {
+        return step_message_failed("the daemon reported no probe id", args, json);
+    };
+    if summary.write_checks_ok == Some(false) {
+        return step_message_failed(
+            "write verification failed for this probe; Trial Mode would be refused",
+            args,
+            json,
+        );
+    }
+    let rpm_formula = args
+        .formula
+        .or(summary.detected_rpm_formula)
+        .unwrap_or(RpmFormulaWire::PeriodDivisor);
+    let req = Request::OnboardStartTrial {
+        probe_id,
+        gpu_fan: summary.fan_count >= 2,
+        rpm_formula,
+        duration_secs: Some(args.duration.clamp(30, 300)),
+    };
+    match client.call(&req) {
+        Ok(Response::TrialStarted(ts)) => {
+            if json {
+                emit_to(
+                    out,
+                    &format!("{}\n", serde_json::to_string(&ts).unwrap_or_default()),
+                );
+            } else {
+                emit_to(
+                    out,
+                    &format!(
+                        "Trial Mode started on {} ({:?}, {}s). It auto-reverts unless kept with \
+                         `msi-ec onboard --commit`.\n",
+                        ts.board_id, ts.rpm_formula, ts.remaining_secs
+                    ),
+                );
+            }
+            0
+        }
+        Ok(other) => step_failed(out, json, &req, "onboard --start-trial", pipe, &other, args),
+        Err(e) => {
+            let code = report_client_error(out, json, &e);
+            pause_on_error(args.non_interactive || json);
+            code
+        }
+    }
+}
+
+/// `--export-only`: read-only probe + doctor + daemon log tail bundle.
+/// Never calls `OnboardVerify` or `OnboardStartTrial`.
+fn run_export_only(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardArgs) -> u8 {
+    // Doctor opens its own pipe connection: run it before ours.
+    let mut doctor_buf: Vec<u8> = Vec::new();
+    let _ = crate::doctor::run_doctor(&mut doctor_buf, false, pipe, None);
+    let doctor_text = String::from_utf8_lossy(&doctor_buf).into_owned();
 
     let mut client = match connect(pipe) {
         Ok(c) => c,
         Err(e) => return report_client_error(out, json, &e),
     };
+    let (probe_req, probe_resp) = probe_with_fallback(out, json, &mut client, args.no_ec_dump);
+    let (probe_markdown, firmware, board_id, fan_count) = match probe_resp {
+        Ok(Response::ProbeReport {
+            markdown,
+            firmware,
+            board_id,
+            fan_count,
+            ..
+        }) => (markdown, firmware, board_id, fan_count),
+        Ok(other) => return report(out, json, &probe_req, "probe", pipe, &other),
+        Err(e) => return report_client_error(out, json, &e),
+    };
+    let mut body = probe_markdown;
+    if !body.ends_with('\n') {
+        body.push('\n');
+    }
+    if !doctor_text.trim().is_empty() {
+        body.push_str("\n## Doctor Summary\n\n```text\n");
+        body.push_str(doctor_text.trim_end());
+        body.push_str("\n```\n");
+    }
+    let log_tail = read_redacted_daemon_log_tail(300);
+    let bundle =
+        assemble_onboarding_bundle(&board_id, &firmware, &body, None, None, log_tail.as_deref());
+    let bundle_path = args
+        .bundle
+        .clone()
+        .unwrap_or_else(|| default_bundle_path(&board_id));
+    if json {
+        if let Some(parent) = bundle_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let ok = std::fs::write(&bundle_path, &bundle).is_ok();
+        emit_to(
+            out,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "board_id": board_id,
+                    "firmware": firmware,
+                    "fan_count": fan_count,
+                    "bundle_path": bundle_path,
+                    "written": ok,
+                    "issue_url": build_issue_url(&board_id, &firmware),
+                })
+            ),
+        );
+        return if ok { 0 } else { EXIT_FAILURE };
+    }
+    write_bundle_and_print_next_steps(out, &bundle_path, &board_id, &firmware, &bundle)
+}
+
+pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardArgs) -> u8 {
+    if let Err(e) = args.validate() {
+        eprintln!("error: {e}");
+        return 2;
+    }
+
+    if args.export_only {
+        return run_export_only(out, json, pipe, args);
+    }
+
+    let mut client = match connect(pipe) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = report_client_error(out, json, &e);
+            if args.verify_only || args.start_trial {
+                pause_on_error(args.non_interactive || json);
+            }
+            return code;
+        }
+    };
+
+    if args.verify_only {
+        return run_verify_only(out, json, pipe, &mut client, args);
+    }
+    if args.start_trial {
+        return run_start_trial(out, json, pipe, &mut client, args);
+    }
 
     if args.revert {
         let req = Request::OnboardRevert;
@@ -233,8 +657,13 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
         };
     }
 
+    // Write verification and Trial Mode only make sense from Standby Mode:
+    // the daemon refuses them while a board (or a trial) is driving the EC,
+    // so an Active daemon gets the read-only probe bundle only.
+    let status = client.call(&Request::GetStatus);
+    let read_only = matches!(&status, Ok(Response::Status(_)));
     if !json {
-        match client.call(&Request::GetStatus) {
+        match &status {
             Ok(Response::Standby(sb)) => {
                 emit_to(
                     out,
@@ -247,14 +676,16 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
             Ok(Response::Status(st)) if st.trial.is_some() => {
                 emit_to(
                     out,
-                    "Daemon is currently in Trial Mode; probing hardware...\n",
+                    "Daemon is currently in Trial Mode. Exporting the read-only probe bundle only;\n\
+                     use `msi-ec onboard --commit` to keep the trial board or `--revert` to discard it.\n",
                 );
             }
             Ok(Response::Status(st)) => {
                 emit_to(
                     out,
                     &format!(
-                        "Daemon is already Active on firmware {}. Running read-only probe & bundle export...\n",
+                        "Daemon is already Active on firmware {}. Running read-only probe & bundle export \
+                         (write verification and Trial Mode are skipped)...\n",
                         st.telemetry.firmware
                     ),
                 );
@@ -263,31 +694,56 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
         }
     }
 
-    let probe_req = Request::ProbeHardwareEx {
+    let mut probe_req = Request::ProbeHardwareEx {
         include_ec_dump: !args.no_ec_dump,
     };
-    let (draft_toml, probe_markdown, firmware, board_id, fan_count, probe_id) =
-        match client.call(&probe_req) {
-            Ok(Response::ProbeReport {
-                draft_toml,
-                markdown,
-                firmware,
-                board_id,
-                fan_count,
-                probe_id,
-            }) => (
-                draft_toml, markdown, firmware, board_id, fan_count, probe_id,
-            ),
-            Ok(other) => return report(out, json, &probe_req, "probe", pipe, &other),
-            Err(e) => return report_client_error(out, json, &e),
+    let mut probe_resp = client.call(&probe_req);
+    if !args.no_ec_dump
+        && matches!(&probe_resp, Ok(Response::Error(e)) if e.code == error_codes::ADMIN_REQUIRED)
+    {
+        // The full EC RAM dump is admin-only: fall back to the plain probe.
+        if !json {
+            emit_to(
+                out,
+                "Note: the full EC RAM dump needs an elevated prompt; probing without it.\n",
+            );
+        }
+        probe_req = Request::ProbeHardwareEx {
+            include_ec_dump: false,
         };
+        probe_resp = client.call(&probe_req);
+    }
+    let (draft_toml, probe_markdown, firmware, board_id, fan_count, probe_id) = match probe_resp {
+        Ok(Response::ProbeReport {
+            draft_toml,
+            markdown,
+            firmware,
+            board_id,
+            fan_count,
+            probe_id,
+        }) => (
+            draft_toml, markdown, firmware, board_id, fan_count, probe_id,
+        ),
+        Ok(other) => return report(out, json, &probe_req, "probe", pipe, &other),
+        Err(e) => return report_client_error(out, json, &e),
+    };
 
     let bundle_path = args
         .bundle
         .clone()
         .unwrap_or_else(|| default_bundle_path(&board_id));
+    if !json {
+        emit_to(
+            out,
+            &format!(
+                "Onboarding bundle will be written to: {}\n",
+                display_path(&bundle_path).display()
+            ),
+        );
+    }
     let log_tail = read_redacted_daemon_log_tail(300);
 
+    let probe_id = probe_id.filter(|_| !read_only);
     let Some(probe_id) = probe_id else {
         let bundle = assemble_onboarding_bundle(
             &board_id,
@@ -305,6 +761,7 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
                     "firmware": firmware,
                     "fan_count": fan_count,
                     "draft_toml": draft_toml,
+                    "read_only": true,
                     "bundle_path": bundle_path,
                 }),
             );
@@ -387,7 +844,7 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
     if !args.non_interactive && !json && ambiguous {
         let choice = prompt_line(
             out,
-            "RPM formula was ambiguous. Choose [1] PeriodDivisor (478000/raw, default) or [2] LinearFactor (raw*100): ",
+            "RPM formula was ambiguous. Choose [1] PeriodDivisor (478000/raw, default) or [2] LinearFactor (raw = RPM): ",
         );
         if choice == "2" {
             rpm_formula = RpmFormulaWire::LinearFactor;
@@ -514,6 +971,67 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
 mod tests {
     use super::*;
 
+    fn args() -> OnboardArgs {
+        OnboardArgs {
+            no_ec_dump: false,
+            revert: false,
+            commit: false,
+            verify_only: false,
+            start_trial: false,
+            export_only: false,
+            formula: None,
+            bundle: None,
+            duration: 180,
+            non_interactive: true,
+        }
+    }
+
+    #[test]
+    fn step_flags_are_mutually_exclusive() {
+        assert!(args().validate().is_ok());
+        assert!(OnboardArgs {
+            verify_only: true,
+            ..args()
+        }
+        .validate()
+        .is_ok());
+        assert!(OnboardArgs {
+            start_trial: true,
+            formula: Some(RpmFormulaWire::LinearFactor),
+            ..args()
+        }
+        .validate()
+        .is_ok());
+        let err = OnboardArgs {
+            verify_only: true,
+            export_only: true,
+            ..args()
+        }
+        .validate()
+        .unwrap_err();
+        assert!(err.contains("--verify-only") && err.contains("--export-only"));
+        assert!(OnboardArgs {
+            commit: true,
+            revert: true,
+            ..args()
+        }
+        .validate()
+        .is_err());
+        assert!(OnboardArgs {
+            formula: Some(RpmFormulaWire::PeriodDivisor),
+            ..args()
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn rpm_decodings_cover_both_formulas() {
+        assert_eq!(rpm_decodings(0), (None, 0));
+        assert_eq!(rpm_decodings(239), (Some(2000), 239));
+        assert_eq!(rpm_decodings(2400), (Some(199), 2400));
+    }
+
     #[test]
     fn issue_url_is_short_and_url_encoded() {
         let url = build_issue_url("MS-16V5", "16V5EMS1.107");
@@ -527,9 +1045,28 @@ mod tests {
     #[test]
     fn default_bundle_path_sanitizes_slug() {
         assert_eq!(
-            default_bundle_path("MS-14C4 / Rev 1.0"),
+            default_bundle_path_in("MS-14C4 / Rev 1.0", None),
             PathBuf::from("msi-oxide-ec-onboarding-ms-14c4-rev-1-0.md")
         );
+    }
+
+    #[test]
+    fn default_bundle_path_prefers_existing_desktop() {
+        let home = std::env::temp_dir().join(format!("msi-oxide-ec-home-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        // No Desktop folder: current directory.
+        assert_eq!(
+            default_bundle_path_in("MS-16V5", Some(&home)),
+            PathBuf::from("msi-oxide-ec-onboarding-ms-16v5.md")
+        );
+        std::fs::create_dir_all(home.join("Desktop")).unwrap();
+        assert_eq!(
+            default_bundle_path_in("MS-16V5", Some(&home)),
+            home.join("Desktop")
+                .join("msi-oxide-ec-onboarding-ms-16v5.md")
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

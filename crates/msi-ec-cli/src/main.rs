@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use msi_ec_protocol::{
-    ContextHint, NoiseBudget, OverrideDuration, Request, Response, ShiftMode, StatusSnapshot,
-    PIPE_NAME, PROTOCOL_VERSION, WIRE_PROTOCOL_VERSION,
+    ContextHint, NoiseBudget, OverrideDuration, Request, Response, RpmFormulaWire, ShiftMode,
+    StatusSnapshot, PIPE_NAME, PROTOCOL_VERSION, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::client::{ClientError, PipeClient, DEFAULT_BUSY_TIMEOUT};
@@ -136,7 +136,7 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
         /// Merge the recommended values into `C:\ProgramData\msi-oxide-ec\config.toml` and reload.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "dry_run")]
         apply: bool,
         /// Write the recommended config.toml snippet to this file.
         #[arg(long, value_name = "PATH")]
@@ -151,13 +151,29 @@ enum Command {
         #[arg(long)]
         revert: bool,
         /// Commit an active Trial Mode board to `boards/drafts/`.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "revert")]
         commit: bool,
+        /// Single step (elevated helper): probe + admin write / RPM-formula
+        /// verification, then exit.
+        #[arg(long, conflicts_with_all = ["start_trial", "export_only", "commit", "revert"])]
+        verify_only: bool,
+        /// Single step (elevated helper): start Trial Mode on the verified probe, then exit.
+        #[arg(long, conflicts_with_all = ["export_only", "commit", "revert"])]
+        start_trial: bool,
+        /// Single step: read-only probe + doctor + log tail written as a
+        /// redacted Markdown bundle (no verification, no Trial Mode).
+        #[arg(long, conflicts_with_all = ["commit", "revert"])]
+        export_only: bool,
+        /// RPM formula for `--start-trial` (default: the verified detection,
+        /// else period-divisor).
+        #[arg(long, value_enum, requires = "start_trial")]
+        formula: Option<FormulaArg>,
         /// Output path for the redacted Markdown onboarding bundle.
         #[arg(long, value_name = "PATH")]
         bundle: Option<PathBuf>,
         /// Trial Mode duration in seconds (30..=300, default 180).
-        #[arg(long, value_name = "SECS", default_value_t = 180)]
+        #[arg(long, value_name = "SECS", default_value_t = 180,
+              value_parser = clap::value_parser!(u32).range(30..=300))]
         duration: u32,
         /// Skip interactive prompts (exports bundle without starting interactive trial).
         #[arg(long)]
@@ -258,6 +274,24 @@ impl ModeArg {
             ModeArg::Silent => Some(ShiftMode::Silent),
             ModeArg::Balanced => Some(ShiftMode::Balanced),
             ModeArg::HighPerf => Some(ShiftMode::HighPerformance),
+        }
+    }
+}
+
+/// Fan RPM decoding formula for `onboard --start-trial --formula`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum FormulaArg {
+    /// `RPM = 478000 / raw`.
+    PeriodDivisor,
+    /// `RPM = raw`.
+    LinearFactor,
+}
+
+impl From<FormulaArg> for RpmFormulaWire {
+    fn from(f: FormulaArg) -> Self {
+        match f {
+            FormulaArg::PeriodDivisor => RpmFormulaWire::PeriodDivisor,
+            FormulaArg::LinearFactor => RpmFormulaWire::LinearFactor,
         }
     }
 }
@@ -390,6 +424,11 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
             markdown,
         }),
         Command::Tune {
+            dry_run: true,
+            apply: true,
+            ..
+        } => Err("`--apply` and `--dry-run` cannot be used together".into()),
+        Command::Tune {
             sweep,
             dry_run,
             apply,
@@ -404,17 +443,29 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
             no_ec_dump,
             revert,
             commit,
+            verify_only,
+            start_trial,
+            export_only,
+            formula,
             ref bundle,
             duration,
             non_interactive,
-        } => Ok(Plan::Onboard(onboard::OnboardArgs {
-            no_ec_dump,
-            revert,
-            commit,
-            bundle: bundle.clone(),
-            duration,
-            non_interactive,
-        })),
+        } => {
+            let args = onboard::OnboardArgs {
+                no_ec_dump,
+                revert,
+                commit,
+                verify_only,
+                start_trial,
+                export_only,
+                formula: formula.map(Into::into),
+                bundle: bundle.clone(),
+                duration,
+                non_interactive,
+            };
+            args.validate()?;
+            Ok(Plan::Onboard(args))
+        }
         Command::Doctor { ref bundle } => Ok(Plan::Doctor {
             bundle: bundle.clone(),
         }),
@@ -1452,6 +1503,56 @@ mod tests {
             ErrorKind::ValueValidation
         );
         assert_eq!(kind(&["status", "--pipe"]), ErrorKind::InvalidValue);
+        assert_eq!(
+            kind(&["tune", "--apply", "--dry-run"]),
+            ErrorKind::ArgumentConflict
+        );
+        assert_eq!(
+            kind(&["onboard", "--duration", "600"]),
+            ErrorKind::ValueValidation
+        );
+        assert_eq!(
+            kind(&["onboard", "--duration", "29"]),
+            ErrorKind::ValueValidation
+        );
+        assert!(parse(&["onboard", "--duration", "300"]).is_ok());
+        for pair in [
+            ["--verify-only", "--start-trial"],
+            ["--verify-only", "--export-only"],
+            ["--verify-only", "--commit"],
+            ["--start-trial", "--revert"],
+            ["--export-only", "--commit"],
+            ["--commit", "--revert"],
+        ] {
+            assert_eq!(
+                kind(&["onboard", pair[0], pair[1]]),
+                ErrorKind::ArgumentConflict,
+                "{pair:?}"
+            );
+        }
+        assert_eq!(
+            kind(&["onboard", "--formula", "linear-factor"]),
+            ErrorKind::MissingRequiredArgument
+        );
+        match plan_of(&[
+            "onboard",
+            "--start-trial",
+            "--formula",
+            "linear-factor",
+            "--duration",
+            "120",
+        ]) {
+            Plan::Onboard(a) => {
+                assert!(a.start_trial && !a.verify_only && !a.export_only);
+                assert_eq!(a.formula, Some(RpmFormulaWire::LinearFactor));
+                assert_eq!(a.duration, 120);
+            }
+            other => panic!("unexpected plan {other:?}"),
+        }
+        match plan_of(&["onboard", "--verify-only", "--no-ec-dump"]) {
+            Plan::Onboard(a) => assert!(a.verify_only && a.no_ec_dump),
+            other => panic!("unexpected plan {other:?}"),
+        }
 
         // Semantic errors caught after parsing.
         let auto_with_duration = parse(&["mode", "auto", "--for", "5m"]).unwrap();

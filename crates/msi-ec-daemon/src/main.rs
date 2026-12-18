@@ -63,7 +63,8 @@ enum Command {
     },
     /// Offline onboarding maintenance (use when the service is stopped).
     Onboard {
-        /// Remove `boards/drafts/*.toml` and restore EC Auto fan mode.
+        /// Restore EC Auto fan mode (matching the firmware via the draft
+        /// profile), then remove `boards/drafts/*.toml`.
         #[arg(long)]
         revert: bool,
     },
@@ -182,12 +183,44 @@ mod imp {
         Ok(())
     }
 
+    /// Whether a daemon serves the pipe. Opened with SQOS = Identification
+    /// (like the CLI / tray clients), so a process squatting the pipe name
+    /// can never impersonate this elevated caller.
     fn is_daemon_pipe_running() -> bool {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(msi_ec_protocol::PIPE_NAME)
-            .is_ok()
+        use windows::core::HSTRING;
+        use windows::Win32::Foundation::{
+            CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ,
+        };
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_SHARE_NONE, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+            SECURITY_SQOS_PRESENT,
+        };
+
+        let wide = HSTRING::from(msi_ec_protocol::PIPE_NAME);
+        // SAFETY: `wide` is a valid NUL-terminated string that outlives the call.
+        let r = unsafe {
+            CreateFileW(
+                &wide,
+                GENERIC_READ.0 | FILE_WRITE_DATA.0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                None,
+            )
+        };
+        match r {
+            Ok(h) => {
+                // SAFETY: CreateFileW returned a handle we own.
+                let _ = unsafe { CloseHandle(h) };
+                true
+            }
+            // Busy / access denied etc. still mean the pipe exists.
+            Err(e) => {
+                e.code() != ERROR_FILE_NOT_FOUND.to_hresult()
+                    && e.code() != ERROR_PATH_NOT_FOUND.to_hresult()
+            }
+        }
     }
 
     fn onboard_revert() -> Result<(), String> {
@@ -196,20 +229,31 @@ mod imp {
                 "msi-oxide-ec service is running; run `msi-ec onboard --revert` instead".into(),
             );
         }
-        let drafts_dir = runtime::default_boards_dir().join("drafts");
-        if let Ok(entries) = std::fs::read_dir(&drafts_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .is_some_and(|x| x.eq_ignore_ascii_case("toml"))
-                {
-                    let _ = std::fs::remove_file(&p);
-                    info!(path = %p.display(), "removed onboarding draft");
-                }
+        let backend = MsiAcpiBackend::connect().map_err(|e| {
+            format!("cannot open MSI_ACPI backend: {e} (run from an elevated prompt)")
+        });
+        let boards_dir = runtime::default_boards_dir();
+        let removed = match backend {
+            Ok(b) => runtime::offline_onboard_revert_with_backend(
+                b,
+                &boards_dir,
+                Some(&runtime::default_state_path()),
+                ControllerConfig::HARDWARE,
+            )?,
+            Err(e) => {
+                // Without EC access only the stale drafts can be removed.
+                let removed = runtime::remove_onboarding_drafts(&boards_dir);
+                return Err(format!(
+                    "{e}; EC Auto was NOT confirmed (removed {} draft file(s))",
+                    removed.len()
+                ));
             }
-        }
-        reset_ec()
+        };
+        info!(
+            removed = removed.len(),
+            "EC reset to firmware Auto mode; onboarding drafts removed"
+        );
+        Ok(())
     }
 
     fn probe(

@@ -97,8 +97,11 @@ fn replace_case_insensitive_bounded(
             out.push_str(replacement);
             idx = end;
         } else {
-            out.push_str(&haystack[idx..abs + 1]);
-            idx = abs + 1;
+            // Advance by one whole char: `abs + 1` would split a multi-byte
+            // UTF-8 sequence (e.g. a Cyrillic / CJK username) and panic.
+            let step = haystack[abs..].chars().next().map_or(1, char::len_utf8);
+            out.push_str(&haystack[idx..abs + step]);
+            idx = abs + step;
         }
     }
     out.push_str(&haystack[idx..]);
@@ -735,6 +738,26 @@ mod tests {
             true,
         );
         assert_eq!(out, r"C:\Users\<USER>\Desktop\<USER>.txt alice_dev malice");
+    }
+
+    #[test]
+    fn redaction_with_non_ascii_username_does_not_panic() {
+        // Rejected (non-boundary) matches must step over whole UTF-8 chars.
+        // `xИван` / `用户名1` fail the ASCII word-boundary check, which used to
+        // advance by one byte into the middle of a multi-byte char.
+        let out = replace_case_insensitive_bounded(
+            r"C:\Users\Иван\x xИван Иван_dev Иван",
+            "Иван",
+            "<USER>",
+            true,
+        );
+        assert_eq!(out, r"C:\Users\<USER>\x xИван Иван_dev <USER>");
+        let cjk =
+            replace_case_insensitive_bounded("a用户名 用户名1 用户名", "用户名", "<USER>", true);
+        assert_eq!(cjk, "a用户名 用户名1 <USER>");
+        let unbounded =
+            replace_case_insensitive_bounded(r"C:\Users\Ярослав\a", "Ярослав", "<U>", false);
+        assert_eq!(unbounded, r"C:\Users\<U>\a");
     }
 
     #[test]

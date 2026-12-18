@@ -8,8 +8,8 @@ use eframe::egui;
 use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve, TopUpSchedule, Weekday};
 use msi_ec_protocol::{
     error_codes, BoardCapabilities, ContextHint, FanCurveSpec, FanTarget, NoiseBudget,
-    OverrideDuration, Request, Response, ShiftMode, StandbyStatus, StatusSnapshot,
-    TelemetrySnapshot, WIRE_PROTOCOL_VERSION,
+    OnboardingPhase, OnboardingSummary, OverrideDuration, Request, Response, RpmFormulaWire,
+    ShiftMode, StandbyStatus, StatusSnapshot, TelemetrySnapshot, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::icon::{build_tray_icon, TrayVisualState};
@@ -230,6 +230,127 @@ pub fn format_watts(mw: i32) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Guided onboarding wizard (pure helpers, unit-tested)
+// ---------------------------------------------------------------------------
+
+/// Trial window (seconds) the wizard requests via `msi-ec onboard --start-trial`.
+pub const WIZARD_TRIAL_SECS: u32 = 180;
+/// The trial must run at least this long before "Keep Draft Board" unlocks.
+pub const TRIAL_COMMIT_MIN_ELAPSED_SECS: u64 = 15;
+/// Period-divisor RPM constant (`RPM = 478000 / raw`).
+pub const RPM_PERIOD_DIVISOR: u32 = 478_000;
+const ISSUE_BASE_URL: &str = "https://github.com/Ashfaak/msi-oxide-ec/issues/new";
+
+/// The four wizard steps, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WizardStep {
+    IdentifyProbe,
+    Verify,
+    SafeTrial,
+    ExportCalibrate,
+}
+
+impl WizardStep {
+    pub const ALL: [WizardStep; 4] = [
+        WizardStep::IdentifyProbe,
+        WizardStep::Verify,
+        WizardStep::SafeTrial,
+        WizardStep::ExportCalibrate,
+    ];
+
+    pub fn number(self) -> u8 {
+        match self {
+            WizardStep::IdentifyProbe => 1,
+            WizardStep::Verify => 2,
+            WizardStep::SafeTrial => 3,
+            WizardStep::ExportCalibrate => 4,
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            WizardStep::IdentifyProbe => "Identify & Probe",
+            WizardStep::Verify => "Verify (Admin)",
+            WizardStep::SafeTrial => "Safe Trial (Admin)",
+            WizardStep::ExportCalibrate => "Export & Calibrate",
+        }
+    }
+}
+
+/// The wizard step the daemon's onboarding summary resumes on.
+///
+/// `Standby` (or no summary from an older daemon) -> Identify & Probe;
+/// `Probed` -> Verify; `Verified` -> Safe Trial when the write checks passed
+/// (else stay on Verify to show the failure); `Trial` -> Safe Trial;
+/// `DraftActive` -> Export & Calibrate.
+pub fn wizard_step_for(summary: Option<&OnboardingSummary>) -> WizardStep {
+    let Some(s) = summary else {
+        return WizardStep::IdentifyProbe;
+    };
+    match s.phase {
+        OnboardingPhase::Standby => WizardStep::IdentifyProbe,
+        OnboardingPhase::Probed => WizardStep::Verify,
+        OnboardingPhase::Verified if s.write_checks_ok == Some(true) => WizardStep::SafeTrial,
+        OnboardingPhase::Verified => WizardStep::Verify,
+        OnboardingPhase::Trial => WizardStep::SafeTrial,
+        OnboardingPhase::DraftActive => WizardStep::ExportCalibrate,
+    }
+}
+
+/// Both candidate decodings of a raw fan tachometer value:
+/// `(PeriodDivisor = 478000 / raw, LinearFactor = raw)`. A zero reading
+/// (fan stopped) has no period-divisor value.
+pub fn rpm_formula_preview(raw: u16) -> (Option<u32>, u32) {
+    let period = (raw != 0).then(|| RPM_PERIOD_DIVISOR / u32::from(raw));
+    (period, u32::from(raw))
+}
+
+/// `--formula` value for `msi-ec onboard --start-trial`.
+pub fn formula_cli_arg(f: RpmFormulaWire) -> &'static str {
+    match f {
+        RpmFormulaWire::PeriodDivisor => "period-divisor",
+        RpmFormulaWire::LinearFactor => "linear-factor",
+    }
+}
+
+/// "Keep Draft Board" is allowed once the write checks passed and the trial
+/// has run for at least [`TRIAL_COMMIT_MIN_ELAPSED_SECS`]. `trial_duration_secs`
+/// is the trial window (or the largest remaining time observed for it).
+pub fn trial_commit_allowed(
+    write_checks_ok: Option<bool>,
+    remaining_secs: u64,
+    trial_duration_secs: u64,
+) -> bool {
+    write_checks_ok == Some(true)
+        && trial_duration_secs.saturating_sub(remaining_secs) >= TRIAL_COMMIT_MIN_ELAPSED_SECS
+}
+
+fn url_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() * 2);
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// Short pre-filled "board support" issue URL (the bundle is attached by hand).
+pub fn onboarding_issue_url(board_id: &str, firmware: &str) -> String {
+    let title = format!("Board support: {board_id} ({firmware})");
+    format!(
+        "{ISSUE_BASE_URL}?template=board-probe.yml&title={}",
+        url_encode_component(&title)
+    )
+}
+
+fn format_countdown(secs: u64) -> String {
+    format!("{}:{:02}", secs / 60, secs % 60)
+}
+
 #[derive(Clone)]
 pub struct TrayMenuIds {
     pub id_open: tray_icon::menu::MenuId,
@@ -289,7 +410,11 @@ impl SharedState {
 
     pub fn visual_state(&self) -> TrayVisualState {
         let Some(st) = &self.latest_status else {
-            return TrayVisualState::Disconnected;
+            return if self.last_standby.is_some() {
+                TrayVisualState::Standby
+            } else {
+                TrayVisualState::Disconnected
+            };
         };
         if st.telemetry.cooler_boost {
             return TrayVisualState::CoolerBoost;
@@ -404,6 +529,17 @@ pub struct TrayApp {
     start_at_login: bool,
     preview_test_until: Option<Instant>,
     toast: Option<Toast>,
+    /// RPM formula chosen in the onboarding wizard for `--start-trial`.
+    selected_formula: RpmFormulaWire,
+    /// Probe whose detected RPM formula last seeded `selected_formula`.
+    formula_synced_probe: Option<String>,
+    /// The Guided Onboarding Wizard is shown in Standby Mode.
+    wizard_open: bool,
+    /// Auto-open the wizard once per run when onboarding is in progress.
+    wizard_auto_checked: bool,
+    /// Largest `remaining_secs` observed for the current trial (its window
+    /// as far as this dashboard knows); `None` outside Trial Mode.
+    trial_max_remaining: Option<u64>,
 }
 
 impl TrayApp {
@@ -451,6 +587,11 @@ impl TrayApp {
             start_at_login: crate::startup::is_startup_enabled(),
             preview_test_until: None,
             toast: None,
+            selected_formula: RpmFormulaWire::PeriodDivisor,
+            formula_synced_probe: None,
+            wizard_open: false,
+            wizard_auto_checked: false,
+            trial_max_remaining: None,
         }
     }
 
@@ -512,6 +653,14 @@ impl TrayApp {
             }
             Ok(Response::ConfigReloaded { note }) => {
                 format!("{label}: reloaded ({})", note.unwrap_or_default())
+            }
+            // Standby Mode is a valid state, not an error (e.g. "Refresh Status").
+            Ok(Response::Standby(sb)) => {
+                let mut g = self.shared.lock().unwrap();
+                g.last_standby = Some(sb);
+                g.latest_status = None;
+                g.last_error = None;
+                format!("{label}: Standby Mode (read-only)")
             }
             Ok(other) => format!("{label}: {other:?}"),
             Err(e) => {
@@ -683,44 +832,82 @@ impl TrayApp {
         let fn_swap_ok = fn_swap_supported(caps.as_ref());
 
         let Some(st) = status else {
+            self.trial_max_remaining = None;
             if let Some(sb) = standby {
-                card_frame(p).show(ui, |ui| {
-                    ui.label(
-                        egui::RichText::new("Standby Mode (unsupported board)")
-                            .size(15.0)
-                            .strong()
-                            .color(COL_UNCAPPED),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Firmware: {}  •  Model: {} ({})",
-                            sb.firmware, sb.smbios_model, sb.smbios_board_id
-                        ))
-                        .size(12.5)
-                        .color(p.text_primary),
-                    );
-                    ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "No EC writes are active. Run `msi-ec onboard` from an elevated \
-                             PowerShell prompt to probe this laptop, test a conservative Trial Mode, \
-                             and export an onboarding bundle.",
-                        )
-                        .size(12.0)
-                        .color(p.text_muted),
-                    );
-                    if let Some(rev) = sb.last_trial_revert_reason {
-                        ui.add_space(4.0);
+                let summary = sb.onboarding.clone();
+                // Resume an onboarding in progress when the dashboard reopens.
+                if !self.wizard_auto_checked {
+                    self.wizard_auto_checked = true;
+                    if summary.as_ref().is_some_and(|s| {
+                        matches!(s.phase, OnboardingPhase::Probed | OnboardingPhase::Verified)
+                    }) {
+                        self.wizard_open = true;
+                    }
+                }
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    card_frame(p).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.label(
-                            egui::RichText::new(format!("Last trial revert: {rev}"))
-                                .size(11.5)
+                            egui::RichText::new("Standby Mode (unsupported board)")
+                                .size(15.0)
+                                .strong()
                                 .color(COL_UNCAPPED),
                         );
-                    }
-                    ui.add_space(8.0);
-                    if ui.button("Refresh Status").clicked() {
-                        self.send_command(Request::GetStatus, "GetStatus");
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Firmware: {}  •  Model: {} ({})",
+                                sb.firmware, sb.smbios_model, sb.smbios_board_id
+                            ))
+                            .size(12.5)
+                            .color(p.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "No EC writes are active. The Guided Onboarding Wizard probes this \
+                                 laptop (read-only), verifies it with Administrator approval, runs a \
+                                 conservative auto-reverting Trial Mode, and exports a redacted \
+                                 onboarding bundle.",
+                            )
+                            .size(12.0)
+                            .color(p.text_muted),
+                        );
+                        if let Some(rev) = &sb.last_trial_revert_reason {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!("Last trial revert: {rev}"))
+                                    .size(11.5)
+                                    .color(COL_UNCAPPED),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if !self.wizard_open
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Start Guided Onboarding")
+                                                .strong()
+                                                .color(egui::Color32::BLACK),
+                                        )
+                                        .fill(COL_UNCAPPED),
+                                    )
+                                    .on_hover_text(
+                                        "Step-by-step: probe, verify (Admin), safe trial (Admin), export.",
+                                    )
+                                    .clicked()
+                            {
+                                self.wizard_open = true;
+                            }
+                            if ui.button("Refresh Status").clicked() {
+                                self.send_command(Request::GetStatus, "Refresh Status");
+                            }
+                        });
+                    });
+                    if self.wizard_open {
+                        ui.add_space(10.0);
+                        self.draw_onboarding_wizard(ui, p, summary.as_ref(), Some(&sb), None);
                     }
                 });
                 return;
@@ -760,7 +947,34 @@ impl TrayApp {
             self.top_up_target_input = self.top_up_target_input.clamp(lo, hi);
         }
 
+        let prev_max = self.trial_max_remaining;
+        self.trial_max_remaining = st
+            .trial
+            .as_ref()
+            .map(|t| prev_max.map_or(t.remaining_secs, |m| m.max(t.remaining_secs)));
+        let onboarding_active = st.trial.is_some()
+            || st
+                .onboarding
+                .as_ref()
+                .is_some_and(|o| o.phase == OnboardingPhase::DraftActive);
+
         egui::ScrollArea::vertical().show(ui, |ui| {
+            // Guided onboarding (Trial Mode / committed draft board).
+            if onboarding_active {
+                let summary = st.onboarding.clone();
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Guided Onboarding")
+                        .strong()
+                        .color(COL_UNCAPPED),
+                )
+                .id_salt("onboarding_wizard_active")
+                .default_open(true)
+                .show(ui, |ui| {
+                    self.draw_onboarding_wizard(ui, p, summary.as_ref(), None, Some(&st));
+                });
+                ui.add_space(8.0);
+            }
+
             // 0. Daemon warnings (degraded state, Trial Mode, protocol mismatch).
             let banners: Vec<(String, egui::Color32)> = st
                 .state_warning
@@ -1177,6 +1391,658 @@ impl TrayApp {
                     }
                 });
             });
+        });
+    }
+
+    // -----------------------------------------------------------------------
+    // Guided Onboarding Wizard
+    // -----------------------------------------------------------------------
+
+    /// Launches `msi-ec onboard <args> --pipe <pipe>` elevated (UAC). The
+    /// wizard advances on its own once the daemon reports the new phase.
+    fn launch_admin_step(&mut self, args: &[&str], label: &str) {
+        let pipe = self.shared.lock().unwrap().pipe_name.clone();
+        let mut full: Vec<&str> = args.to_vec();
+        full.push("--pipe");
+        full.push(pipe.as_str());
+        match crate::launch_elevated_onboard(&full) {
+            Ok(()) => self.show_toast(
+                format!("{label}: approve the UAC prompt; the wizard updates automatically"),
+                false,
+            ),
+            Err(e) => self.show_toast(format!("{label} failed: {e}"), true),
+        }
+    }
+
+    /// Unprivileged read-only probe, then an immediate status refresh so
+    /// the wizard advances without waiting for the poller.
+    fn run_readonly_probe(&mut self) {
+        let pipe = self.shared.lock().unwrap().pipe_name.clone();
+        match pipe_client::call_ok(
+            &pipe,
+            &Request::ProbeHardwareEx {
+                include_ec_dump: false,
+            },
+        ) {
+            Ok(Response::ProbeReport {
+                board_id,
+                firmware,
+                fan_count,
+                probe_id,
+                ..
+            }) => {
+                let kept = if probe_id.is_none() {
+                    " (verified administrator probe kept)"
+                } else {
+                    ""
+                };
+                self.show_toast(
+                    format!("Probe complete: {board_id} • {firmware} • {fan_count} fan(s){kept}"),
+                    false,
+                );
+            }
+            Ok(other) => {
+                self.show_toast(format!("Probe failed: unexpected response {other:?}"), true)
+            }
+            Err(e) => self.show_toast(format!("Probe failed: {e}"), true),
+        }
+        match pipe_client::call_ok(&pipe, &Request::GetStatus) {
+            Ok(Response::Standby(sb)) => {
+                let mut g = self.shared.lock().unwrap();
+                g.last_standby = Some(sb);
+                g.latest_status = None;
+                g.last_error = None;
+            }
+            Ok(Response::Status(st)) => {
+                let mut g = self.shared.lock().unwrap();
+                g.latest_status = Some(st);
+                g.last_standby = None;
+                g.last_error = None;
+            }
+            Ok(_) | Err(_) => {}
+        }
+    }
+
+    fn export_bundle(&mut self) {
+        let pipe = self.shared.lock().unwrap().pipe_name.clone();
+        crate::spawn_export_bundle(Arc::clone(&self.shared), pipe);
+        self.show_toast(
+            "Exporting the redacted onboarding bundle to the Desktop...",
+            false,
+        );
+    }
+
+    fn open_issue(&mut self, board_id: &str, firmware: &str) {
+        let url = onboarding_issue_url(board_id, firmware);
+        if let Err(e) = crate::open_url_in_browser(&url) {
+            self.show_toast(format!("Open GitHub issue failed: {e}"), true);
+        }
+    }
+
+    fn draw_onboarding_wizard(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        summary: Option<&OnboardingSummary>,
+        standby: Option<&StandbyStatus>,
+        status: Option<&StatusSnapshot>,
+    ) {
+        let step = if status.is_some_and(|st| st.trial.is_some()) {
+            WizardStep::SafeTrial
+        } else {
+            wizard_step_for(summary)
+        };
+        // Seed the formula selector once per verification result.
+        if let Some(s) = summary.filter(|s| s.write_checks_ok.is_some()) {
+            if s.probe_id != self.formula_synced_probe {
+                self.formula_synced_probe = s.probe_id.clone();
+                if let Some(f) = s.detected_rpm_formula {
+                    self.selected_formula = f;
+                }
+            }
+        }
+        let firmware = summary
+            .map(|s| s.firmware.clone())
+            .filter(|f| !f.is_empty())
+            .or_else(|| standby.map(|sb| sb.firmware.clone()))
+            .or_else(|| status.map(|st| st.telemetry.firmware.clone()))
+            .unwrap_or_default();
+        let board_id = summary
+            .map(|s| s.board_id.clone())
+            .filter(|b| !b.is_empty())
+            .or_else(|| standby.map(|sb| sb.smbios_board_id.clone()))
+            .filter(|b| !b.is_empty())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let model = standby
+            .map(|sb| sb.smbios_model.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "—".to_owned());
+        let in_standby = status.is_none();
+
+        card_frame(p).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Guided Onboarding Wizard")
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new(format!("Step {} of 4 • {}", step.number(), step.title()))
+                        .size(12.0)
+                        .color(p.text_muted),
+                );
+                if in_standby {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Close").clicked() {
+                            self.wizard_open = false;
+                        }
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for s in WizardStep::ALL {
+                    let col = if s < step {
+                        COL_QUIET
+                    } else if s == step {
+                        COL_UNCAPPED
+                    } else {
+                        p.text_muted
+                    };
+                    let mark = if s <= step { "●" } else { "·" };
+                    let mut text =
+                        egui::RichText::new(format!("{mark} {}. {}", s.number(), s.title()))
+                            .size(12.0)
+                            .color(col);
+                    if s == step {
+                        text = text.strong();
+                    }
+                    ui.label(text);
+                    if s != WizardStep::ExportCalibrate {
+                        ui.label(egui::RichText::new("›").size(12.0).color(p.text_muted));
+                    }
+                }
+            });
+            ui.separator();
+
+            match step {
+                WizardStep::IdentifyProbe => {
+                    self.wizard_step_identify(ui, p, summary, &model, &board_id, &firmware)
+                }
+                WizardStep::Verify => self.wizard_step_verify(ui, p, summary),
+                WizardStep::SafeTrial => self.wizard_step_trial(ui, p, summary, status),
+                WizardStep::ExportCalibrate => {
+                    self.wizard_step_export(ui, p, summary, &board_id, &firmware)
+                }
+            }
+
+            // The Standby card already shows its own revert reason.
+            if let Some(rev) = summary.and_then(|s| s.last_revert_reason.as_deref()) {
+                if in_standby && standby.is_some_and(|sb| sb.last_trial_revert_reason.is_none()) {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("Last revert: {rev}"))
+                            .size(11.5)
+                            .color(COL_UNCAPPED),
+                    );
+                }
+            }
+
+            if step != WizardStep::ExportCalibrate {
+                ui.separator();
+                self.wizard_export_row(ui, p, &board_id, &firmware);
+            }
+        });
+    }
+
+    fn wizard_step_identify(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        summary: Option<&OnboardingSummary>,
+        model: &str,
+        board_id: &str,
+        firmware: &str,
+    ) {
+        ui.label(
+            egui::RichText::new("1. Identify & Probe")
+                .size(13.5)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        egui::Grid::new("wizard_identify_grid")
+            .num_columns(2)
+            .spacing([12.0, 2.0])
+            .show(ui, |ui| {
+                for (k, v) in [
+                    ("Model", model),
+                    ("Board ID", board_id),
+                    ("Firmware", firmware),
+                ] {
+                    ui.label(egui::RichText::new(k).size(12.0).color(p.text_muted));
+                    ui.label(egui::RichText::new(v).size(12.0).color(p.text_primary));
+                    ui.end_row();
+                }
+            });
+        ui.add_space(4.0);
+        ui.label(
+            egui::RichText::new(
+                "Reads EC registers, SMBIOS identity and fan tachometers without writing \
+                 anything. No Administrator rights needed.",
+            )
+            .size(12.0)
+            .color(p.text_muted),
+        );
+        if let Some(id) = summary.and_then(|s| s.probe_id.as_deref()) {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Cached probe: {id} • {} fan(s)",
+                    summary.map_or(0, |s| s.fan_count)
+                ))
+                .size(11.5)
+                .color(COL_QUIET),
+            );
+        }
+        ui.add_space(6.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new("Run Read-Only Probe")
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(COL_BALANCED),
+            )
+            .clicked()
+        {
+            self.run_readonly_probe();
+        }
+    }
+
+    fn wizard_step_verify(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        summary: Option<&OnboardingSummary>,
+    ) {
+        ui.label(
+            egui::RichText::new("2. Verify (Admin / UAC)")
+                .size(13.5)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(
+                "Runs reversible register write-checks (every test value is read back and \
+                 restored) and a short Cooler Boost pulse to identify how this EC reports fan \
+                 RPM. Windows asks for Administrator approval.",
+            )
+            .size(12.0)
+            .color(p.text_muted),
+        );
+        if let Some(s) = summary.filter(|s| s.write_checks_ok.is_some()) {
+            ui.add_space(4.0);
+            self.draw_verify_results(ui, p, s);
+        }
+        ui.add_space(6.0);
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new("Verify Hardware (Admin)")
+                        .strong()
+                        .color(egui::Color32::BLACK),
+                )
+                .fill(COL_UNCAPPED),
+            )
+            .on_hover_text("Launches `msi-ec onboard --verify-only` elevated (UAC prompt).")
+            .clicked()
+        {
+            self.launch_admin_step(&["onboard", "--verify-only"], "Verify Hardware");
+        }
+    }
+
+    /// Write-check result plus both RPM decodings with the formula selector.
+    fn draw_verify_results(&mut self, ui: &mut egui::Ui, p: &ThemePalette, s: &OnboardingSummary) {
+        let (text, col) = match s.write_checks_ok {
+            Some(true) => ("Write checks: PASS", COL_QUIET),
+            Some(false) => (
+                "Write checks: FAIL — registers did not accept or restore test values; \
+                 Trial Mode will be refused. Export the bundle and open an issue.",
+                COL_BOOST,
+            ),
+            None => ("Write checks: not run yet", p.text_muted),
+        };
+        ui.label(egui::RichText::new(text).size(12.0).strong().color(col));
+
+        let tag = |f: RpmFormulaWire| {
+            if s.detected_rpm_formula == Some(f) {
+                "  (detected)"
+            } else {
+                ""
+            }
+        };
+        let fmt = |v: Option<u32>| v.map_or_else(|| "n/a".to_owned(), |r| format!("{r} RPM"));
+        let (pd_text, lf_text) = match (s.cpu_raw_before, s.cpu_raw_during) {
+            (Some(before), Some(during)) => {
+                let (pd_b, lf_b) = rpm_formula_preview(before);
+                let (pd_d, lf_d) = rpm_formula_preview(during);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Raw CPU fan tach: {before} → {during} during the Cooler Boost pulse"
+                    ))
+                    .size(11.5)
+                    .color(p.text_muted),
+                );
+                (
+                    format!(
+                        "PeriodDivisor (478000 / raw): {} → {}{}",
+                        fmt(pd_b),
+                        fmt(pd_d),
+                        tag(RpmFormulaWire::PeriodDivisor)
+                    ),
+                    format!(
+                        "LinearFactor (raw): {lf_b} RPM → {lf_d} RPM{}",
+                        tag(RpmFormulaWire::LinearFactor)
+                    ),
+                )
+            }
+            _ => (
+                format!(
+                    "PeriodDivisor (478000 / raw){}",
+                    tag(RpmFormulaWire::PeriodDivisor)
+                ),
+                format!("LinearFactor (raw){}", tag(RpmFormulaWire::LinearFactor)),
+            ),
+        };
+        ui.label(
+            egui::RichText::new("Fan RPM formula for the trial:")
+                .size(12.0)
+                .color(p.text_primary),
+        );
+        ui.radio_value(
+            &mut self.selected_formula,
+            RpmFormulaWire::PeriodDivisor,
+            egui::RichText::new(pd_text).size(12.0),
+        );
+        ui.radio_value(
+            &mut self.selected_formula,
+            RpmFormulaWire::LinearFactor,
+            egui::RichText::new(lf_text).size(12.0),
+        );
+        if s.ambiguous_rpm || s.detected_rpm_formula.is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "The pulse could not tell the formulas apart: pick the decoding whose RPM \
+                     rises plausibly during the pulse (typically 2000–6000 RPM).",
+                )
+                .size(11.5)
+                .color(COL_UNCAPPED),
+            );
+        }
+    }
+
+    fn wizard_step_trial(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        summary: Option<&OnboardingSummary>,
+        status: Option<&StatusSnapshot>,
+    ) {
+        ui.label(
+            egui::RichText::new("3. Safe Trial (Admin / UAC)")
+                .size(13.5)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        let live = status.and_then(|st| st.trial.as_ref().map(|t| (st, t)));
+        let Some((st, t)) = live else {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Starts a conservative in-memory Trial Mode ({WIZARD_TRIAL_SECS}s) on a safe \
+                     fallback fan curve. It auto-reverts to EC Auto on expiry, overheating, a \
+                     stalled fan or a write mismatch unless you keep it."
+                ))
+                .size(12.0)
+                .color(p.text_muted),
+            );
+            if let Some(s) = summary {
+                ui.add_space(4.0);
+                self.draw_verify_results(ui, p, s);
+            }
+            ui.add_space(6.0);
+            let can_start = summary.is_some_and(|s| s.write_checks_ok == Some(true));
+            let formula = formula_cli_arg(self.selected_formula);
+            let duration = WIZARD_TRIAL_SECS.to_string();
+            if ui
+                .add_enabled(
+                    can_start,
+                    egui::Button::new(
+                        egui::RichText::new("Start Safe Trial (Admin)")
+                            .strong()
+                            .color(egui::Color32::BLACK),
+                    )
+                    .fill(COL_UNCAPPED),
+                )
+                .on_hover_text(format!(
+                    "Launches `msi-ec onboard --start-trial --formula {formula} --duration {duration}` elevated."
+                ))
+                .on_disabled_hover_text("Requires a verified probe whose write checks passed.")
+                .clicked()
+            {
+                self.launch_admin_step(
+                    &[
+                        "onboard",
+                        "--start-trial",
+                        "--formula",
+                        formula,
+                        "--duration",
+                        duration.as_str(),
+                    ],
+                    "Start Safe Trial",
+                );
+            }
+            return;
+        };
+
+        // Live trial.
+        let window = self.trial_max_remaining.unwrap_or(t.remaining_secs).max(1);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("CPU").size(11.5).color(p.text_muted));
+                ui.label(
+                    egui::RichText::new(format!("{} °C", st.telemetry.cpu_temp_c))
+                        .size(20.0)
+                        .strong()
+                        .color(temp_color(st.telemetry.cpu_temp_c)),
+                );
+            });
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                ui.label(egui::RichText::new("Fan").size(11.5).color(p.text_muted));
+                ui.label(
+                    egui::RichText::new(format!("{} RPM", st.telemetry.fan_rpm))
+                        .size(20.0)
+                        .strong(),
+                );
+            });
+            ui.add_space(18.0);
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("Auto-revert in")
+                        .size(11.5)
+                        .color(p.text_muted),
+                );
+                ui.label(
+                    egui::RichText::new(format_countdown(t.remaining_secs))
+                        .size(20.0)
+                        .strong()
+                        .color(COL_UNCAPPED),
+                );
+            });
+        });
+        draw_thin_bar(
+            ui,
+            p,
+            (t.remaining_secs as f32 / window as f32).clamp(0.0, 1.0),
+            COL_UNCAPPED,
+        );
+        ui.add_space(2.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "Board {} • formula {:?} • GPU fan {}",
+                t.board_id,
+                t.rpm_formula,
+                if t.gpu_fan { "on" } else { "off" }
+            ))
+            .size(11.5)
+            .color(p.text_muted),
+        );
+        ui.add_space(6.0);
+
+        let can_commit = trial_commit_allowed(
+            summary.and_then(|s| s.write_checks_ok),
+            t.remaining_secs,
+            window,
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("Revert Now (Admin)")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(COL_BOOST),
+                )
+                .on_hover_text(
+                    "Hand the fans back to EC Auto immediately (`msi-ec onboard --revert`).",
+                )
+                .clicked()
+            {
+                self.launch_admin_step(&["onboard", "--revert"], "Revert Trial");
+            }
+            ui.add_space(8.0);
+            if ui
+                .add_enabled(
+                    can_commit,
+                    egui::Button::new(
+                        egui::RichText::new("Keep Draft Board (Commit)")
+                            .strong()
+                            .color(egui::Color32::BLACK),
+                    )
+                    .fill(COL_QUIET),
+                )
+                .on_hover_text("Save this board to boards\\drafts (`msi-ec onboard --commit`).")
+                .on_disabled_hover_text(format!(
+                    "Available once the write checks passed and the trial ran for at least \
+                     {TRIAL_COMMIT_MIN_ELAPSED_SECS}s with plausible temperatures and fan RPM."
+                ))
+                .clicked()
+            {
+                self.launch_admin_step(&["onboard", "--commit"], "Keep Draft Board");
+            }
+        });
+        if !can_commit {
+            ui.label(
+                egui::RichText::new(format!(
+                    "Watch the temperature and fan RPM. \"Keep\" unlocks after \
+                     {TRIAL_COMMIT_MIN_ELAPSED_SECS}s of trial."
+                ))
+                .size(11.5)
+                .color(p.text_muted),
+            );
+        }
+    }
+
+    fn wizard_step_export(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        summary: Option<&OnboardingSummary>,
+        board_id: &str,
+        firmware: &str,
+    ) {
+        ui.label(
+            egui::RichText::new("4. Export & Calibrate")
+                .size(13.5)
+                .strong(),
+        );
+        ui.add_space(2.0);
+        if let Some(s) = summary.filter(|s| s.phase == OnboardingPhase::DraftActive) {
+            ui.label(
+                egui::RichText::new("Draft board active")
+                    .size(12.5)
+                    .strong()
+                    .color(COL_QUIET),
+            );
+            if let Some(path) = &s.draft_path {
+                ui.label(egui::RichText::new(path).size(11.5).color(p.text_muted));
+            }
+            ui.label(
+                egui::RichText::new(
+                    "The Draft Probation watchdog stays armed: the board auto-reverts to EC Auto \
+                     on a stalled fan or a write mismatch.",
+                )
+                .size(12.0)
+                .color(p.text_muted),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Next: calibrate the fan anchor curves in the Curves tab and review Settings \
+                     (or run `msi-ec tune --sweep --apply` to measure PWM → RPM).",
+                )
+                .size(12.0)
+                .color(p.text_primary),
+            );
+            ui.add_space(6.0);
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new("Revert Draft (Admin)")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(COL_BOOST),
+                )
+                .on_hover_text(
+                    "Delete the draft and return to Standby Mode (`msi-ec onboard --revert`).",
+                )
+                .clicked()
+            {
+                self.launch_admin_step(&["onboard", "--revert"], "Revert Draft");
+            }
+            ui.add_space(6.0);
+        }
+        self.wizard_export_row(ui, p, board_id, firmware);
+    }
+
+    fn wizard_export_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        board_id: &str,
+        firmware: &str,
+    ) {
+        ui.label(
+            egui::RichText::new(
+                "Share this board: export the redacted Markdown bundle (written to your Desktop), \
+                 then attach it to a GitHub issue.",
+            )
+            .size(11.5)
+            .color(p.text_muted),
+        );
+        ui.horizontal(|ui| {
+            if ui
+                .button("Export Redacted Bundle to Desktop")
+                .on_hover_text("Runs `msi-ec onboard --export-only` (read-only, no elevation).")
+                .clicked()
+            {
+                self.export_bundle();
+            }
+            if ui.button("Open GitHub Issue").clicked() {
+                self.open_issue(board_id, firmware);
+            }
         });
     }
 
@@ -2941,7 +3807,129 @@ mod tests {
             top_up_target_pct: None,
             state_warning: None,
             trial: None,
+            onboarding: None,
         }
+    }
+
+    fn summary(phase: OnboardingPhase, write_checks_ok: Option<bool>) -> OnboardingSummary {
+        OnboardingSummary {
+            phase,
+            probe_id: Some("probe-1".into()),
+            firmware: "16V5EMS1.107".into(),
+            board_id: "MS-16V5".into(),
+            fan_count: 2,
+            write_checks_ok,
+            detected_rpm_formula: Some(RpmFormulaWire::PeriodDivisor),
+            ambiguous_rpm: false,
+            cpu_raw_before: Some(239),
+            cpu_raw_during: Some(120),
+            last_revert_reason: None,
+            draft_path: None,
+        }
+    }
+
+    #[test]
+    fn wizard_step_follows_onboarding_phase() {
+        assert_eq!(wizard_step_for(None), WizardStep::IdentifyProbe);
+        let progression = [
+            (OnboardingPhase::Standby, None, WizardStep::IdentifyProbe),
+            (OnboardingPhase::Probed, None, WizardStep::Verify),
+            (OnboardingPhase::Verified, Some(true), WizardStep::SafeTrial),
+            (OnboardingPhase::Trial, Some(true), WizardStep::SafeTrial),
+            (
+                OnboardingPhase::DraftActive,
+                Some(true),
+                WizardStep::ExportCalibrate,
+            ),
+        ];
+        let mut last = WizardStep::IdentifyProbe;
+        for (phase, ok, want) in progression {
+            let step = wizard_step_for(Some(&summary(phase, ok)));
+            assert_eq!(step, want, "{phase:?}");
+            assert!(step >= last, "steps never go backwards");
+            last = step;
+        }
+        // Failed write checks keep the wizard on Verify to show the failure.
+        assert_eq!(
+            wizard_step_for(Some(&summary(OnboardingPhase::Verified, Some(false)))),
+            WizardStep::Verify
+        );
+        assert_eq!(WizardStep::ALL.map(WizardStep::number), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn rpm_formula_preview_decodes_both_formulas() {
+        assert_eq!(rpm_formula_preview(0), (None, 0));
+        assert_eq!(rpm_formula_preview(239), (Some(2000), 239));
+        assert_eq!(rpm_formula_preview(120), (Some(3983), 120));
+        assert_eq!(rpm_formula_preview(u16::MAX), (Some(7), 65535));
+        assert_eq!(
+            formula_cli_arg(RpmFormulaWire::PeriodDivisor),
+            "period-divisor"
+        );
+        assert_eq!(
+            formula_cli_arg(RpmFormulaWire::LinearFactor),
+            "linear-factor"
+        );
+    }
+
+    #[test]
+    fn trial_commit_gate() {
+        let d = u64::from(WIZARD_TRIAL_SECS);
+        assert!(!trial_commit_allowed(Some(true), d, d), "just started");
+        assert!(!trial_commit_allowed(Some(true), d - 14, d));
+        assert!(trial_commit_allowed(Some(true), d - 15, d));
+        assert!(trial_commit_allowed(Some(true), 0, d));
+        assert!(
+            !trial_commit_allowed(Some(false), 0, d),
+            "write checks failed"
+        );
+        assert!(!trial_commit_allowed(None, 0, d), "unverified");
+    }
+
+    #[test]
+    fn issue_url_and_countdown() {
+        let url = onboarding_issue_url("MS-16V5", "16V5EMS1.107");
+        assert!(url.starts_with("https://github.com/"));
+        assert!(url.contains("template=board-probe.yml"));
+        assert!(url.contains("MS-16V5") && !url.contains(' '));
+        assert!(url.len() < 200);
+        assert_eq!(format_countdown(180), "3:00");
+        assert_eq!(format_countdown(65), "1:05");
+    }
+
+    #[test]
+    fn visual_state_standby_when_only_standby_known() {
+        let mut s = SharedState {
+            pipe_name: "x".into(),
+            latest_status: None,
+            last_standby: None,
+            last_error: None,
+            last_action_msg: None,
+            rules: TrayRulesConfig::default(),
+            last_session: SessionContext::default(),
+            last_hint: None,
+            quitting: false,
+            hwnd: None,
+            egui_ctx: None,
+            capabilities: None,
+            daemon_protocol_version: None,
+        };
+        assert_eq!(s.visual_state(), TrayVisualState::Disconnected);
+        s.last_standby = Some(StandbyStatus {
+            reason: msi_ec_protocol::StandbyReason::UnsupportedBoard,
+            firmware: "16V5EMS1.107".into(),
+            smbios_model: "Stealth 16".into(),
+            smbios_board_id: "MS-16V5".into(),
+            known_prefixes: vec![],
+            boards_dir: "boards".into(),
+            last_trial_revert_reason: None,
+            onboarding: Some(summary(OnboardingPhase::Standby, None)),
+        });
+        assert_eq!(s.visual_state(), TrayVisualState::Standby);
+        assert!(build_tray_icon(s.visual_state()).is_ok());
+        s.latest_status = Some(sample_status(true, NoiseBudget::Balanced));
+        assert_eq!(s.visual_state(), TrayVisualState::Auto);
     }
 
     #[test]

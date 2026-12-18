@@ -37,9 +37,9 @@ Checks include:
 - `config_file` (`C:\ProgramData\msi-oxide-ec\config.toml` parse & validation)
 - `windows_service` (`msi-oxide-ec` service status)
 
-Diagnostic bundles automatically redact `%USERPROFILE%`, boundary-matched `%USERNAME%` / `%COMPUTERNAME%` / `%USERDOMAIN%`, `OneDrive - <Org>` folder segments, and Windows SIDs (`S-1-5-21-...`).
+Diagnostic bundles automatically redact `%USERPROFILE%`, boundary-matched `%USERNAME%` / `%COMPUTERNAME%` / `%USERDOMAIN%` (UTF-8 safe for non-ASCII usernames), `OneDrive - <Org>` folder segments, and Windows SIDs (`S-1-5-21-...`).
 
-`msi-ec-daemon.exe install` also hardens `C:\ProgramData\msi-oxide-ec`, `boards\`, and `boards\drafts\` with a protected DACL granting Full Control to `SYSTEM` and `Administrators` and Read & Execute (`RX`) to `Builtin Users`, while keeping `state\` restricted to `SYSTEM` and `Administrators` only.
+`msi-ec-daemon.exe install` also hardens `C:\ProgramData\msi-oxide-ec`, `boards\`, and `boards\drafts\` with a protected DACL granting Full Control to `SYSTEM` and `Administrators` and Read & Execute (`RX`) to `Builtin Users`, while keeping `state\` (`state.json`, `onboarding.json`) restricted to `SYSTEM` and `Administrators` only.
 
 ## 3. `msi-ec record`
 

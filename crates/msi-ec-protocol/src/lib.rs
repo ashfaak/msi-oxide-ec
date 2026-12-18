@@ -302,6 +302,50 @@ pub struct StatusSnapshot {
     /// Active onboarding trial state (in-memory only until committed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trial: Option<OnboardingTrialStatus>,
+    /// Onboarding progress summary (`Some` only during Trial / DraftActive).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding: Option<OnboardingSummary>,
+}
+
+/// Where the daemon is in the guided onboarding flow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnboardingPhase {
+    /// Unsupported board, no probe cached yet.
+    Standby,
+    /// A read-only probe is cached.
+    Probed,
+    /// Admin write-checks / RPM-formula verification ran on the cached probe.
+    Verified,
+    /// An in-memory Trial Mode board is active (auto-reverts).
+    Trial,
+    /// A committed draft board (`boards/drafts/`) is active.
+    DraftActive,
+}
+
+/// Snapshot of onboarding progress so UIs can resume on the exact step.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnboardingSummary {
+    pub phase: OnboardingPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_id: Option<String>,
+    pub firmware: String,
+    pub board_id: String,
+    pub fan_count: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_checks_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_rpm_formula: Option<RpmFormulaWire>,
+    #[serde(default)]
+    pub ambiguous_rpm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_raw_before: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_raw_during: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_revert_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_path: Option<String>,
 }
 
 /// Why the daemon is running in read-only Standby Mode instead of Active Mode.
@@ -323,6 +367,9 @@ pub struct StandbyStatus {
     pub boards_dir: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_trial_revert_reason: Option<String>,
+    /// Onboarding progress (Standby / Probed / Verified).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub onboarding: Option<OnboardingSummary>,
 }
 
 /// Wire representation of fan RPM decoding formula.
@@ -521,6 +568,8 @@ pub enum Request {
         probe_id: String,
         gpu_fan: bool,
         rpm_formula: RpmFormulaWire,
+        /// Trial window in seconds; the daemon clamps it to `30..=300`
+        /// (default 180).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         duration_secs: Option<u32>,
     },
@@ -701,7 +750,90 @@ mod tests {
             top_up_target_pct: Some(100),
             state_warning: None,
             trial: None,
+            onboarding: None,
         }
+    }
+
+    fn sample_onboarding(phase: OnboardingPhase) -> OnboardingSummary {
+        OnboardingSummary {
+            phase,
+            probe_id: Some("probe-1".into()),
+            firmware: "16V5EMS1.107".into(),
+            board_id: "MS-16V5".into(),
+            fan_count: 2,
+            write_checks_ok: Some(true),
+            detected_rpm_formula: Some(RpmFormulaWire::PeriodDivisor),
+            ambiguous_rpm: false,
+            cpu_raw_before: Some(180),
+            cpu_raw_during: Some(95),
+            last_revert_reason: Some("trial expired".into()),
+            draft_path: None,
+        }
+    }
+
+    #[test]
+    fn onboarding_summary_roundtrip() {
+        for (phase, name) in [
+            (OnboardingPhase::Standby, "standby"),
+            (OnboardingPhase::Probed, "probed"),
+            (OnboardingPhase::Verified, "verified"),
+            (OnboardingPhase::Trial, "trial"),
+            (OnboardingPhase::DraftActive, "draft_active"),
+        ] {
+            assert_eq!(serde_json::to_value(phase).unwrap(), json!(name));
+            roundtrip(&phase);
+            roundtrip(&sample_onboarding(phase));
+        }
+
+        // Minimal summary: optional fields omitted on the wire and default back.
+        let bare = OnboardingSummary {
+            phase: OnboardingPhase::Standby,
+            probe_id: None,
+            firmware: "X".into(),
+            board_id: "Y".into(),
+            fan_count: 1,
+            write_checks_ok: None,
+            detected_rpm_formula: None,
+            ambiguous_rpm: false,
+            cpu_raw_before: None,
+            cpu_raw_during: None,
+            last_revert_reason: None,
+            draft_path: None,
+        };
+        let v = serde_json::to_value(&bare).unwrap();
+        assert!(v.get("probe_id").is_none());
+        assert!(v.get("draft_path").is_none());
+        roundtrip(&bare);
+
+        // StatusSnapshot / StandbyStatus carry it optionally.
+        let status = StatusSnapshot {
+            onboarding: Some(sample_onboarding(OnboardingPhase::Trial)),
+            ..sample_status()
+        };
+        assert_eq!(
+            serde_json::to_value(&status).unwrap()["onboarding"]["phase"],
+            "trial"
+        );
+        roundtrip(&status);
+        let v = serde_json::to_value(sample_status()).unwrap();
+        assert!(v.get("onboarding").is_none());
+
+        let sb = StandbyStatus {
+            reason: StandbyReason::UnsupportedBoard,
+            firmware: "16V5EMS1.107".into(),
+            smbios_model: "Stealth 16".into(),
+            smbios_board_id: "MS-16V5".into(),
+            known_prefixes: vec![],
+            boards_dir: "boards".into(),
+            last_trial_revert_reason: None,
+            onboarding: Some(sample_onboarding(OnboardingPhase::Verified)),
+        };
+        roundtrip(&Response::Standby(sb.clone()));
+        // A Phase-1 daemon payload without `onboarding` still parses.
+        let mut v = serde_json::to_value(&sb).unwrap();
+        v.as_object_mut().unwrap().remove("onboarding");
+        let back: StandbyStatus = serde_json::from_value(v).unwrap();
+        assert_eq!(back.onboarding, None);
     }
 
     fn sample_capabilities() -> BoardCapabilities {
@@ -1310,6 +1442,7 @@ mod tests {
                 known_prefixes: vec!["14C4EMS1.".into()],
                 boards_dir: r"C:\ProgramData\msi-oxide-ec\boards".into(),
                 last_trial_revert_reason: None,
+                onboarding: None,
             }),
             Response::OnboardVerified(OnboardVerifyReport {
                 probe_id: "probe-1".into(),

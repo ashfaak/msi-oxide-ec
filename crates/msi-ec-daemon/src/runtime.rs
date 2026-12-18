@@ -16,21 +16,23 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use msi_ec_core::{
     dump_ec_ram, run_probe_readonly, run_probe_with_write_check_timed, run_rpm_formula_pulse,
-    AutoModeEngine, BoardProfile, BoardRegistry, ControllerConfig, DaemonConfig, EcBackend,
-    EcController, EcError, ExpectedState, FanCurve, MockEcBackend, PolicyDecision, ProbeEvent,
-    ProbeReport, RpmFormula, SmbiosInfo, SystemSignals,
+    AutoModeEngine, BoardMatch, BoardProfile, BoardRegistry, ControllerConfig, DaemonConfig,
+    EcBackend, EcController, EcError, ExpectedState, FanCurve, MockEcBackend, PolicyDecision,
+    ProbeEvent, ProbeReport, RpmFormula, SmbiosInfo, SystemSignals, RPM_PULSE_DURATION,
 };
 use msi_ec_protocol::{
     error_codes, BoardCapabilities, FanCurveSpec, FanMode, FanTarget, NoiseBudget,
-    OnboardVerifyReport, OnboardingTrialStatus, OverrideDuration, OverrideSpec, PresenceState,
-    RegisterVerification, Request, Response, RpmFormulaWire, ShiftMode, StandbyReason,
-    StandbyStatus, StatusSnapshot, VerificationReceipt, PIPE_NAME,
+    OnboardVerifyReport, OnboardingPhase, OnboardingSummary, OnboardingTrialStatus,
+    OverrideDuration, OverrideSpec, PresenceState, RegisterVerification, Request, Response,
+    RpmFormulaWire, ShiftMode, StandbyReason, StandbyStatus, StatusSnapshot, VerificationReceipt,
+    PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
@@ -38,8 +40,8 @@ use crate::os_power::{NoopOsPowerActuator, OsPowerActuator, WindowsOsPowerActuat
 use crate::pipe::{PeerIdentity, PipeServer, RequestHandler};
 use crate::presence::PresenceTracker;
 use crate::state_store::{
-    self, LocalWallClock, PersistedState, PersistedTopUp, DEFAULT_TOP_UP_UNPLUG_DEBOUNCE,
-    STATE_SCHEMA_VERSION,
+    self, LocalWallClock, PersistedOnboardingState, PersistedState, PersistedTopUp,
+    DEFAULT_TOP_UP_UNPLUG_DEBOUNCE, STATE_SCHEMA_VERSION,
 };
 use crate::telemetry::{BatteryHealth, OsSample, OsSensors};
 use crate::wmi_events::MsiEventWatcher;
@@ -61,6 +63,18 @@ pub const PREVIEW_ABORT_TEMP_C: u8 = 90;
 /// Consecutive GPU curve verification failures after which GPU curve control
 /// is downgraded to read-only for the rest of the daemon's life.
 pub const GPU_MISMATCH_STRIKE_LIMIT: u8 = 3;
+/// How long a probe stays valid for `OnboardVerify` / `OnboardStartTrial`.
+pub const PROBE_TTL: Duration = Duration::from_secs(10 * 60);
+/// Trial Mode duration bounds and default (seconds); the CLI uses the same.
+pub const TRIAL_MIN_SECS: u32 = 30;
+pub const TRIAL_MAX_SECS: u32 = 300;
+pub const TRIAL_DEFAULT_SECS: u32 = 180;
+/// Consecutive anomalous ticks (0 RPM while hot, write read-back mismatch)
+/// after which a trial or draft board is reverted to EC Auto + Standby.
+pub const PROBATION_STRIKE_LIMIT: u8 = 3;
+/// CPU temperature (°C) at or above which a stalled (0 RPM) fan counts as a
+/// probation strike.
+pub const PROBATION_ZERO_RPM_TEMP_C: u8 = 80;
 
 /// Errors that stop the daemon from starting.
 #[derive(Debug, thiserror::Error)]
@@ -113,32 +127,33 @@ pub fn default_boards_dir() -> PathBuf {
 }
 
 /// Loads the [`BoardRegistry`] (logging skipped files) and picks the profile
-/// matching `fw`, also reporting whether it came from `boards/drafts/`.
+/// matching `fw`, also reporting whether it came from `boards/drafts/` and
+/// which file it was loaded from.
 pub fn resolve_board_with_source(
     boards_dir: Option<&Path>,
     fw: &str,
-) -> Result<(BoardProfile, bool), EcError> {
+) -> Result<BoardMatch, EcError> {
     let registry = BoardRegistry::load(boards_dir);
     for (path, e) in registry.load_errors() {
         warn!(path = %path.display(), "skipping board profile: {e}");
     }
-    match registry.find_for_firmware(fw) {
-        Some(b) => {
-            let is_draft = registry.is_draft(b);
+    match registry.find_match(fw) {
+        Some(m) => {
             info!(
-                board = %b.board_id,
-                model = %b.model,
+                board = %m.profile.board_id,
+                model = %m.profile.model,
                 firmware = %fw,
-                source = if is_draft {
+                source = if m.is_draft {
                     "draft"
-                } else if registry.is_external(b) {
+                } else if m.source_path.is_some() {
                     "external file"
                 } else {
                     "embedded"
                 },
+                path = ?m.source_path,
                 "board profile selected"
             );
-            Ok((b.clone(), is_draft))
+            Ok(m)
         }
         None => Err(EcError::FirmwareMismatch {
             board: "any known board".into(),
@@ -151,7 +166,26 @@ pub fn resolve_board_with_source(
 /// Loads the [`BoardRegistry`] (logging skipped files) and picks the profile
 /// matching `fw`, or fails with [`EcError::FirmwareMismatch`].
 pub fn resolve_board(boards_dir: Option<&Path>, fw: &str) -> Result<BoardProfile, EcError> {
-    resolve_board_with_source(boards_dir, fw).map(|(b, _)| b)
+    resolve_board_with_source(boards_dir, fw).map(|m| m.profile)
+}
+
+/// Loads and validates `path` for `board` without creating it: a missing or
+/// invalid file falls back to [`DaemonConfig::default`] (logged). Used for
+/// onboarding Trial Mode / commit, which must not fail on a stale config.
+pub fn load_config_or_default(path: &Path, board: &BoardProfile) -> DaemonConfig {
+    if !path.exists() {
+        return DaemonConfig::default();
+    }
+    match DaemonConfig::from_path(path).and_then(|c| c.validate(board).map(|()| c)) {
+        Ok(c) => {
+            info!(path = %path.display(), board = %board.board_id, "using config.toml");
+            c
+        }
+        Err(e) => {
+            warn!(path = %path.display(), "config.toml unusable for {}: {e}; using defaults", board.board_id);
+            DaemonConfig::default()
+        }
+    }
 }
 
 /// Loads and validates the config at `path`. If the file does not exist, a
@@ -316,13 +350,40 @@ fn apply_battery_health(t: &mut msi_ec_protocol::TelemetrySnapshot, h: BatteryHe
     t.battery_cycle_count = h.cycle_count;
 }
 
+/// The last `probe_hardware` result, gating `OnboardVerify` / `OnboardStartTrial`.
 #[derive(Debug, Clone)]
 struct CachedProbe {
     probe_id: String,
     firmware: String,
-    issued_at: Instant,
+    created_at: Instant,
     report: ProbeReport,
+    /// `OnboardVerify` ran on this probe.
     verified: bool,
+    /// Every reversible write test read back its value and was restored.
+    write_checks_ok: bool,
+    /// `0xD2` Shift and `0xD4` fan mode held recognised MSI defaults.
+    layout_defaults_ok: bool,
+    /// Probed by an elevated administrator.
+    admin: bool,
+    /// RPM formula detected by the `OnboardVerify` Cooler Boost pulse.
+    detected_rpm_formula: Option<RpmFormulaWire>,
+    /// The pulse could not tell the two RPM formulas apart.
+    ambiguous_rpm: bool,
+    /// Raw CPU fan tachometer value before / during the pulse.
+    cpu_raw_before: Option<u16>,
+    cpu_raw_during: Option<u16>,
+}
+
+impl CachedProbe {
+    fn expired(&self) -> bool {
+        self.created_at.elapsed() >= PROBE_TTL
+    }
+
+    /// A verified admin probe that is still valid: unprivileged probes must
+    /// not replace it (that would void the verification gate mid-onboarding).
+    fn protected(&self) -> bool {
+        self.admin && self.verified && !self.expired()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -331,19 +392,47 @@ struct TrialState {
     deadline: Instant,
     rpm_formula: RpmFormulaWire,
     gpu_fan: bool,
-    zero_rpm_hot_strikes: u8,
-    mismatch_strikes: u8,
+}
+
+/// Anomaly counters for the Trial / Draft Probation watchdog.
+#[derive(Debug, Clone, Copy, Default)]
+struct ProbationStrikes {
+    zero_rpm_hot: u8,
+    mismatch: u8,
+    /// Consecutive critical CPU/GPU temperature ticks on a committed draft
+    /// (a trial trips on the first one).
+    critical_temp_strikes: u8,
+}
+
+/// Clears [`Shared::onboarding_busy`] when the probe / verify finishes.
+struct OnboardingBusyGuard<'a>(&'a AtomicBool);
+
+impl Drop for OnboardingBusyGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 struct State<B: EcBackend> {
     controller: Option<Arc<EcController<Arc<B>>>>,
     standby: Option<StandbyStatus>,
+    /// The active controller runs an onboarding draft (`boards/drafts/`),
+    /// committed this run or loaded at startup: the probation watchdog
+    /// stays armed.
     active_is_draft: bool,
+    /// Draft file to delete on `OnboardRevert` / quarantine on watchdog revert.
     committed_draft_path: Option<PathBuf>,
     cached_probe: Option<CachedProbe>,
     trial: Option<TrialState>,
+    probation: ProbationStrikes,
+    /// Controller whose EC Auto hand-back failed during a revert to Standby
+    /// Mode: the ticker retries `restore_ec_auto` until it is confirmed.
+    pending_auto_restore: Option<Arc<EcController<Arc<B>>>>,
     next_probe_seq: u64,
     onboarding_events: Vec<ProbeEvent>,
+    /// Persisted onboarding journal (`onboarding.json`): last revert reason
+    /// and recent trial / draft events, surviving restarts.
+    onboarding_journal: PersistedOnboardingState,
     engine: AutoModeEngine,
     presence: PresenceTracker,
     sensors: Box<dyn OsSensors>,
@@ -411,6 +500,11 @@ struct Shared<B: EcBackend> {
     top_up_unplug_debounce: Duration,
     /// SMBIOS identity for `probe_hardware` (lazily read from WMI).
     smbios: Mutex<Option<SmbiosInfo>>,
+    /// A slow onboarding probe / verify is running outside the state lock;
+    /// concurrent onboarding requests are refused instead of queueing.
+    onboarding_busy: AtomicBool,
+    /// Cooler Boost hold for the RPM-formula pulse (zero in hermetic tests).
+    rpm_pulse_duration: Duration,
     state: Mutex<State<B>>,
     wake: Condvar,
     epoch: Instant,
@@ -446,11 +540,18 @@ enum Audit {
     Full,
 }
 
+/// The error for EC operations that need an active board profile.
+fn standby_ec_error() -> EcError {
+    EcError::StandbyMode("no active board profile; run `msi-ec onboard`".into())
+}
+
+fn precondition(msg: impl Into<String>) -> Response {
+    Response::error(error_codes::PRECONDITION_FAILED, msg)
+}
+
 fn ec_error_response(e: &EcError) -> Response {
-    if matches!(e, EcError::Unsupported("daemon is in Standby Mode")) {
-        return standby_error();
-    }
     let code = match e {
+        EcError::StandbyMode(_) => error_codes::STANDBY_MODE,
         EcError::VerificationMismatch { .. } => error_codes::VERIFICATION_FAILED,
         EcError::FirmwareMismatch { .. } => error_codes::UNSUPPORTED_FIRMWARE,
         EcError::InvalidConfig(_) | EcError::InvalidCurve(_) | EcError::InvalidBoard(_) => {
@@ -693,6 +794,102 @@ impl<B: EcBackend> Shared<B> {
         )
     }
 
+    /// `onboarding.json` next to `state.json` (`None`: in-memory only).
+    fn onboarding_path(&self) -> Option<PathBuf> {
+        self.state_path
+            .as_deref()
+            .map(state_store::onboarding_path_for)
+    }
+
+    /// Appends `event` to the onboarding journal (setting the last revert
+    /// reason when given) and saves `onboarding.json` best-effort.
+    fn record_onboarding_locked(
+        &self,
+        st: &mut State<B>,
+        event: &str,
+        revert_reason: Option<&str>,
+    ) {
+        if let Some(r) = revert_reason {
+            st.onboarding_journal.last_revert_reason = Some(r.to_owned());
+        }
+        st.onboarding_journal.push_event(event);
+        if let Some(path) = self.onboarding_path() {
+            if let Err(e) =
+                state_store::save_onboarding(&path, &st.onboarding_journal, self.lock_state_acl)
+            {
+                warn!("cannot persist onboarding journal: {e}");
+            }
+        }
+    }
+
+    /// Onboarding progress for `get_status`: Trial / DraftActive while a
+    /// controller runs an onboarding board, Standby / Probed / Verified in
+    /// Standby Mode, `None` on embedded / explicit boards.
+    fn onboarding_summary_locked(&self, st: &State<B>) -> Option<OnboardingSummary> {
+        let probe = st.cached_probe.as_ref().filter(|c| !c.expired());
+        let last_revert_reason = st
+            .standby
+            .as_ref()
+            .and_then(|s| s.last_trial_revert_reason.clone())
+            .or_else(|| st.onboarding_journal.last_revert_reason.clone());
+        let verified = probe.filter(|c| c.verified);
+        let mut summary = OnboardingSummary {
+            phase: OnboardingPhase::Standby,
+            probe_id: probe.map(|c| c.probe_id.clone()),
+            firmware: self.firmware.clone(),
+            board_id: String::new(),
+            fan_count: 0,
+            write_checks_ok: verified.map(|c| c.write_checks_ok),
+            detected_rpm_formula: verified.and_then(|c| c.detected_rpm_formula),
+            ambiguous_rpm: verified.is_some_and(|c| c.ambiguous_rpm),
+            cpu_raw_before: verified.and_then(|c| c.cpu_raw_before),
+            cpu_raw_during: verified.and_then(|c| c.cpu_raw_during),
+            last_revert_reason,
+            draft_path: st
+                .committed_draft_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+        };
+        match st.controller.as_ref() {
+            Some(ctrl) => {
+                let board = match st.trial.as_ref() {
+                    Some(t) => {
+                        summary.phase = OnboardingPhase::Trial;
+                        &t.board
+                    }
+                    None if st.active_is_draft => {
+                        summary.phase = OnboardingPhase::DraftActive;
+                        ctrl.board()
+                    }
+                    None => return None,
+                };
+                summary.board_id = board.board_id.clone();
+                summary.fan_count = 1 + u8::from(board.gpu_fan.is_some());
+            }
+            None => {
+                summary.phase = match probe {
+                    None => OnboardingPhase::Standby,
+                    Some(c) if c.verified => OnboardingPhase::Verified,
+                    Some(_) => OnboardingPhase::Probed,
+                };
+                match probe {
+                    Some(c) => {
+                        summary.board_id = c.report.board_id();
+                        summary.fan_count = c.report.fan_count();
+                    }
+                    None => {
+                        summary.board_id = st
+                            .standby
+                            .as_ref()
+                            .map(|s| s.smbios_board_id.clone())
+                            .unwrap_or_default();
+                    }
+                }
+            }
+        }
+        Some(summary)
+    }
+
     /// Persists "no active top-up" (keeping the last scheduled date).
     fn persist_no_top_up_locked(&self, st: &State<B>) {
         if let Err(e) =
@@ -886,49 +1083,100 @@ impl<B: EcBackend> Shared<B> {
         s.get_or_insert_with(crate::smbios::read_smbios).clone()
     }
 
-    /// Read-only probe of the live EC (serialised with policy traffic).
-    fn probe_hardware(&self, include_ec_dump: bool) -> Response {
-        info!(include_ec_dump, "IPC: probe_hardware");
-        let smbios = self.smbios();
-        let mut st = self.lock_state();
-        match run_probe_readonly(self.backend.as_ref(), smbios) {
-            Ok(mut r) => {
-                if include_ec_dump {
-                    let (delay, budget) = if self.controller_config.min_write_spacing.is_zero() {
-                        (Duration::ZERO, Duration::from_secs(5))
-                    } else {
-                        (Duration::from_millis(200), Duration::from_secs(10))
-                    };
-                    r.ec_dump = Some(dump_ec_ram(self.backend.as_ref(), 3, delay, 8, budget));
-                }
-                r.events.extend(st.onboarding_events.iter().cloned());
-                st.next_probe_seq += 1;
-                let probe_id = format!("probe-{}", st.next_probe_seq);
-                let draft_toml = r.to_draft_toml();
-                let markdown = r.to_markdown_report();
-                let firmware = r.firmware.clone();
-                let board_id = r.board_id();
-                let fan_count = r.fan_count();
-                st.cached_probe = Some(CachedProbe {
-                    probe_id: probe_id.clone(),
-                    firmware: firmware.clone(),
-                    issued_at: Instant::now(),
-                    report: r,
-                    verified: false,
-                });
-                Response::ProbeReport {
-                    draft_toml,
-                    markdown,
-                    firmware,
-                    board_id,
-                    fan_count,
-                    probe_id: Some(probe_id),
-                }
+    /// Marks a slow onboarding operation as running, or refuses with
+    /// `PRECONDITION_FAILED` if one already is.
+    #[allow(clippy::result_large_err)]
+    fn begin_onboarding(&self) -> Result<OnboardingBusyGuard<'_>, Response> {
+        self.onboarding_busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| OnboardingBusyGuard(&self.onboarding_busy))
+            .map_err(|_| {
+                precondition(
+                    "another onboarding probe / verify is already running; retry when it finishes",
+                )
+            })
+    }
+
+    /// `(pass delay, time budget)` for EC RAM dumps on this backend.
+    fn dump_pacing(&self, hardware_budget: Duration) -> (Duration, Duration) {
+        if self.controller_config.min_write_spacing.is_zero() {
+            (Duration::ZERO, Duration::from_secs(5))
+        } else {
+            (Duration::from_millis(200), hardware_budget)
+        }
+    }
+
+    /// Read-only probe of the live EC.
+    ///
+    /// The slow WMI reads run without the state lock (policy ticks and IPC
+    /// continue); the lock is only taken to record the result. A full EC
+    /// RAM dump needs an elevated caller.
+    fn probe_hardware(&self, include_ec_dump: bool, peer: PeerIdentity) -> Response {
+        info!(
+            include_ec_dump,
+            admin = peer.is_elevated_admin,
+            "IPC: probe_hardware"
+        );
+        if include_ec_dump {
+            if let Err(r) = Self::require_admin(peer) {
+                return r;
             }
+        }
+        let _busy = match self.begin_onboarding() {
+            Ok(g) => g,
+            Err(r) => return r,
+        };
+        let smbios = self.smbios();
+        let mut r = match run_probe_readonly(self.backend.as_ref(), smbios) {
+            Ok(r) => r,
             Err(e) => {
                 warn!("probe_hardware failed: {e}");
-                ec_error_response(&e)
+                return ec_error_response(&e);
             }
+        };
+        if include_ec_dump {
+            let (delay, budget) = self.dump_pacing(Duration::from_secs(10));
+            r.ec_dump = Some(dump_ec_ram(self.backend.as_ref(), 3, delay, 8, budget));
+        }
+
+        let mut st = self.lock_state();
+        r.events.extend(st.onboarding_events.iter().cloned());
+        let draft_toml = r.to_draft_toml();
+        let markdown = r.to_markdown_report();
+        let firmware = r.firmware.clone();
+        let board_id = r.board_id();
+        let fan_count = r.fan_count();
+        let keep_existing =
+            !peer.is_elevated_admin && st.cached_probe.as_ref().is_some_and(CachedProbe::protected);
+        let probe_id = if keep_existing {
+            info!("unprivileged probe: keeping the verified administrator probe cached");
+            None
+        } else {
+            st.next_probe_seq += 1;
+            let probe_id = format!("probe-{}", st.next_probe_seq);
+            st.cached_probe = Some(CachedProbe {
+                probe_id: probe_id.clone(),
+                firmware: firmware.clone(),
+                created_at: Instant::now(),
+                layout_defaults_ok: r.layout_defaults_ok(),
+                report: r,
+                verified: false,
+                write_checks_ok: false,
+                admin: peer.is_elevated_admin,
+                detected_rpm_formula: None,
+                ambiguous_rpm: false,
+                cpu_raw_before: None,
+                cpu_raw_during: None,
+            });
+            Some(probe_id)
+        };
+        Response::ProbeReport {
+            draft_toml,
+            markdown,
+            firmware,
+            board_id,
+            fan_count,
+            probe_id,
         }
     }
 
@@ -944,6 +1192,30 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
+    /// The cached probe `probe_id`, if it exists and has not expired.
+    #[allow(clippy::result_large_err)]
+    fn check_cached_probe<'a>(
+        st: &'a State<B>,
+        probe_id: &str,
+    ) -> Result<&'a CachedProbe, Response> {
+        let Some(cached) = st.cached_probe.as_ref() else {
+            return Err(precondition("no cached probe; run probe_hardware first"));
+        };
+        if cached.probe_id != probe_id {
+            return Err(Response::error(
+                error_codes::INVALID_ARGUMENT,
+                format!("probe_id {probe_id:?} does not match active probe"),
+            ));
+        }
+        if cached.expired() {
+            return Err(precondition(format!(
+                "cached probe expired (older than {} min); re-run probe_hardware",
+                PROBE_TTL.as_secs() / 60
+            )));
+        }
+        Ok(cached)
+    }
+
     fn onboard_verify(
         &self,
         probe_id: &str,
@@ -954,67 +1226,76 @@ impl<B: EcBackend> Shared<B> {
             return r;
         }
         info!(probe_id, include_ec_dump, "IPC: onboard_verify");
-        let smbios = self.smbios();
-        let mut st = self.lock_state();
-        let Some(cached) = st.cached_probe.as_ref() else {
-            return Response::error(
-                error_codes::PRECONDITION_FAILED,
-                "no cached probe; run probe_hardware first",
-            );
+        let _busy = match self.begin_onboarding() {
+            Ok(g) => g,
+            Err(r) => return r,
         };
-        if cached.probe_id != probe_id {
-            return Response::error(
-                error_codes::INVALID_ARGUMENT,
-                format!("probe_id {probe_id:?} does not match active probe"),
-            );
+        let smbios = self.smbios();
+
+        // Preconditions under the lock; the slow EC work runs without it.
+        // While `_busy` is held no other probe / verify / trial start can
+        // run, and in Standby Mode the ticker never touches the EC.
+        let (cached_fw, cached_dump) = {
+            let st = self.lock_state();
+            if st.controller.is_some() || st.trial.is_some() {
+                return precondition(
+                    "write verification only runs in Standby Mode; a board profile or \
+                     Trial Mode is active (`msi-ec onboard --revert` first)",
+                );
+            }
+            let cached = match Self::check_cached_probe(&st, probe_id) {
+                Ok(c) => c,
+                Err(r) => return r,
+            };
+            if cached.firmware != self.firmware {
+                return precondition("EC firmware changed since probe; re-run probe_hardware");
+            }
+            (cached.firmware.clone(), cached.report.ec_dump.clone())
+        };
+        match self.backend.read_firmware_version() {
+            Ok(live) if live.trim_matches(|c: char| c.is_whitespace() || c == '\0') == cached_fw => {}
+            Ok(live) => {
+                return precondition(format!(
+                    "live EC firmware {live:?} differs from the probed {cached_fw:?}; re-run probe_hardware"
+                ))
+            }
+            Err(e) => return ec_error_response(&e),
         }
-        if cached.issued_at.elapsed() > Duration::from_secs(15 * 60) {
-            return Response::error(
-                error_codes::PRECONDITION_FAILED,
-                "cached probe expired; re-run probe_hardware",
-            );
-        }
-        if cached.firmware != self.firmware {
-            return Response::error(
-                error_codes::PRECONDITION_FAILED,
-                "EC firmware changed since probe; re-run probe_hardware",
-            );
-        }
+
         let baseline_dump = if include_ec_dump {
-            cached.report.ec_dump.clone().or_else(|| {
-                let (delay, budget) = if self.controller_config.min_write_spacing.is_zero() {
-                    (Duration::ZERO, Duration::from_secs(5))
-                } else {
-                    (Duration::from_millis(200), Duration::from_secs(10))
-                };
-                Some(dump_ec_ram(self.backend.as_ref(), 3, delay, 8, budget))
+            cached_dump.or_else(|| {
+                let (delay, budget) = self.dump_pacing(Duration::from_secs(15));
+                Some(dump_ec_ram(self.backend.as_ref(), 2, delay, 8, budget))
             })
         } else {
             None
         };
-
         let settle = self.controller_config.min_write_spacing;
-        let mut report =
-            match run_probe_with_write_check_timed(self.backend.as_ref(), smbios, settle) {
-                Ok(r) => r,
-                Err(e) => {
-                    st.onboarding_events.push(ProbeEvent {
-                        step: "onboard_verify".into(),
-                        operation: "write_check".into(),
-                        register: None,
-                        detail: e.to_string(),
-                        reverted: Some(true),
-                        readback: None,
-                    });
-                    return ec_error_response(&e);
-                }
-            };
-        let pulse_dur = if self.controller_config.min_write_spacing.is_zero() {
-            Duration::ZERO
-        } else {
-            Duration::from_millis(2500)
+        let checked = run_probe_with_write_check_timed(self.backend.as_ref(), smbios, settle);
+        let pulse = checked.as_ref().ok().map(|_| {
+            run_rpm_formula_pulse(
+                self.backend.as_ref(),
+                baseline_dump.as_ref(),
+                self.rpm_pulse_duration,
+            )
+        });
+
+        let mut st = self.lock_state();
+        let mut report = match checked {
+            Ok(r) => r,
+            Err(e) => {
+                st.onboarding_events.push(ProbeEvent {
+                    step: "onboard_verify".into(),
+                    operation: "write_check".into(),
+                    register: None,
+                    detail: e.to_string(),
+                    reverted: Some(true),
+                    readback: None,
+                });
+                return ec_error_response(&e);
+            }
         };
-        let pulse = run_rpm_formula_pulse(self.backend.as_ref(), baseline_dump.as_ref(), pulse_dur);
+        let pulse = pulse.expect("pulse runs whenever the write check succeeded");
         report.ec_dump = baseline_dump;
         report.pulse_diff = pulse.pulse_diff;
         st.onboarding_events.extend(pulse.events.iter().cloned());
@@ -1025,10 +1306,24 @@ impl<B: EcBackend> Shared<B> {
                 .write_checks
                 .iter()
                 .all(|c| c.writable() && c.restored());
+        let layout_ok = report.layout_defaults_ok();
         let markdown = report.to_markdown_report();
-        if let Some(c) = st.cached_probe.as_mut() {
-            c.report = report;
-            c.verified = true;
+        match st.cached_probe.as_mut() {
+            Some(c) if c.probe_id == probe_id => {
+                c.report = report;
+                c.verified = true;
+                c.write_checks_ok = write_checks_ok;
+                c.layout_defaults_ok &= layout_ok;
+                c.detected_rpm_formula = pulse.detected_formula.map(formula_to_wire);
+                c.ambiguous_rpm = pulse.ambiguous;
+                c.cpu_raw_before = Some(pulse.cpu_raw_before);
+                c.cpu_raw_during = Some(pulse.cpu_raw_during);
+            }
+            _ => {
+                return precondition(
+                    "cached probe was replaced during verification; re-run onboarding",
+                )
+            }
         }
         Response::OnboardVerified(OnboardVerifyReport {
             probe_id: probe_id.to_owned(),
@@ -1053,23 +1348,37 @@ impl<B: EcBackend> Shared<B> {
             return r;
         }
         info!(probe_id, gpu_fan, ?rpm_formula, "IPC: onboard_start_trial");
+        // Never start a trial while a probe / verify is touching the EC.
+        let _busy = match self.begin_onboarding() {
+            Ok(g) => g,
+            Err(r) => return r,
+        };
         let mut st = self.lock_state();
-        if st.controller.is_some() && st.trial.is_none() {
-            return Response::error(
-                error_codes::PRECONDITION_FAILED,
-                "a board profile is already active",
+        if st.controller.is_some() || st.trial.is_some() {
+            return precondition(
+                "Trial Mode can only start from Standby Mode (a board profile or trial is already active)",
             );
         }
-        let Some(cached) = st.cached_probe.as_ref() else {
-            return Response::error(
-                error_codes::PRECONDITION_FAILED,
-                "no cached probe; run probe_hardware first",
-            );
+        let cached = match Self::check_cached_probe(&st, probe_id) {
+            Ok(c) => c,
+            Err(r) => return r,
         };
-        if cached.probe_id != probe_id {
-            return Response::error(
-                error_codes::INVALID_ARGUMENT,
-                format!("probe_id {probe_id:?} does not match active probe"),
+        if cached.firmware != self.firmware {
+            return precondition("EC firmware changed since probe; re-run probe_hardware");
+        }
+        if !cached.verified {
+            return precondition("probe not verified; run OnboardVerify (`msi-ec onboard`) first");
+        }
+        if !cached.write_checks_ok {
+            return precondition(
+                "write verification failed (registers did not accept or restore test values); \
+                 Trial Mode refused",
+            );
+        }
+        if !cached.layout_defaults_ok {
+            return precondition(
+                "Shift (0xD2) / fan mode (0xD4) registers do not hold MSI-default values; this board \
+                 likely uses a different register layout, so Trial Mode is refused",
             );
         }
         let board = match cached
@@ -1080,7 +1389,7 @@ impl<B: EcBackend> Shared<B> {
             Err(e) => return ec_error_response(&e),
         };
 
-        let config = DaemonConfig::default();
+        let config = load_config_or_default(&self.config_path, &board);
         if let Err(e) = config.validate(&board) {
             return Response::error(error_codes::INVALID_CONFIG, e.to_string());
         }
@@ -1107,10 +1416,16 @@ impl<B: EcBackend> Shared<B> {
             return ec_error_response(&e);
         }
 
-        let secs = u64::from(duration_secs.unwrap_or(180).clamp(30, 600));
+        let secs = u64::from(
+            duration_secs
+                .unwrap_or(TRIAL_DEFAULT_SECS)
+                .clamp(TRIAL_MIN_SECS, TRIAL_MAX_SECS),
+        );
         st.controller = Some(ctrl);
+        st.pending_auto_restore = None;
         st.standby = None;
         st.active_is_draft = false;
+        st.probation = ProbationStrikes::default();
         st.engine = AutoModeEngine::new(config.clone());
         st.expected = ExpectedState {
             shift_mode: None,
@@ -1129,15 +1444,22 @@ impl<B: EcBackend> Shared<B> {
             deadline: Instant::now() + Duration::from_secs(secs),
             rpm_formula,
             gpu_fan,
-            zero_rpm_hot_strikes: 0,
-            mismatch_strikes: 0,
         });
         if let Err(e) = self.tick_locked(&mut st) {
             warn!("initial trial tick failed (reverting to standby): {e}");
-            self.revert_to_standby_locked(&mut st, format!("initial trial tick failed: {e}"));
+            if st.controller.is_some() {
+                self.revert_to_standby_locked(&mut st, format!("initial trial tick failed: {e}"));
+            }
             return ec_error_response(&e);
         }
-        self.wake(&mut st);
+        self.record_onboarding_locked(
+            &mut st,
+            &format!(
+                "trial started: {} ({secs}s, {rpm_formula:?}, gpu_fan={gpu_fan})",
+                board.board_id
+            ),
+            None,
+        );
         Response::TrialStarted(OnboardingTrialStatus {
             remaining_secs: secs,
             board_id: board.board_id,
@@ -1159,6 +1481,14 @@ impl<B: EcBackend> Shared<B> {
                 "no active onboarding trial to commit",
             );
         };
+        if Instant::now() >= trial.deadline {
+            let why = "onboarding trial auto-reverted: trial window expired without commit";
+            let note = self.revert_to_standby_locked(&mut st, why.to_owned());
+            return Response::error(
+                error_codes::PRECONDITION_FAILED,
+                format!("onboarding trial expired before commit; {note}"),
+            );
+        }
         let boards_dir = self.boards_dir.clone().unwrap_or_else(default_boards_dir);
         let drafts_dir = boards_dir.join("drafts");
         let slug: String = trial
@@ -1185,9 +1515,22 @@ impl<B: EcBackend> Shared<B> {
             );
         }
         let board_id = trial.board.board_id.clone();
+        // The committed board keeps running on the user's config.toml (when
+        // it validates for this board), as it will after the next restart.
+        let config = load_config_or_default(&self.config_path, &trial.board);
+        if st.engine.config() != &config {
+            st.engine.update_config(config);
+            st.force_reapply = true;
+        }
         st.trial = None;
+        // The Draft Probation watchdog stays armed after commit.
         st.active_is_draft = true;
         st.committed_draft_path = Some(path.clone());
+        self.record_onboarding_locked(
+            &mut st,
+            &format!("trial committed: {board_id} -> {}", path.display()),
+            None,
+        );
         Response::BoardCommitted {
             path: path.display().to_string(),
             board_id,
@@ -1202,31 +1545,85 @@ impl<B: EcBackend> Shared<B> {
         info!("IPC: onboard_revert");
         let mut st = self.lock_state();
         if st.controller.is_none() {
-            return Response::BoardReverted {
-                note: "already in Standby Mode".into(),
+            // A draft that failed at startup is still on disk: remove it.
+            let note = match st.committed_draft_path.take() {
+                Some(path) => match remove_draft_file(&path) {
+                    Ok(()) => format!("already in Standby Mode; removed draft {}", path.display()),
+                    Err(e) => format!(
+                        "already in Standby Mode; WARNING: failed to remove draft {}: {e}",
+                        path.display()
+                    ),
+                },
+                None => "already in Standby Mode".into(),
             };
+            return Response::BoardReverted { note };
         }
         if st.trial.is_none() && !st.active_is_draft {
-            return Response::error(
-                error_codes::PRECONDITION_FAILED,
+            return precondition(
                 "active board is an embedded/explicit profile, not an onboarding draft",
             );
         }
+        let mut notes = Vec::new();
         if let Some(path) = st.committed_draft_path.take() {
-            let _ = std::fs::remove_file(&path);
+            match remove_draft_file(&path) {
+                Ok(()) => notes.push(format!("removed draft {}", path.display())),
+                Err(e) => notes.push(format!(
+                    "WARNING: failed to remove draft {}: {e}",
+                    path.display()
+                )),
+            }
         }
         st.active_is_draft = false;
-        self.revert_to_standby_locked(&mut st, "reverted by user".into());
+        notes.insert(
+            0,
+            self.revert_to_standby_locked(&mut st, "reverted by user".into()),
+        );
         Response::BoardReverted {
-            note: "reverted to EC Auto and returned to Standby Mode".into(),
+            note: format!("returned to Standby Mode; {}", notes.join("; ")),
         }
     }
 
-    fn revert_to_standby_locked(&self, st: &mut State<B>, reason: String) {
-        if let Some(ctrl) = st.controller.take() {
-            let _ = ctrl.set_cooler_boost(false);
-            let _ = ctrl.set_fan_mode(FanMode::Auto);
+    /// Hands the fan back to firmware: Cooler Boost off, then `FanMode::Auto`
+    /// confirmed by an independent read-back.
+    fn restore_ec_auto(ctrl: &EcController<Arc<B>>) -> Result<(), EcError> {
+        let boost = ctrl.set_cooler_boost(false).map(|_| ());
+        ctrl.set_fan_mode(FanMode::Auto)?;
+        match ctrl.read_fan_mode()? {
+            FanMode::Auto => boost,
+            other => Err(EcError::InvalidArgument(format!(
+                "fan mode reads back {other:?} after writing Auto"
+            ))),
         }
+    }
+
+    /// Drops the active controller (trial or draft) and enters Standby Mode,
+    /// returning the EC hand-back outcome (`"EC Auto restored"` or a
+    /// `WARNING: ...`), which is also appended to `last_trial_revert_reason`.
+    fn revert_to_standby_locked(&self, st: &mut State<B>, reason: String) -> String {
+        let note = match st.controller.take() {
+            Some(ctrl) => match Self::restore_ec_auto(&ctrl) {
+                Ok(()) => {
+                    st.pending_auto_restore = None;
+                    "EC Auto restored".to_owned()
+                }
+                Err(e) => {
+                    error!("revert to Standby Mode: failed to confirm EC Auto: {e}");
+                    // Keep the controller alive so the ticker can retry.
+                    st.pending_auto_restore = Some(ctrl);
+                    format!("WARNING: failed to confirm EC Auto (will retry): {e}")
+                }
+            },
+            None => "no active board (EC untouched)".to_owned(),
+        };
+        let reason = format!("{reason}; {note}");
+        let was = if st.trial.is_some() { "trial" } else { "draft" };
+        self.record_onboarding_locked(
+            st,
+            &format!("{was} reverted: {reason}"),
+            Some(reason.as_str()),
+        );
+        st.active_is_draft = false;
+        st.probation = ProbationStrikes::default();
         let _ = st.os_power.restore();
         st.trial = None;
         st.preview_curve = None;
@@ -1255,7 +1652,47 @@ impl<B: EcBackend> Shared<B> {
             known_prefixes: registry.known_prefixes(),
             boards_dir,
             last_trial_revert_reason: Some(reason),
+            onboarding: None,
         });
+        note
+    }
+
+    /// Standby Mode with an unconfirmed EC hand-back: retries
+    /// [`Self::restore_ec_auto`] on the held controller. On success the
+    /// controller is released and the revert reason / journal updated.
+    fn retry_pending_auto_restore_locked(&self, st: &mut State<B>) {
+        if st.controller.is_some() {
+            // A new trial / board owns the EC now.
+            st.pending_auto_restore = None;
+            return;
+        }
+        let Some(ctrl) = st.pending_auto_restore.clone() else {
+            return;
+        };
+        match Self::restore_ec_auto(&ctrl) {
+            Ok(()) => {
+                st.pending_auto_restore = None;
+                info!("pending EC Auto hand-back confirmed on retry");
+                let reason = match st
+                    .standby
+                    .as_ref()
+                    .and_then(|s| s.last_trial_revert_reason.clone())
+                    .or_else(|| st.onboarding_journal.last_revert_reason.clone())
+                {
+                    Some(prev) => format!("{prev}; EC Auto restored on retry"),
+                    None => "EC Auto restored on retry".to_owned(),
+                };
+                if let Some(sb) = st.standby.as_mut() {
+                    sb.last_trial_revert_reason = Some(reason.clone());
+                }
+                self.record_onboarding_locked(
+                    st,
+                    "pending EC Auto hand-back confirmed on retry",
+                    Some(reason.as_str()),
+                );
+            }
+            Err(e) => warn!("pending EC Auto hand-back retry failed: {e}"),
+        }
     }
 
     /// Writes `curve` to the GPU fan bank. A read-back mismatch is not an
@@ -1313,6 +1750,90 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
+    /// Trial Mode dead-man's switch and Draft Probation watchdog. Returns why
+    /// the trial / draft board must be reverted to EC Auto, or `None`. A
+    /// no-op for vetted (embedded / explicit) boards.
+    ///
+    /// Trips on: trial expiry; a 0 °C CPU reading (trial only); critical
+    /// CPU / GPU temperature (first reading in a trial,
+    /// [`PROBATION_STRIKE_LIMIT`] consecutive ticks on a committed draft); 0 RPM at >= [`PROBATION_ZERO_RPM_TEMP_C`] for
+    /// [`PROBATION_STRIKE_LIMIT`] ticks; [`PROBATION_STRIKE_LIMIT`]
+    /// consecutive write read-back mismatches (any write failure in a trial).
+    fn probation_check(
+        st: &mut State<B>,
+        telem: &msi_ec_protocol::TelemetrySnapshot,
+        result: &Result<(), EcError>,
+    ) -> Option<String> {
+        let is_trial = st.trial.is_some();
+        if !is_trial && !st.active_is_draft {
+            return None;
+        }
+        if st
+            .trial
+            .as_ref()
+            .is_some_and(|t| Instant::now() >= t.deadline)
+        {
+            return Some("trial window expired without commit".into());
+        }
+        if is_trial && telem.cpu_temp_c == 0 {
+            return Some("telemetry anomaly (CPU temperature reads 0 C)".into());
+        }
+        let cfg = st.engine.config();
+        let (crit, gpu_crit) = (cfg.critical_temp_c, cfg.gpu_critical_temp_c);
+        let critical = if telem.cpu_temp_c >= crit {
+            Some(format!(
+                "critical CPU temperature ({} C >= {crit} C)",
+                telem.cpu_temp_c
+            ))
+        } else {
+            telem
+                .gpu_temp_c
+                .filter(|&g| g >= gpu_crit)
+                .map(|g| format!("critical GPU temperature ({g} C >= {gpu_crit} C)"))
+        };
+        let p = &mut st.probation;
+        match critical {
+            // A trial trips on the first critical reading.
+            Some(why) if is_trial => return Some(why),
+            // A committed draft tolerates brief spikes: it trips only after
+            // PROBATION_STRIKE_LIMIT consecutive critical ticks.
+            Some(why) => {
+                p.critical_temp_strikes = p.critical_temp_strikes.saturating_add(1);
+                if p.critical_temp_strikes >= PROBATION_STRIKE_LIMIT {
+                    return Some(format!(
+                        "{why} for {PROBATION_STRIKE_LIMIT} consecutive ticks"
+                    ));
+                }
+            }
+            None => p.critical_temp_strikes = 0,
+        }
+        if telem.cpu_temp_c >= PROBATION_ZERO_RPM_TEMP_C && telem.fan_rpm == 0 {
+            p.zero_rpm_hot = p.zero_rpm_hot.saturating_add(1);
+            if p.zero_rpm_hot >= PROBATION_STRIKE_LIMIT {
+                return Some(format!(
+                    "fan RPM stayed 0 at >= {PROBATION_ZERO_RPM_TEMP_C} C for {PROBATION_STRIKE_LIMIT} ticks"
+                ));
+            }
+        } else {
+            p.zero_rpm_hot = 0;
+        }
+        match result {
+            Ok(()) => p.mismatch = 0,
+            Err(e) if is_trial || matches!(e, EcError::VerificationMismatch { .. }) => {
+                p.mismatch = p.mismatch.saturating_add(1);
+                if p.mismatch >= PROBATION_STRIKE_LIMIT {
+                    return Some(format!(
+                        "{PROBATION_STRIKE_LIMIT} consecutive EC write verification failures (last: {e})"
+                    ));
+                }
+            }
+            // Transient backend errors on a committed draft neither count
+            // nor clear the mismatch streak.
+            Err(_) => {}
+        }
+        None
+    }
+
     /// One policy step: sample, decide, write what changed (or drifted),
     /// record the intended state. Returns the write receipt and decision.
     fn tick_locked(
@@ -1323,7 +1844,19 @@ impl<B: EcBackend> Shared<B> {
             .controller
             .as_ref()
             .cloned()
-            .ok_or(EcError::Unsupported("daemon is in Standby Mode"))?;
+            .ok_or_else(standby_ec_error)?;
+        // Trial dead-man's switch: enforced before any EC access, so a
+        // failing telemetry read cannot keep an expired trial alive.
+        if st
+            .trial
+            .as_ref()
+            .is_some_and(|t| Instant::now() >= t.deadline)
+        {
+            let why = "onboarding trial auto-reverted: trial window expired without commit";
+            warn!("{why}; reverting to EC Auto + Standby Mode");
+            let note = self.revert_to_standby_locked(st, why.to_owned());
+            return Err(EcError::StandbyMode(format!("{why}; {note}")));
+        }
         let os = st.sensors.sample();
         st.last_os = os;
         self.check_top_up_locked(st, os);
@@ -1335,12 +1868,30 @@ impl<B: EcBackend> Shared<B> {
         st.presence.set_ac_online(os.ac_online);
         st.presence.set_cpu_idle(os.cpu_util_pct < low_load);
 
-        let mut telem = ctrl.read_telemetry_ec(
+        let mut telem = match ctrl.read_telemetry_ec(
             os.ac_online,
             os.battery_pct,
             os.charge_rate_mw,
             os.cpu_util_pct,
-        )?;
+        ) {
+            Ok(t) => t,
+            Err(e) => {
+                // During a trial, repeated telemetry failures count as
+                // probation strikes so the trial cannot run blind.
+                if st.trial.is_some() {
+                    st.probation.mismatch = st.probation.mismatch.saturating_add(1);
+                    if st.probation.mismatch >= PROBATION_STRIKE_LIMIT {
+                        let why = format!(
+                            "onboarding trial auto-reverted: {PROBATION_STRIKE_LIMIT} consecutive EC failures (last telemetry read: {e})"
+                        );
+                        warn!("{why}; reverting to EC Auto + Standby Mode");
+                        let note = self.revert_to_standby_locked(st, why.clone());
+                        return Err(EcError::StandbyMode(format!("{why}; {note}")));
+                    }
+                }
+                return Err(e);
+            }
+        };
         apply_battery_health(&mut telem, os.battery_health);
         let signals = SystemSignals {
             cpu_temp_c: telem.cpu_temp_c,
@@ -1440,45 +1991,29 @@ impl<B: EcBackend> Shared<B> {
             }
         }
 
-        // Trial Mode dead-man's switch: auto-revert to EC Auto + Standby on
-        // expiry, thermal/tach anomaly, or repeated verification mismatch.
-        if let Some(trial) = st.trial.as_mut() {
-            let crit = st.engine.config().critical_temp_c;
-            let mut revert_why: Option<String> = None;
-            if Instant::now() >= trial.deadline {
-                revert_why = Some("trial window expired without commit".into());
-            } else if telem.cpu_temp_c == 0 || telem.cpu_temp_c >= crit {
-                revert_why = Some(format!(
-                    "telemetry anomaly / critical temp ({} C)",
-                    telem.cpu_temp_c
-                ));
+        // Trial Mode dead-man's switch / Draft Probation watchdog.
+        if let Some(why) = Self::probation_check(st, &telem, &result) {
+            let is_trial = st.trial.is_some();
+            let label = if is_trial {
+                "onboarding trial"
             } else {
-                if telem.cpu_temp_c >= 80 && telem.fan_rpm == 0 {
-                    trial.zero_rpm_hot_strikes = trial.zero_rpm_hot_strikes.saturating_add(1);
-                    if trial.zero_rpm_hot_strikes >= 3 {
-                        revert_why = Some("fan RPM stayed 0 at >= 80 C".into());
-                    }
-                } else {
-                    trial.zero_rpm_hot_strikes = 0;
-                }
-                if revert_why.is_none() {
-                    if let Err(ref e) = result {
-                        trial.mismatch_strikes = trial.mismatch_strikes.saturating_add(1);
-                        if trial.mismatch_strikes >= 3 {
-                            revert_why = Some(format!("repeated EC verification failure: {e}"));
-                        }
-                    } else {
-                        trial.mismatch_strikes = 0;
+                "draft board"
+            };
+            warn!(reason = %why, "{label} auto-reverting to EC Auto + Standby Mode");
+            let mut why = format!("{label} auto-reverted: {why}");
+            if !is_trial {
+                if let Some(path) = st.committed_draft_path.take() {
+                    match quarantine_draft_file(&path) {
+                        Ok(q) => why.push_str(&format!("; draft quarantined as {q}")),
+                        Err(e) => why.push_str(&format!(
+                            "; WARNING: failed to quarantine draft {}: {e}",
+                            path.display()
+                        )),
                     }
                 }
             }
-            if let Some(why) = revert_why {
-                warn!(reason = %why, "onboarding trial auto-reverting to Standby Mode");
-                self.revert_to_standby_locked(st, why);
-                return Err(EcError::Unsupported(
-                    "onboarding trial auto-reverted to Standby Mode",
-                ));
-            }
+            let note = self.revert_to_standby_locked(st, why.clone());
+            return Err(EcError::StandbyMode(format!("{why}; {note}")));
         }
 
         if let Err(e) = result {
@@ -1504,7 +2039,7 @@ impl<B: EcBackend> Shared<B> {
             .controller
             .as_ref()
             .cloned()
-            .ok_or(EcError::Unsupported("daemon is in Standby Mode"))?;
+            .ok_or_else(standby_ec_error)?;
         // Adopt a pending hardware-key change first, so this explicit
         // request is applied on top of it rather than undone by it.
         self.adopt_hardware_hotkeys_locked(&mut st);
@@ -1531,17 +2066,21 @@ impl<B: EcBackend> Shared<B> {
     fn status(&self) -> Result<Response, EcError> {
         let st = self.lock_state();
         let Some(ctrl) = st.controller.as_ref().cloned() else {
-            return Ok(Response::Standby(st.standby.clone().unwrap_or_else(|| {
-                StandbyStatus {
-                    reason: StandbyReason::UnsupportedBoard,
-                    firmware: self.firmware.clone(),
-                    smbios_model: String::new(),
-                    smbios_board_id: String::new(),
-                    known_prefixes: Vec::new(),
-                    boards_dir: default_boards_dir().display().to_string(),
-                    last_trial_revert_reason: None,
-                }
-            })));
+            let mut sb = st.standby.clone().unwrap_or_else(|| StandbyStatus {
+                reason: StandbyReason::UnsupportedBoard,
+                firmware: self.firmware.clone(),
+                smbios_model: String::new(),
+                smbios_board_id: String::new(),
+                known_prefixes: Vec::new(),
+                boards_dir: default_boards_dir().display().to_string(),
+                last_trial_revert_reason: None,
+                onboarding: None,
+            });
+            if sb.last_trial_revert_reason.is_none() {
+                sb.last_trial_revert_reason = st.onboarding_journal.last_revert_reason.clone();
+            }
+            sb.onboarding = self.onboarding_summary_locked(&st);
+            return Ok(Response::Standby(sb));
         };
         let os = st.last_os;
         let mut telemetry = ctrl.read_telemetry_ec(
@@ -1581,6 +2120,7 @@ impl<B: EcBackend> Shared<B> {
             top_up_target_pct: st.top_up_target_pct.filter(|_| st.top_up_active),
             state_warning: st.state_warning.clone(),
             trial,
+            onboarding: self.onboarding_summary_locked(&st),
         }))
     }
 
@@ -1818,10 +2358,7 @@ impl<B: EcBackend> Shared<B> {
     /// Revert limit for a top-up to `target` when none is given: the
     /// current EC limit if it is below `target`, else the config fallback.
     fn default_revert_pct(&self, st: &State<B>, target: u8) -> Result<u8, EcError> {
-        let ctrl = st
-            .controller
-            .as_ref()
-            .ok_or(EcError::Unsupported("daemon is in Standby Mode"))?;
+        let ctrl = st.controller.as_ref().ok_or_else(standby_ec_error)?;
         match ctrl.read_charge_limit() {
             Ok(Some(cur)) if cur < target => Ok(cur),
             Ok(_) | Err(EcError::UnknownRegisterValue { .. }) => Ok(Self::fallback_revert_pct(st)),
@@ -2261,8 +2798,10 @@ impl<B: EcBackend> Shared<B> {
                     }
                 }
             }
-            Request::ProbeHardware => self.probe_hardware(false),
-            Request::ProbeHardwareEx { include_ec_dump } => self.probe_hardware(include_ec_dump),
+            Request::ProbeHardware => self.probe_hardware(false, peer),
+            Request::ProbeHardwareEx { include_ec_dump } => {
+                self.probe_hardware(include_ec_dump, peer)
+            }
             Request::OnboardVerify {
                 probe_id,
                 include_ec_dump,
@@ -2449,6 +2988,7 @@ impl<B: EcBackend> Shared<B> {
             }
             st.wake_pending = false;
             if st.controller.is_none() {
+                self.retry_pending_auto_restore_locked(&mut st);
                 drop(st);
                 next = Instant::now() + self.tick_interval;
                 continue;
@@ -2507,6 +3047,82 @@ impl<B: EcBackend> Shared<B> {
 // Public runtime
 // ---------------------------------------------------------------------------
 
+/// A board profile that passed the startup safety sequence.
+struct ActiveStart<B: EcBackend> {
+    controller: Arc<EcController<Arc<B>>>,
+    config: DaemonConfig,
+    receipt: VerificationReceipt,
+    expected: ExpectedState,
+    gpu_curve_writable: bool,
+    gpu_write_mismatch_strikes: u8,
+}
+
+/// Startup safety for a matched `board`: config load + validation, firmware
+/// check, Cooler Boost off, verified safe fallback curve(s).
+fn activate_board<B: EcBackend>(
+    backend: &Arc<B>,
+    board: BoardProfile,
+    opts: &RuntimeOptions,
+) -> Result<ActiveStart<B>, DaemonError> {
+    let config = load_or_create_config(&opts.config_path, &board)?;
+    let controller = Arc::new(EcController::with_config(
+        Arc::clone(backend),
+        board,
+        opts.controller_config,
+    ));
+
+    let fw = controller.check_firmware()?;
+    info!(firmware = %fw, board = %controller.board().board_id, "EC firmware verified");
+    controller.set_cooler_boost(false)?;
+    let safe = controller.apply_fan_curve(&config.safe_fallback_curve)?;
+    info!(
+        writes = safe.operations.len(),
+        "startup: cooler boost off, safe fallback curve applied"
+    );
+    let gpu_curve_writable = controller
+        .board()
+        .gpu_fan
+        .is_some_and(|g| g.has_curve_regs());
+    let mut gpu_write_mismatch_strikes = 0u8;
+    let mut gpu_expected = None;
+    let mut startup_ops = safe.operations;
+    if gpu_curve_writable {
+        let gpu_safe = config.effective_gpu_safe_fallback_curve();
+        match controller.apply_gpu_fan_curve(&gpu_safe) {
+            Ok(r) => {
+                info!(
+                    writes = r.operations.len(),
+                    "startup: GPU safe fallback curve applied"
+                );
+                startup_ops.extend(r.operations);
+                gpu_expected = Some(gpu_safe);
+            }
+            Err(e @ EcError::VerificationMismatch { .. }) => {
+                gpu_write_mismatch_strikes = 1;
+                warn!("startup: GPU safe fallback curve failed verification (will retry): {e}");
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let expected = ExpectedState {
+        shift_mode: None,
+        fan_mode: Some(FanMode::Advanced),
+        cooler_boost: Some(false),
+        fan_curve: Some(config.safe_fallback_curve),
+        gpu_fan_curve: gpu_expected,
+        ..Default::default()
+    };
+    Ok(ActiveStart {
+        controller,
+        config,
+        receipt: VerificationReceipt::from_operations(startup_ops)
+            .with_note("startup: safe fallback curve"),
+        expected,
+        gpu_curve_writable,
+        gpu_write_mismatch_strikes,
+    })
+}
+
 /// The running daemon: policy ticker + Named Pipe server over one backend.
 pub struct DaemonRuntime<B: EcBackend + 'static> {
     shared: Arc<Shared<B>>,
@@ -2557,6 +3173,14 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
         let fw = backend.read_firmware_version()?;
         let lock_state_acl = opts.state_path.as_deref() == Some(default_state_path().as_path());
         let mut smbios_cache = opts.smbios.clone();
+        let boards_dir_str = opts
+            .boards_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| default_boards_dir().display().to_string());
+        // A draft board's file: `OnboardRevert` must delete it even after a
+        // reboot (or after the draft failed at startup).
+        let mut draft_path: Option<PathBuf> = None;
 
         let (
             controller,
@@ -2568,78 +3192,86 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             gpu_curve_writable,
             gpu_write_mismatch_strikes,
         ) = match resolve_board_with_source(opts.boards_dir.as_deref(), &fw) {
-            Ok((board, is_draft)) => {
-                let config = load_or_create_config(&opts.config_path, &board)?;
-                let controller = Arc::new(EcController::with_config(
-                    Arc::clone(&backend),
-                    board,
-                    opts.controller_config,
-                ));
-
-                let fw = controller.check_firmware()?;
-                info!(firmware = %fw, board = %controller.board().board_id, "EC firmware verified");
-                controller.set_cooler_boost(false)?;
-                let safe = controller.apply_fan_curve(&config.safe_fallback_curve)?;
-                info!(
-                    writes = safe.operations.len(),
-                    "startup: cooler boost off, safe fallback curve applied"
-                );
-                let gpu_curve_writable = controller
-                    .board()
-                    .gpu_fan
-                    .is_some_and(|g| g.has_curve_regs());
-                let mut gpu_write_mismatch_strikes = 0u8;
-                let mut gpu_expected = None;
-                let mut startup_ops = safe.operations;
-                if gpu_curve_writable {
-                    let gpu_safe = config.effective_gpu_safe_fallback_curve();
-                    match controller.apply_gpu_fan_curve(&gpu_safe) {
-                        Ok(r) => {
-                            info!(
-                                writes = r.operations.len(),
-                                "startup: GPU safe fallback curve applied"
-                            );
-                            startup_ops.extend(r.operations);
-                            gpu_expected = Some(gpu_safe);
-                        }
-                        Err(e @ EcError::VerificationMismatch { .. }) => {
-                            gpu_write_mismatch_strikes = 1;
-                            warn!("startup: GPU safe fallback curve failed verification (will retry): {e}");
-                        }
-                        Err(e) => return Err(e.into()),
+            Ok(BoardMatch {
+                profile: board,
+                is_draft,
+                source_path,
+            }) => match activate_board(&backend, board.clone(), &opts) {
+                Ok(a) => {
+                    if is_draft {
+                        draft_path = source_path;
+                        warn!(
+                            board = %board.board_id,
+                            path = ?draft_path,
+                            "running an onboarding DRAFT board: Draft Probation watchdog armed"
+                        );
                     }
+                    (
+                        Some(a.controller),
+                        None,
+                        is_draft,
+                        a.config,
+                        Some(a.receipt),
+                        a.expected,
+                        a.gpu_curve_writable,
+                        a.gpu_write_mismatch_strikes,
+                    )
                 }
-                let safe = VerificationReceipt::from_operations(startup_ops);
-                let expected = ExpectedState {
-                    shift_mode: None,
-                    fan_mode: Some(FanMode::Advanced),
-                    cooler_boost: Some(false),
-                    fan_curve: Some(config.safe_fallback_curve),
-                    gpu_fan_curve: gpu_expected,
-                    ..Default::default()
-                };
-                (
-                    Some(controller),
-                    None,
-                    is_draft,
-                    config,
-                    Some(safe.with_note("startup: safe fallback curve")),
-                    expected,
-                    gpu_curve_writable,
-                    gpu_write_mismatch_strikes,
-                )
-            }
+                // A draft must never brick startup: hand the EC back to
+                // firmware and serve Standby Mode so `msi-ec onboard
+                // --revert` (or a fixed config) can recover.
+                Err(e) if is_draft => {
+                    let ctrl = EcController::with_config(
+                        Arc::clone(&backend),
+                        board.clone(),
+                        opts.controller_config,
+                    );
+                    let note = match Shared::<B>::restore_ec_auto(&ctrl) {
+                        Ok(()) => "EC Auto restored".to_owned(),
+                        Err(re) => format!("WARNING: failed to confirm EC Auto: {re}"),
+                    };
+                    let where_ = source_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let reason = format!(
+                        "draft board {} ({where_}) failed at startup: {e}; {note}",
+                        board.board_id
+                    );
+                    error!("{reason}; falling back to Standby Mode");
+                    draft_path = source_path;
+                    let smbios = smbios_cache
+                        .get_or_insert_with(crate::smbios::read_smbios)
+                        .clone();
+                    (
+                        None,
+                        Some(StandbyStatus {
+                            reason: StandbyReason::UnsupportedBoard,
+                            firmware: fw.clone(),
+                            smbios_model: smbios.model,
+                            smbios_board_id: smbios.board_id,
+                            known_prefixes: BoardRegistry::load(opts.boards_dir.as_deref())
+                                .known_prefixes(),
+                            boards_dir: boards_dir_str.clone(),
+                            last_trial_revert_reason: Some(reason),
+                            onboarding: None,
+                        }),
+                        false,
+                        DaemonConfig::default(),
+                        None,
+                        ExpectedState::default(),
+                        false,
+                        0,
+                    )
+                }
+                Err(e) => return Err(e),
+            },
             Err(EcError::FirmwareMismatch {
                 expected, actual, ..
             }) => {
                 let smbios = smbios_cache
                     .get_or_insert_with(crate::smbios::read_smbios)
                     .clone();
-                let boards_dir_str = opts
-                    .boards_dir
-                    .as_ref()
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|| default_boards_dir().display().to_string());
                 warn!(
                     firmware = %actual,
                     model = %smbios.model,
@@ -2654,8 +3286,9 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                         smbios_model: smbios.model,
                         smbios_board_id: smbios.board_id,
                         known_prefixes: expected,
-                        boards_dir: boards_dir_str,
+                        boards_dir: boards_dir_str.clone(),
                         last_trial_revert_reason: None,
+                        onboarding: None,
                     }),
                     false,
                     DaemonConfig::default(),
@@ -2670,6 +3303,32 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
 
         let default_budget: NoiseBudget = config.default_noise_budget;
         let is_active = controller.is_some();
+        // The onboarding journal survives restarts so the last trial / draft
+        // revert reason stays visible in Standby Mode.
+        let onboarding_journal = match opts
+            .state_path
+            .as_deref()
+            .map(state_store::onboarding_path_for)
+        {
+            Some(p) => match state_store::load_onboarding(&p) {
+                Ok(j) => j.unwrap_or_default(),
+                Err(e) => {
+                    warn!("ignoring unreadable onboarding journal: {e}");
+                    PersistedOnboardingState::default()
+                }
+            },
+            None => PersistedOnboardingState::default(),
+        };
+        // A draft that failed at startup: journal the reason (persisted below).
+        let startup_revert_reason = standby
+            .as_ref()
+            .and_then(|s| s.last_trial_revert_reason.clone());
+        let mut standby = standby;
+        if let Some(sb) = standby.as_mut() {
+            if sb.last_trial_revert_reason.is_none() {
+                sb.last_trial_revert_reason = onboarding_journal.last_revert_reason.clone();
+            }
+        }
         let shared = Arc::new(Shared {
             backend,
             firmware: fw,
@@ -2680,15 +3339,24 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             lock_state_acl,
             top_up_unplug_debounce: opts.top_up_unplug_debounce,
             smbios: Mutex::new(smbios_cache),
+            onboarding_busy: AtomicBool::new(false),
+            rpm_pulse_duration: if opts.controller_config.min_write_spacing.is_zero() {
+                Duration::ZERO
+            } else {
+                RPM_PULSE_DURATION
+            },
             state: Mutex::new(State {
                 controller,
                 standby,
                 active_is_draft,
-                committed_draft_path: None,
+                committed_draft_path: draft_path,
                 cached_probe: None,
                 trial: None,
+                probation: ProbationStrikes::default(),
+                pending_auto_restore: None,
                 next_probe_seq: 0,
                 onboarding_events: Vec::new(),
+                onboarding_journal,
                 engine: AutoModeEngine::new(config),
                 presence: PresenceTracker::new(),
                 sensors,
@@ -2726,6 +3394,15 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             epoch: Instant::now(),
             tick_interval: opts.tick_interval,
         });
+
+        if let Some(reason) = startup_revert_reason {
+            let mut st = shared.lock_state();
+            shared.record_onboarding_locked(
+                &mut st,
+                &format!("draft reverted at startup: {reason}"),
+                Some(reason.as_str()),
+            );
+        }
 
         if is_active {
             let mut st = shared.lock_state();
@@ -2917,7 +3594,88 @@ pub fn reset_ec_with_backend<B: EcBackend>(
     }
     controller.set_cooler_boost(false)?;
     controller.set_fan_mode(FanMode::Auto)?;
-    Ok(())
+    match controller.read_fan_mode()? {
+        FanMode::Auto => Ok(()),
+        other => Err(EcError::InvalidArgument(format!(
+            "fan mode reads back {other:?} after writing Auto"
+        ))),
+    }
+}
+
+/// Deletes an onboarding draft file (already gone counts as success).
+fn remove_draft_file(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => {
+            info!(path = %path.display(), "removed onboarding draft");
+            Ok(())
+        }
+    }
+}
+
+/// Takes a misbehaving draft out of the registry by renaming
+/// `x.toml` -> `x.toml.reverted` (kept for the bug report); deletes it if
+/// the rename fails. Returns a description of what happened.
+fn quarantine_draft_file(path: &Path) -> io::Result<String> {
+    let mut q = path.as_os_str().to_owned();
+    q.push(".reverted");
+    let q = PathBuf::from(q);
+    let _ = std::fs::remove_file(&q);
+    match std::fs::rename(path, &q) {
+        Ok(()) => {
+            warn!(from = %path.display(), to = %q.display(), "quarantined onboarding draft");
+            Ok(q.display().to_string())
+        }
+        Err(e) => {
+            warn!(path = %path.display(), "cannot quarantine draft ({e}); deleting it");
+            remove_draft_file(path)
+                .map(|()| format!("{} (deleted; rename failed: {e})", path.display()))
+        }
+    }
+}
+
+/// Removes every `boards_dir/drafts/*.toml`, returning the removed paths.
+pub fn remove_onboarding_drafts(boards_dir: &Path) -> Vec<PathBuf> {
+    let mut removed = Vec::new();
+    let Ok(entries) = std::fs::read_dir(boards_dir.join("drafts")) else {
+        return removed;
+    };
+    for p in entries.flatten().map(|e| e.path()) {
+        let is_toml = p
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("toml"));
+        if p.is_file() && is_toml {
+            match remove_draft_file(&p) {
+                Ok(()) => removed.push(p),
+                Err(e) => warn!(path = %p.display(), "cannot remove onboarding draft: {e}"),
+            }
+        }
+    }
+    removed
+}
+
+/// Offline `msi-ec-daemon onboard --revert` (service stopped).
+///
+/// Order matters: the EC is reset *first*, while the draft profile is still
+/// on disk, so [`reset_ec_with_backend`] can match this firmware and restore
+/// (and confirm) EC Auto. The drafts are removed afterwards either way; if
+/// the reset failed, the error is returned so the user knows EC Auto was not
+/// confirmed.
+pub fn offline_onboard_revert_with_backend<B: EcBackend>(
+    backend: B,
+    boards_dir: &Path,
+    state_path: Option<&Path>,
+    controller_cfg: ControllerConfig,
+) -> Result<Vec<PathBuf>, String> {
+    let reset = reset_ec_with_backend(backend, Some(boards_dir), state_path, controller_cfg);
+    let removed = remove_onboarding_drafts(boards_dir);
+    match reset {
+        Ok(()) => Ok(removed),
+        Err(e) => Err(format!(
+            "EC Auto was NOT confirmed: {e} (removed {} stale draft file(s) anyway)",
+            removed.len()
+        )),
+    }
 }
 
 #[cfg(test)]
@@ -2981,6 +3739,17 @@ mod tests {
                 ..
             }) if firmware == "16V5EMS1.107"
         ));
+        match rt.handle_request(Request::GetStatus) {
+            Response::Standby(sb) => {
+                let ob = sb
+                    .onboarding
+                    .expect("standby carries an onboarding summary");
+                assert_eq!(ob.phase, OnboardingPhase::Standby);
+                assert_eq!(ob.probe_id, None);
+                assert_eq!(ob.firmware, "16V5EMS1.107");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
         assert!(matches!(
             rt.handle_request(Request::SetAutoMode),
             Response::Error(e) if e.code == error_codes::STANDBY_MODE
@@ -4839,31 +5608,688 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
         );
         let rt = DaemonRuntime::start(Arc::clone(&mock), Box::new(FixedSensors::default()), opts)
             .unwrap();
-        let probe_id = match rt.handle_request(Request::ProbeHardware) {
-            Response::ProbeReport {
-                probe_id: Some(id), ..
-            } => id,
-            other => panic!("unexpected {other:?}"),
-        };
-        assert!(matches!(
-            rt.handle_request(Request::OnboardStartTrial {
-                probe_id,
-                gpu_fan: false,
-                rpm_formula: RpmFormulaWire::PeriodDivisor,
-                duration_secs: Some(120),
-            }),
-            Response::TrialStarted(_)
-        ));
+        let probe_id = probe_and_verify(&rt);
+        start_trial(&rt, &probe_id);
 
         // Simulate critical CPU temperature -> dead-man's switch reverts to Standby + EC Auto.
         mock.poke(BoardProfile::ms_14c4().cpu_temp_reg, 97);
         {
             let mut st = rt.shared.lock_state();
-            assert!(rt.shared.tick_locked(&mut st).is_err());
+            let err = rt.shared.tick_locked(&mut st).unwrap_err();
+            assert!(matches!(err, EcError::StandbyMode(_)), "{err:?}");
+            assert_eq!(
+                ec_error_response(&err),
+                Response::error(error_codes::STANDBY_MODE, err.to_string())
+            );
         }
+        match rt.handle_request(Request::GetStatus) {
+            Response::Standby(s) => {
+                let why = s.last_trial_revert_reason.unwrap();
+                assert!(why.contains("critical CPU temperature"), "{why}");
+                assert!(why.contains("EC Auto restored"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        let b = BoardProfile::ms_14c4();
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 1.5 onboarding hardening
+    // -----------------------------------------------------------------------
+
+    const NON_ADMIN: PeerIdentity = PeerIdentity {
+        is_elevated_admin: false,
+    };
+    const ADMIN: PeerIdentity = PeerIdentity {
+        is_elevated_admin: true,
+    };
+    const UNKNOWN_FW: &str = "16V5EMS1.107";
+
+    fn onboarding_boards_dir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("msi-oxide-ec-onb15-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Starts a hermetic daemon over `mock` with `boards_dir`, reporting
+    /// SMBIOS board id `board_id`, and an optional config.toml body.
+    fn start_onboarding_rt(
+        tag: &str,
+        mock: &Arc<MockEcBackend>,
+        boards_dir: &Path,
+        config: Option<&str>,
+    ) -> Result<DaemonRuntime<Arc<MockEcBackend>>, DaemonError> {
+        let cfg = temp_config(&format!("onb15-{tag}"));
+        let _ = std::fs::remove_file(&cfg);
+        if let Some(text) = config {
+            std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+            std::fs::write(&cfg, text).unwrap();
+        }
+        let mut opts = RuntimeOptions::hermetic(
+            format!(
+                r"\\.\pipe\msi-oxide-ec-unit-onb15-{tag}-{}",
+                std::process::id()
+            ),
+            cfg,
+            Duration::from_secs(3600),
+        );
+        opts.boards_dir = Some(boards_dir.to_path_buf());
+        if let Some(s) = opts.smbios.as_mut() {
+            s.board_id = "MS-16V5".into();
+        }
+        DaemonRuntime::start(Arc::clone(mock), Box::new(FixedSensors::default()), opts)
+    }
+
+    /// A Standby daemon on an unknown firmware, ready for onboarding.
+    fn standby_rt(
+        tag: &str,
+    ) -> (
+        DaemonRuntime<Arc<MockEcBackend>>,
+        Arc<MockEcBackend>,
+        PathBuf,
+    ) {
+        let mock = Arc::new(seeded_mock_backend());
+        mock.set_firmware(UNKNOWN_FW);
+        let dir = onboarding_boards_dir(tag);
+        let rt = start_onboarding_rt(tag, &mock, &dir, None).unwrap();
         assert!(matches!(
             rt.handle_request(Request::GetStatus),
-            Response::Standby(s) if s.last_trial_revert_reason.is_some()
+            Response::Standby(_)
         ));
+        (rt, mock, dir)
+    }
+
+    fn probe_as(rt: &DaemonRuntime<Arc<MockEcBackend>>, peer: PeerIdentity) -> Option<String> {
+        match rt.handle_request_as(
+            Request::ProbeHardwareEx {
+                include_ec_dump: false,
+            },
+            peer,
+        ) {
+            Response::ProbeReport { probe_id, .. } => probe_id,
+            other => panic!("unexpected probe response: {other:?}"),
+        }
+    }
+
+    fn probe_and_verify(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> String {
+        let id = probe_as(rt, ADMIN).unwrap();
+        match rt.handle_request(Request::OnboardVerify {
+            probe_id: id.clone(),
+            include_ec_dump: false,
+        }) {
+            Response::OnboardVerified(v) => assert!(v.write_checks_ok, "{v:?}"),
+            other => panic!("unexpected verify response: {other:?}"),
+        }
+        id
+    }
+
+    fn start_trial_req(probe_id: &str) -> Request {
+        Request::OnboardStartTrial {
+            probe_id: probe_id.to_owned(),
+            gpu_fan: false,
+            rpm_formula: RpmFormulaWire::PeriodDivisor,
+            duration_secs: Some(120),
+        }
+    }
+
+    fn start_trial(rt: &DaemonRuntime<Arc<MockEcBackend>>, probe_id: &str) {
+        match rt.handle_request(start_trial_req(probe_id)) {
+            Response::TrialStarted(_) => {}
+            other => panic!("unexpected trial response: {other:?}"),
+        }
+    }
+
+    fn commit(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> PathBuf {
+        match rt.handle_request(Request::OnboardCommit) {
+            Response::BoardCommitted { path, .. } => PathBuf::from(path),
+            other => panic!("unexpected commit response: {other:?}"),
+        }
+    }
+
+    /// A draft profile for [`UNKNOWN_FW`] using the MS-14C4 register layout.
+    fn write_draft(boards_dir: &Path) -> PathBuf {
+        let drafts = boards_dir.join("drafts");
+        std::fs::create_dir_all(&drafts).unwrap();
+        let p = drafts.join("draft-ms-16v5.toml");
+        let toml = msi_ec_core::board::MS_14C4_TOML
+            .replace("MS-14C4", "MS-16V5")
+            .replace("\"14C4EMS1.\"", &format!("\"{UNKNOWN_FW}\""));
+        std::fs::write(&p, toml).unwrap();
+        p
+    }
+
+    fn onboarding_of(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> Option<OnboardingSummary> {
+        match rt.handle_request(Request::GetStatus) {
+            Response::Standby(sb) => sb.onboarding,
+            Response::Status(s) => s.onboarding,
+            other => panic!("unexpected status response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn onboarding_summary_tracks_phases() {
+        let (rt, _mock, dir) = standby_rt("phases");
+        let phase = |rt: &DaemonRuntime<Arc<MockEcBackend>>| onboarding_of(rt).map(|o| o.phase);
+        assert_eq!(phase(&rt), Some(OnboardingPhase::Standby));
+
+        let id = probe_as(&rt, ADMIN).unwrap();
+        let ob = onboarding_of(&rt).unwrap();
+        assert_eq!(ob.phase, OnboardingPhase::Probed);
+        assert_eq!(ob.probe_id.as_deref(), Some(id.as_str()));
+        assert_eq!(ob.write_checks_ok, None);
+
+        let id = probe_and_verify(&rt);
+        let ob = onboarding_of(&rt).unwrap();
+        assert_eq!(ob.phase, OnboardingPhase::Verified);
+        assert_eq!(ob.probe_id.as_deref(), Some(id.as_str()));
+        assert_eq!(ob.write_checks_ok, Some(true));
+        assert!(ob.cpu_raw_before.is_some());
+
+        start_trial(&rt, &id);
+        let ob = onboarding_of(&rt).unwrap();
+        assert_eq!(ob.phase, OnboardingPhase::Trial);
+        assert!(ob.fan_count >= 1);
+
+        let path = commit(&rt);
+        let ob = onboarding_of(&rt).unwrap();
+        assert_eq!(ob.phase, OnboardingPhase::DraftActive);
+        assert_eq!(ob.draft_path, Some(path.display().to_string()));
+
+        assert!(matches!(
+            rt.handle_request(Request::OnboardRevert),
+            Response::BoardReverted { .. }
+        ));
+        let ob = onboarding_of(&rt).unwrap();
+        assert_ne!(ob.phase, OnboardingPhase::DraftActive);
+        assert!(ob
+            .last_revert_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("reverted by user")));
+        let journal = rt.shared.lock_state().onboarding_journal.clone();
+        assert!(journal.events.iter().any(|e| e.contains("trial committed")));
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trial_without_verify_is_rejected() {
+        let (rt, mock, dir) = standby_rt("noverify");
+        let id = probe_as(&rt, ADMIN).unwrap();
+        // Unverified probe.
+        assert_eq!(
+            error_code(rt.handle_request(start_trial_req(&id))),
+            error_codes::PRECONDITION_FAILED
+        );
+        assert!(rt.shared.lock_state().controller.is_none());
+        // Wrong probe id.
+        assert_eq!(
+            error_code(rt.handle_request(start_trial_req("probe-999"))),
+            error_codes::INVALID_ARGUMENT
+        );
+
+        // Verified but expired probe.
+        let id = probe_and_verify(&rt);
+        if let Some(old) = Instant::now().checked_sub(PROBE_TTL + Duration::from_secs(1)) {
+            rt.shared
+                .lock_state()
+                .cached_probe
+                .as_mut()
+                .unwrap()
+                .created_at = old;
+            assert_eq!(
+                error_code(rt.handle_request(start_trial_req(&id))),
+                error_codes::PRECONDITION_FAILED
+            );
+        }
+
+        // Verified, but the Shift register is not an MSI default value:
+        // unknown register layout, so no trial.
+        mock.poke(msi_ec_core::probe::SHIFT_REG, 0x55);
+        let id = probe_and_verify(&rt);
+        assert!(
+            !rt.shared
+                .lock_state()
+                .cached_probe
+                .as_ref()
+                .unwrap()
+                .layout_defaults_ok
+        );
+        assert_eq!(
+            error_code(rt.handle_request(start_trial_req(&id))),
+            error_codes::PRECONDITION_FAILED
+        );
+
+        // Restored layout + fresh verified probe: accepted.
+        mock.poke(msi_ec_core::probe::SHIFT_REG, 0xC0);
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        // A second trial while one is running is refused.
+        assert_eq!(
+            error_code(rt.handle_request(start_trial_req(&id))),
+            error_codes::PRECONDITION_FAILED
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_while_active_is_rejected() {
+        // Active embedded board.
+        let rt = start("verify-active", seeded_mock_backend());
+        let id = probe_as(&rt, ADMIN).unwrap();
+        let writes = rt.controller().backend().write_log().len();
+        assert_eq!(
+            error_code(rt.handle_request(Request::OnboardVerify {
+                probe_id: id,
+                include_ec_dump: false,
+            })),
+            error_codes::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            rt.controller().backend().write_log().len(),
+            writes,
+            "a rejected verify must not write the EC"
+        );
+
+        // Trial Mode is just as off-limits.
+        let (rt, _mock, dir) = standby_rt("verify-trial");
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        assert_eq!(
+            error_code(rt.handle_request(Request::OnboardVerify {
+                probe_id: id,
+                include_ec_dump: false,
+            })),
+            error_codes::PRECONDITION_FAILED
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_rechecks_live_firmware() {
+        let (rt, mock, dir) = standby_rt("verify-fw");
+        let id = probe_as(&rt, ADMIN).unwrap();
+        mock.set_firmware("16V5EMS1.108");
+        assert_eq!(
+            error_code(rt.handle_request(Request::OnboardVerify {
+                probe_id: id,
+                include_ec_dump: false,
+            })),
+            error_codes::PRECONDITION_FAILED
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revert_after_simulated_restart_deletes_draft() {
+        let mock = Arc::new(seeded_mock_backend());
+        mock.set_firmware(UNKNOWN_FW);
+        let dir = onboarding_boards_dir("restart");
+        let rt = start_onboarding_rt("restart-a", &mock, &dir, None).unwrap();
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        let draft = commit(&rt);
+        assert!(draft.exists());
+        drop(rt); // "reboot"
+
+        let rt = start_onboarding_rt("restart-b", &mock, &dir, None).unwrap();
+        {
+            let st = rt.shared.lock_state();
+            assert!(st.controller.is_some(), "draft board loads after restart");
+            assert!(st.active_is_draft);
+            assert_eq!(st.committed_draft_path.as_deref(), Some(draft.as_path()));
+        }
+        match rt.handle_request(Request::OnboardRevert) {
+            Response::BoardReverted { note } => {
+                assert!(note.contains("EC Auto restored"), "{note}");
+                assert!(note.contains("removed draft"), "{note}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            !draft.exists(),
+            "revert must delete the draft after a restart"
+        );
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Standby(_)
+        ));
+        let b = BoardProfile::ms_14c4();
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Counts EC writes made while the draft file is already gone.
+    struct DraftWatchingBackend {
+        inner: Arc<MockEcBackend>,
+        draft: PathBuf,
+        writes: Arc<std::sync::atomic::AtomicUsize>,
+        writes_without_draft: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl EcBackend for DraftWatchingBackend {
+        fn read_firmware_version(&self) -> msi_ec_core::Result<String> {
+            self.inner.read_firmware_version()
+        }
+        fn read_byte(&self, reg: u8) -> msi_ec_core::Result<u8> {
+            self.inner.read_byte(reg)
+        }
+        fn write_byte(&self, reg: u8, val: u8) -> msi_ec_core::Result<()> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            if !self.draft.exists() {
+                self.writes_without_draft.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.write_byte(reg, val)
+        }
+    }
+
+    #[test]
+    fn offline_revert_resets_ec_before_deleting_draft() {
+        let b = BoardProfile::ms_14c4();
+        let dir = onboarding_boards_dir("offline");
+        let draft = write_draft(&dir);
+        let mock = Arc::new(seeded_mock_backend());
+        mock.set_firmware(UNKNOWN_FW);
+        mock.poke(b.fan_mode_reg, b.fan_modes.advanced);
+        mock.poke(b.cooler_boost_reg, b.cooler_boost_mask);
+        let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let orphan = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = DraftWatchingBackend {
+            inner: Arc::clone(&mock),
+            draft: draft.clone(),
+            writes: Arc::clone(&writes),
+            writes_without_draft: Arc::clone(&orphan),
+        };
+        let removed =
+            offline_onboard_revert_with_backend(backend, &dir, None, ControllerConfig::IMMEDIATE)
+                .unwrap();
+        assert_eq!(removed, vec![draft.clone()]);
+        assert!(!draft.exists());
+        assert!(writes.load(Ordering::SeqCst) > 0, "EC was reset");
+        assert_eq!(
+            orphan.load(Ordering::SeqCst),
+            0,
+            "every EC write happened while the draft was still on disk"
+        );
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+        assert_eq!(mock.peek(b.cooler_boost_reg) & b.cooler_boost_mask, 0);
+
+        // A failed reset still removes stale drafts but reports the error.
+        let stale = write_draft(&dir);
+        let other = Arc::new(seeded_mock_backend());
+        other.set_firmware("XXXXEMS1.000");
+        let err = offline_onboard_revert_with_backend(
+            Arc::clone(&other),
+            &dir,
+            None,
+            ControllerConfig::IMMEDIATE,
+        )
+        .unwrap_err();
+        assert!(err.contains("NOT confirmed"), "{err}");
+        assert!(!stale.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failing_draft_at_startup_falls_back_to_standby() {
+        let b = BoardProfile::ms_14c4();
+
+        // 1) config.toml fails validation for the draft board.
+        let dir = onboarding_boards_dir("draft-badcfg");
+        let draft = write_draft(&dir);
+        let mock = Arc::new(seeded_mock_backend());
+        mock.set_firmware(UNKNOWN_FW);
+        mock.poke(b.fan_mode_reg, b.fan_modes.advanced);
+        let rt = start_onboarding_rt("draft-badcfg", &mock, &dir, Some("slew_up_per_min = 0.0\n"))
+            .expect("a failing draft must not fail startup");
+        match rt.handle_request(Request::GetStatus) {
+            Response::Standby(s) => {
+                let why = s.last_trial_revert_reason.unwrap();
+                assert!(why.contains("failed at startup"), "{why}");
+                assert!(why.contains("EC Auto restored"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+        // Revert from Standby removes the broken draft.
+        assert!(matches!(
+            rt.handle_request(Request::OnboardRevert),
+            Response::BoardReverted { note } if note.contains("removed draft")
+        ));
+        assert!(!draft.exists());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2) the initial safe-curve write fails read-back verification.
+        let dir = onboarding_boards_dir("draft-badcurve");
+        write_draft(&dir);
+        let mock = Arc::new(seeded_mock_backend());
+        mock.set_firmware(UNKNOWN_FW);
+        mock.set_sticky_bits(b.up_threshold_regs[0], 0xFF, 0x00);
+        let rt = start_onboarding_rt("draft-badcurve", &mock, &dir, None)
+            .expect("a failing draft must not fail startup");
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Standby(s)
+                if s.last_trial_revert_reason.as_deref().is_some_and(|w| w.contains("failed at startup"))
+        ));
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A non-draft board with a broken config still fails startup.
+        let p = temp_config("draft-embedded-badcfg");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "slew_up_per_min = 0.0\n").unwrap();
+        let opts = RuntimeOptions::hermetic(
+            format!(r"\\.\pipe\msi-oxide-ec-unit-embbad-{}", std::process::id()),
+            p,
+            Duration::from_secs(3600),
+        );
+        assert!(matches!(
+            DaemonRuntime::start(
+                seeded_mock_backend(),
+                Box::new(FixedSensors::default()),
+                opts
+            ),
+            Err(DaemonError::Config { .. })
+        ));
+    }
+
+    #[test]
+    fn draft_probation_watchdog_quarantines_after_commit() {
+        let b = BoardProfile::ms_14c4();
+        let (rt, mock, dir) = standby_rt("probation");
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        let draft = commit(&rt);
+        assert!(rt.shared.lock_state().active_is_draft);
+
+        // Fan stalled while hot: strikes 1 and 2 are tolerated, 3 reverts.
+        mock.poke(b.cpu_temp_reg, 82);
+        mock.poke(b.fan_rpm_high_reg, 0);
+        mock.poke(b.fan_rpm_low_reg, 0);
+        for _ in 0..2 {
+            let mut st = rt.shared.lock_state();
+            let _ = rt.shared.tick_locked(&mut st);
+            assert!(st.controller.is_some());
+        }
+        {
+            let mut st = rt.shared.lock_state();
+            let err = rt.shared.tick_locked(&mut st).unwrap_err();
+            assert!(matches!(err, EcError::StandbyMode(_)), "{err:?}");
+        }
+        match rt.handle_request(Request::GetStatus) {
+            Response::Standby(s) => {
+                let why = s.last_trial_revert_reason.unwrap();
+                assert!(why.contains("draft board auto-reverted"), "{why}");
+                assert!(why.contains("quarantined"), "{why}");
+                assert!(why.contains("EC Auto restored"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!draft.exists());
+        let mut q = draft.clone().into_os_string();
+        q.push(".reverted");
+        assert!(PathBuf::from(q).exists(), "draft kept as *.toml.reverted");
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+        // The quarantined file is not loaded as a board any more.
+        assert!(BoardRegistry::load(Some(&dir))
+            .find_for_firmware(UNKNOWN_FW)
+            .is_none());
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_rejects_expired_trial_and_reverts() {
+        let b = BoardProfile::ms_14c4();
+        let (rt, mock, dir) = standby_rt("expired-commit");
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        rt.shared.lock_state().trial.as_mut().unwrap().deadline = Instant::now();
+        assert_eq!(
+            error_code(rt.handle_request(Request::OnboardCommit)),
+            error_codes::PRECONDITION_FAILED
+        );
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Standby(_)
+        ));
+        let drafts = std::fs::read_dir(dir.join("drafts"))
+            .map(|d| d.count())
+            .unwrap_or(0);
+        assert_eq!(drafts, 0, "expired trial must not write a draft");
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn committed_draft_tolerates_brief_critical_spikes() {
+        let b = BoardProfile::ms_14c4();
+        let (rt, mock, dir) = standby_rt("crit-spike");
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        let draft = commit(&rt);
+        // Fan spinning, so only the critical-temperature counter is in play.
+        mock.poke(b.fan_rpm_high_reg, 0x02);
+        mock.poke(b.fan_rpm_low_reg, 0x00);
+        let tick = || {
+            let mut st = rt.shared.lock_state();
+            let r = rt.shared.tick_locked(&mut st);
+            (r, st.controller.is_some())
+        };
+
+        // Two critical ticks, then a cool one resets the streak.
+        mock.poke(b.cpu_temp_reg, 97);
+        for _ in 0..2 {
+            assert!(tick().1, "draft must survive a brief critical spike");
+        }
+        mock.poke(b.cpu_temp_reg, 60);
+        assert!(tick().1);
+
+        // Two more critical ticks are tolerated; the third reverts.
+        mock.poke(b.cpu_temp_reg, 97);
+        for _ in 0..2 {
+            assert!(tick().1, "streak must restart after a cool tick");
+        }
+        let (r, alive) = tick();
+        assert!(!alive);
+        assert!(
+            matches!(r, Err(EcError::StandbyMode(_))),
+            "{:?}",
+            r.as_ref().err()
+        );
+        match rt.handle_request(Request::GetStatus) {
+            Response::Standby(s) => {
+                let why = s.last_trial_revert_reason.unwrap();
+                assert!(why.contains("critical CPU temperature"), "{why}");
+                assert!(why.contains("consecutive ticks"), "{why}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!draft.exists(), "draft quarantined");
+        assert_eq!(mock.peek(b.fan_mode_reg), b.fan_modes.auto);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_admin_ec_dump_probe_is_rejected() {
+        let (rt, _mock, dir) = standby_rt("dump-admin");
+        assert_eq!(
+            error_code(rt.handle_request_as(
+                Request::ProbeHardwareEx {
+                    include_ec_dump: true,
+                },
+                NON_ADMIN
+            )),
+            error_codes::ADMIN_REQUIRED
+        );
+        // The plain read-only probe stays open to everyone.
+        assert!(probe_as(&rt, NON_ADMIN).is_some());
+
+        // An unprivileged probe never replaces a verified admin probe.
+        let admin_id = probe_and_verify(&rt);
+        assert_eq!(probe_as(&rt, NON_ADMIN), None);
+        assert_eq!(
+            rt.shared
+                .lock_state()
+                .cached_probe
+                .as_ref()
+                .unwrap()
+                .probe_id,
+            admin_id
+        );
+        start_trial(&rt, &admin_id);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_onboarding_requests_are_refused_while_busy() {
+        let (rt, _mock, dir) = standby_rt("busy");
+        rt.shared.onboarding_busy.store(true, Ordering::SeqCst);
+        assert_eq!(
+            error_code(rt.handle_request(Request::ProbeHardware)),
+            error_codes::PRECONDITION_FAILED
+        );
+        rt.shared.onboarding_busy.store(false, Ordering::SeqCst);
+        // The RAII guard clears the flag after each request.
+        let id = probe_and_verify(&rt);
+        assert!(!rt.shared.onboarding_busy.load(Ordering::SeqCst));
+        // Status stays responsive (the state lock is not held by probes).
+        assert!(matches!(
+            rt.handle_request(Request::GetStatus),
+            Response::Standby(_)
+        ));
+        start_trial(&rt, &id);
+        assert!(!rt.shared.onboarding_busy.load(Ordering::SeqCst));
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trial_duration_is_clamped_to_30_300() {
+        let (rt, _mock, dir) = standby_rt("clamp");
+        let id = probe_and_verify(&rt);
+        match rt.handle_request(Request::OnboardStartTrial {
+            probe_id: id,
+            gpu_fan: false,
+            rpm_formula: RpmFormulaWire::PeriodDivisor,
+            duration_secs: Some(10_000),
+        }) {
+            Response::TrialStarted(t) => assert_eq!(t.remaining_secs, 300),
+            other => panic!("{other:?}"),
+        }
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

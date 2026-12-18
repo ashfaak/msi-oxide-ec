@@ -8,7 +8,12 @@ pub enum TrayVisualState {
     Uncapped,
     CoolerBoost,
     Auto,
+    /// Daemon in read-only Standby Mode (unsupported board, onboarding pending).
+    Standby,
 }
+
+/// Standby amber (#F59E0B).
+pub const STANDBY_AMBER: [u8; 3] = [245, 158, 11];
 
 fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     let t = t.clamp(0.0, 1.0);
@@ -19,9 +24,18 @@ fn lerp_rgb(a: [u8; 3], b: [u8; 3], t: f32) -> [u8; 3] {
     ]
 }
 
+/// Tray icon edge length (pixels).
+pub const TRAY_ICON_SIZE: u32 = 32;
+
 /// Generates a 32x32 RGBA radial-gauge tray icon with high contrast on light or dark taskbars.
 pub fn build_tray_icon(state: TrayVisualState) -> Result<tray_icon::Icon, String> {
-    const SIZE: u32 = 32;
+    tray_icon::Icon::from_rgba(tray_icon_rgba(state), TRAY_ICON_SIZE, TRAY_ICON_SIZE)
+        .map_err(|e| format!("icon build failed: {e}"))
+}
+
+/// Raw 32x32 RGBA pixels of the tray icon for `state`.
+pub fn tray_icon_rgba(state: TrayVisualState) -> Vec<u8> {
+    const SIZE: u32 = TRAY_ICON_SIZE;
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
 
     let center = (SIZE as f32 - 1.0) / 2.0;
@@ -91,13 +105,22 @@ pub fn build_tray_icon(state: TrayVisualState) -> Result<tray_icon::Icon, String
                         [24, 28, 36]
                     }
                 }
+                TrayVisualState::Standby => {
+                    // Full amber ring with an amber "standby" dot: no gauge
+                    // sweep, so it never reads as a noise budget.
+                    if dist <= 3.8 || (7.5..=12.0).contains(&dist) {
+                        STANDBY_AMBER
+                    } else {
+                        [24, 28, 36]
+                    }
+                }
             };
 
             rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], alpha]);
         }
     }
 
-    tray_icon::Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| format!("icon build failed: {e}"))
+    rgba
 }
 
 /// Generates a 64x64 RGBA window/app icon (rounded dark-slate tile with teal-to-oxide arc).
@@ -168,8 +191,30 @@ mod tests {
             TrayVisualState::Uncapped,
             TrayVisualState::CoolerBoost,
             TrayVisualState::Auto,
+            TrayVisualState::Standby,
         ] {
             assert!(build_tray_icon(state).is_ok());
+            assert_eq!(
+                tray_icon_rgba(state).len(),
+                (TRAY_ICON_SIZE * TRAY_ICON_SIZE * 4) as usize
+            );
+        }
+    }
+
+    #[test]
+    fn standby_icon_is_distinct_amber() {
+        let standby = tray_icon_rgba(TrayVisualState::Standby);
+        assert!(build_tray_icon(TrayVisualState::Standby).is_ok());
+        // Centre pixel (15, 15) is the amber standby dot.
+        let i = ((15 * TRAY_ICON_SIZE + 15) * 4) as usize;
+        assert_eq!(&standby[i..i + 3], &STANDBY_AMBER);
+        assert_eq!(standby[i + 3], 255);
+        for other in [
+            TrayVisualState::Disconnected,
+            TrayVisualState::Uncapped,
+            TrayVisualState::Auto,
+        ] {
+            assert_ne!(standby, tray_icon_rgba(other), "{other:?}");
         }
     }
 

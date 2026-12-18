@@ -29,9 +29,9 @@ pub mod wmi_backend;
 pub use auto_mode::{AutoModeEngine, PolicyDecision, SystemSignals};
 pub use backend::{EcBackend, MockEcBackend};
 pub use board::{
-    BitfieldFeatureConfig, BoardProfile, BoardRegistry, ChargeLimitConfig, DownThresholdMode,
-    FanModeValues, FnSwapConfig, KeyboardBacklightConfig, RpmFormula, SecondaryFanConfig,
-    ShiftModeValues,
+    BitfieldFeatureConfig, BoardMatch, BoardProfile, BoardRegistry, ChargeLimitConfig,
+    DownThresholdMode, FanModeValues, FnSwapConfig, KeyboardBacklightConfig, RpmFormula,
+    SecondaryFanConfig, ShiftModeValues,
 };
 pub use config::{blend_curves, DaemonConfig, TopUpSchedule, Weekday};
 pub use controller::{
@@ -42,7 +42,7 @@ pub use error::{EcError, Result};
 pub use probe::{
     dump_ec_ram, run_probe_readonly, run_probe_with_write_check, run_probe_with_write_check_timed,
     run_rpm_formula_pulse, EcDump, EcReadError, FanBankProbe, ProbeEvent, ProbeReport,
-    RpmPulseResult, SmbiosInfo, WriteCheck,
+    RpmPulseResult, SmbiosInfo, WriteCheck, RPM_PULSE_DURATION,
 };
 pub use tune::{build_sweep_curve, compute_calibration, CalibrationResult, RpmSample};
 #[cfg(windows)]

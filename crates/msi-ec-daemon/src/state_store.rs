@@ -249,6 +249,87 @@ pub fn remove(path: &Path) {
     }
 }
 
+/// File name of the onboarding journal, stored next to `state.json`.
+pub const ONBOARDING_FILE_NAME: &str = "onboarding.json";
+/// Maximum number of journal events kept in `onboarding.json`.
+pub const ONBOARDING_MAX_EVENTS: usize = 50;
+
+/// Contents of `onboarding.json`: survives restarts so UIs can explain why a
+/// trial or draft board was reverted.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedOnboardingState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_revert_reason: Option<String>,
+    /// Most recent onboarding events (oldest first), capped at
+    /// [`ONBOARDING_MAX_EVENTS`].
+    #[serde(default)]
+    pub events: Vec<String>,
+}
+
+impl PersistedOnboardingState {
+    /// Appends `event` (prefixed with the Unix timestamp), dropping the
+    /// oldest entries beyond [`ONBOARDING_MAX_EVENTS`].
+    pub fn push_event(&mut self, event: impl AsRef<str>) {
+        self.events
+            .push(format!("{} {}", now_unix_secs(), event.as_ref()));
+        self.cap_events();
+    }
+
+    fn cap_events(&mut self) {
+        if self.events.len() > ONBOARDING_MAX_EVENTS {
+            let excess = self.events.len() - ONBOARDING_MAX_EVENTS;
+            self.events.drain(..excess);
+        }
+    }
+}
+
+/// `onboarding.json` path in the same directory as `state_path`.
+pub fn onboarding_path_for(state_path: &Path) -> PathBuf {
+    match state_path.parent() {
+        Some(dir) => dir.join(ONBOARDING_FILE_NAME),
+        None => PathBuf::from(ONBOARDING_FILE_NAME),
+    }
+}
+
+/// Atomically writes `state` to `path` (event list capped). With `lock_acl`,
+/// the parent directory is restricted to `SYSTEM` + `Administrators`.
+pub fn save_onboarding(
+    path: &Path,
+    state: &PersistedOnboardingState,
+    lock_acl: bool,
+) -> Result<(), String> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+        if lock_acl {
+            lock_dir_acl(dir);
+        }
+    }
+    let mut capped = state.clone();
+    capped.cap_events();
+    let json = serde_json::to_vec_pretty(&capped)
+        .map_err(|e| format!("cannot serialize onboarding state: {e}"))?;
+    let tmp = tmp_path(path);
+    write_synced(&tmp, &json)
+        .and_then(|()| replace_file(&tmp, path))
+        .map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("cannot write {}: {e}", path.display())
+        })
+}
+
+/// Reads `onboarding.json`. A missing file is `Ok(None)`.
+pub fn load_onboarding(path: &Path) -> Result<Option<PersistedOnboardingState>, String> {
+    let bytes = match fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let mut state: PersistedOnboardingState = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("cannot parse {}: {e}", path.display()))?;
+    state.cap_events();
+    Ok(Some(state))
+}
+
 fn tmp_path(path: &Path) -> PathBuf {
     let mut s = OsString::from(path.as_os_str());
     s.push(".tmp");
@@ -602,6 +683,35 @@ mod tests {
                 "top_up": {"target_pct": 100, "revert_pct": 60, "started_at_unix": 1_700_000_000u64}
             })
         );
+    }
+
+    #[test]
+    fn onboarding_state_roundtrip_and_cap() {
+        let p = temp_state("onboarding");
+        let op = onboarding_path_for(&p);
+        assert_eq!(op.parent(), p.parent());
+        assert!(op.ends_with(ONBOARDING_FILE_NAME));
+        assert_eq!(load_onboarding(&op).unwrap(), None);
+
+        let mut s = PersistedOnboardingState {
+            last_revert_reason: Some("trial expired".into()),
+            events: Vec::new(),
+        };
+        for i in 0..(ONBOARDING_MAX_EVENTS + 7) {
+            s.push_event(format!("event {i}"));
+        }
+        assert_eq!(s.events.len(), ONBOARDING_MAX_EVENTS);
+        assert!(s.events[0].ends_with("event 7"));
+        save_onboarding(&op, &s, false).unwrap();
+        assert_eq!(load_onboarding(&op).unwrap(), Some(s));
+
+        // Old / minimal files parse.
+        fs::write(&op, "{}").unwrap();
+        assert_eq!(
+            load_onboarding(&op).unwrap(),
+            Some(PersistedOnboardingState::default())
+        );
+        remove(&op);
     }
 
     #[test]

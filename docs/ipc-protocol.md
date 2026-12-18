@@ -156,6 +156,25 @@ wakes an Optimus dGPU. `gpu_fan_rpm` uses the bank's `rpm_formula`
 
 Includes optional `"trial": { ...OnboardingTrialStatus }` when an uncommitted onboarding trial is active.
 
+Both `StatusSnapshot` and `StandbyStatus` carry an optional (additive, still
+wire protocol v3) `"onboarding": { ...OnboardingSummary }` so UIs can resume
+the guided onboarding on the exact step. On `StatusSnapshot` it is present
+only while a Trial Mode or committed draft board is active; on
+`StandbyStatus` it reflects the cached probe.
+
+| `OnboardingSummary` field | Type | Notes |
+|---|---|---|
+| `phase` | `"standby"` \| `"probed"` \| `"verified"` \| `"trial"` \| `"draft_active"` | |
+| `probe_id` | `string?` | cached probe (omitted when none / expired) |
+| `firmware`, `board_id` | `string` | |
+| `fan_count` | `u8` | `0` when unknown |
+| `write_checks_ok` | `bool?` | set once `onboard_verify` ran |
+| `detected_rpm_formula` | `RpmFormulaWire?` | from the Cooler Boost pulse |
+| `ambiguous_rpm` | `bool` | |
+| `cpu_raw_before`, `cpu_raw_during` | `u16?` | raw CPU tach before / during the pulse |
+| `last_revert_reason` | `string?` | persisted in `state\onboarding.json` across restarts |
+| `draft_path` | `string?` | committed draft board file |
+
 ```json
 {
   "telemetry": { "...": "TelemetrySnapshot" },

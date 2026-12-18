@@ -72,6 +72,10 @@ const DEFAULT_SHIFT: [u8; 4] = [0xC2, 0xC1, 0xC0, 0xC4];
 const DEFAULT_FAN_MODES: [u8; 4] = [0x0D, 0x1D, 0x4D, 0x8D];
 /// Minimum gap between probe writes on real hardware.
 const WRITE_SETTLE: Duration = Duration::from_millis(15);
+/// How long the Cooler Boost RPM-formula pulse holds on real hardware before
+/// sampling the tachometers (fans need several seconds to spin up). Tests
+/// pass `Duration::ZERO` to [`run_rpm_formula_pulse`] instead.
+pub const RPM_PULSE_DURATION: Duration = Duration::from_millis(4000);
 
 /// Board identity from SMBIOS (`Win32_BaseBoard` / `Win32_ComputerSystem`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -515,29 +519,33 @@ pub fn run_rpm_formula_pulse<B: EcBackend + ?Sized>(
         Vec::new()
     };
 
-    // Restore explicitly and verify read-back before dropping guard.
-    guard.saved.clear();
-    if let Err(e) = guard.backend.write_byte(COOLER_BOOST_REG, orig_cb) {
+    // Restore explicitly and disarm the guard only once the read-back
+    // confirms the original byte; otherwise its `Drop` retries the restore.
+    let restore_failure = match guard.backend.write_byte(COOLER_BOOST_REG, orig_cb) {
+        Err(e) => Some((e.to_string(), None)),
+        Ok(()) => match guard.backend.read_byte(COOLER_BOOST_REG) {
+            Ok(rb) if rb == orig_cb => {
+                guard.saved.clear();
+                None
+            }
+            Ok(rb) => Some((
+                format!("readback 0x{rb:02X} != original 0x{orig_cb:02X}"),
+                Some(rb),
+            )),
+            Err(e) => Some((format!("restore read-back failed: {e}"), None)),
+        },
+    };
+    if let Some((detail, readback)) = restore_failure {
         events.push(ProbeEvent {
             step: "rpm_pulse".into(),
             operation: "restore_cooler_boost".into(),
             register: Some(COOLER_BOOST_REG),
-            detail: e.to_string(),
+            detail: format!("{detail}; restore guard retries on drop"),
             reverted: Some(false),
-            readback: None,
+            readback,
         });
-    } else if let Ok(rb) = guard.backend.read_byte(COOLER_BOOST_REG) {
-        if rb != orig_cb {
-            events.push(ProbeEvent {
-                step: "rpm_pulse".into(),
-                operation: "restore_cooler_boost".into(),
-                register: Some(COOLER_BOOST_REG),
-                detail: format!("readback 0x{rb:02X} != original 0x{orig_cb:02X}"),
-                reverted: Some(false),
-                readback: Some(rb),
-            });
-        }
     }
+    drop(guard);
 
     let (detected_formula, ambiguous) = classify_rpm_pulse(cpu_raw_before, cpu_raw_during);
     if ambiguous {
@@ -1290,6 +1298,14 @@ impl ProbeReport {
         m
     }
 
+    /// Whether the probed Shift (`0xD2`) and fan mode (`0xD4`) registers hold
+    /// recognised MSI-default values, i.e. the board plausibly uses the
+    /// standard register layout [`Self::build_conservative_profile`] assumes.
+    pub fn layout_defaults_ok(&self) -> bool {
+        DEFAULT_SHIFT.contains(&self.controls.shift)
+            && DEFAULT_FAN_MODES.contains(&self.controls.fan_mode)
+    }
+
     /// Builds a conservative, exact-firmware-pinned [`BoardProfile`] for Trial Mode
     /// and `boards/drafts/`. Optional features (`charge_limit`, `keyboard_backlight`,
     /// `fn_swap`) are left `None` and 2-fan GPU banks use telemetry-only (shared curve).
@@ -1318,6 +1334,10 @@ impl ProbeReport {
             fan_rpm_high_reg: CPU_BANK.rpm_high,
             fan_rpm_low_reg: CPU_BANK.rpm_low,
             rpm_formula,
+            // LinearFactor computes `raw * multiplier`; `classify_rpm_pulse`
+            // only picks LinearFactor when the raw tach value already reads
+            // as RPM (1500..=7000 or rising with fan speed), so 1 is the
+            // matching multiplier.
             rpm_multiplier: match rpm_formula {
                 RpmFormula::PeriodDivisor => DEFAULT_RPM_MULTIPLIER,
                 RpmFormula::LinearFactor => 1,
@@ -1790,5 +1810,82 @@ mod tests {
         assert_eq!(res_l.detected_formula, Some(RpmFormula::LinearFactor));
         assert!(!res_l.ambiguous);
         assert_eq!(l.inner.peek(COOLER_BOOST_REG) & 0x80, 0);
+
+        // The LinearFactor profile decodes the detected raw value as RPM.
+        let r = run_probe_readonly(&l, smbios("MS-14C4", "Prestige 14Evo A11M")).unwrap();
+        let prof = r
+            .build_conservative_profile(false, RpmFormula::LinearFactor)
+            .unwrap();
+        assert_eq!(
+            prof.rpm_formula
+                .compute(prof.rpm_multiplier, res_l.cpu_raw_during),
+            5500
+        );
+    }
+
+    #[test]
+    fn rpm_pulse_guard_stays_armed_until_restore_is_confirmed() {
+        /// Fails the first Cooler Boost restore write (the 2nd CB write).
+        use std::sync::atomic::{AtomicU8, Ordering};
+        struct FlakyRestore {
+            inner: MockEcBackend,
+            cb_writes: AtomicU8,
+        }
+        impl EcBackend for FlakyRestore {
+            fn read_firmware_version(&self) -> Result<String> {
+                self.inner.read_firmware_version()
+            }
+            fn read_byte(&self, reg: u8) -> Result<u8> {
+                self.inner.read_byte(reg)
+            }
+            fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
+                if reg == COOLER_BOOST_REG {
+                    let n = self.cb_writes.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 2 {
+                        return Err(EcError::Backend("injected restore failure".into()));
+                    }
+                }
+                self.inner.write_byte(reg, val)
+            }
+        }
+        let b = FlakyRestore {
+            inner: ms_14c4_mock(),
+            cb_writes: AtomicU8::new(0),
+        };
+        let orig = b.inner.peek(COOLER_BOOST_REG);
+        let res = run_rpm_formula_pulse(&b, None, Duration::ZERO);
+        // The failed explicit restore left the guard armed; its drop retried.
+        assert_eq!(b.cb_writes.load(Ordering::SeqCst), 3);
+        assert_eq!(b.inner.peek(COOLER_BOOST_REG), orig);
+        assert!(res
+            .events
+            .iter()
+            .any(|e| e.operation == "restore_cooler_boost" && e.reverted == Some(false)));
+
+        // A confirmed restore disarms the guard: exactly two CB writes.
+        let ok = FlakyRestore {
+            inner: ms_14c4_mock(),
+            cb_writes: AtomicU8::new(10),
+        };
+        let res = run_rpm_formula_pulse(&ok, None, Duration::ZERO);
+        assert_eq!(ok.cb_writes.load(Ordering::SeqCst), 12);
+        assert!(!res
+            .events
+            .iter()
+            .any(|e| e.operation == "restore_cooler_boost"));
+    }
+
+    #[test]
+    fn layout_defaults_ok_requires_msi_default_shift_and_fan_mode() {
+        let m = ms_14c4_mock();
+        let r = run_probe_readonly(&m, smbios("MS-14C4", "x")).unwrap();
+        assert!(r.layout_defaults_ok());
+        m.poke(SHIFT_REG, 0x55);
+        let r = run_probe_readonly(&m, smbios("MS-14C4", "x")).unwrap();
+        assert!(!r.layout_defaults_ok());
+        m.poke(SHIFT_REG, DEFAULT_SHIFT[2]);
+        m.poke(FAN_MODE_REG, 0x00);
+        let r = run_probe_readonly(&m, smbios("MS-14C4", "x")).unwrap();
+        assert!(!r.layout_defaults_ok());
     }
 }

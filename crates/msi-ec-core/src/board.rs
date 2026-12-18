@@ -591,6 +591,8 @@ impl BoardProfile {
 #[derive(Debug, Clone, Default)]
 pub struct BoardRegistry {
     profiles: Vec<BoardProfile>,
+    /// File each entry of `profiles` was loaded from (`None` = embedded).
+    sources: Vec<Option<PathBuf>>,
     /// Files that failed to load: `(path, error)`. Never fatal.
     errors: Vec<(PathBuf, String)>,
     /// Number of leading entries in `profiles` that came from explicit `boards/*.toml` files.
@@ -599,18 +601,33 @@ pub struct BoardRegistry {
     drafts_start: usize,
 }
 
+/// A registry lookup result: the matched profile plus where it came from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoardMatch {
+    pub profile: BoardProfile,
+    /// Loaded from `boards/drafts/` (an onboarding draft).
+    pub is_draft: bool,
+    /// File the profile was loaded from; `None` for embedded profiles.
+    pub source_path: Option<PathBuf>,
+}
+
 impl BoardRegistry {
     /// Just the profiles compiled into the binary.
     pub fn builtin() -> Self {
         Self {
             profiles: vec![BoardProfile::ms_14c4()],
+            sources: vec![None],
             errors: Vec::new(),
             external: 0,
             drafts_start: 1,
         }
     }
 
-    fn load_toml_dir(dir: &Path, out: &mut Vec<BoardProfile>, errors: &mut Vec<(PathBuf, String)>) {
+    fn load_toml_dir(
+        dir: &Path,
+        out: &mut Vec<(BoardProfile, PathBuf)>,
+        errors: &mut Vec<(PathBuf, String)>,
+    ) {
         match std::fs::read_dir(dir) {
             Ok(entries) => {
                 let mut paths: Vec<PathBuf> = entries
@@ -625,7 +642,9 @@ impl BoardRegistry {
                 for p in paths {
                     match BoardProfile::from_path(&p) {
                         Ok(b) => {
-                            if let Some(prev) = out.iter().position(|x| x.board_id == b.board_id) {
+                            if let Some(prev) =
+                                out.iter().position(|(x, _)| x.board_id == b.board_id)
+                            {
                                 errors.push((
                                     p.clone(),
                                     format!(
@@ -635,7 +654,7 @@ impl BoardRegistry {
                                 ));
                                 out.remove(prev);
                             }
-                            out.push(b);
+                            out.push((b, p));
                         }
                         Err(e) => errors.push((p, e.to_string())),
                     }
@@ -651,28 +670,32 @@ impl BoardRegistry {
     /// error; unreadable or invalid files are recorded in
     /// [`Self::load_errors`] and skipped.
     pub fn load(dir: Option<&Path>) -> Self {
-        let mut external: Vec<BoardProfile> = Vec::new();
-        let mut drafts: Vec<BoardProfile> = Vec::new();
+        let mut external: Vec<(BoardProfile, PathBuf)> = Vec::new();
+        let mut drafts: Vec<(BoardProfile, PathBuf)> = Vec::new();
         let mut errors = Vec::new();
         if let Some(dir) = dir {
             Self::load_toml_dir(dir, &mut external, &mut errors);
             Self::load_toml_dir(&dir.join("drafts"), &mut drafts, &mut errors);
         }
         let n = external.len();
-        let mut profiles = external;
+        let (mut profiles, mut sources): (Vec<_>, Vec<_>) =
+            external.into_iter().map(|(b, p)| (b, Some(p))).unzip();
         for b in Self::builtin().profiles {
             if !profiles[..n].iter().any(|x| x.board_id == b.board_id) {
                 profiles.push(b);
+                sources.push(None);
             }
         }
         let drafts_start = profiles.len();
-        for d in drafts {
+        for (d, p) in drafts {
             if !profiles.iter().any(|x| x.board_id == d.board_id) {
                 profiles.push(d);
+                sources.push(Some(p));
             }
         }
         Self {
             profiles,
+            sources,
             errors,
             external: n,
             drafts_start,
@@ -682,6 +705,26 @@ impl BoardRegistry {
     /// The first profile whose firmware prefixes match `fw`.
     pub fn find_for_firmware(&self, fw: &str) -> Option<&BoardProfile> {
         self.profiles.iter().find(|b| b.matches_firmware(fw))
+    }
+
+    /// Like [`Self::find_for_firmware`], also reporting whether the match is
+    /// an onboarding draft and which file it was loaded from.
+    pub fn find_match(&self, fw: &str) -> Option<BoardMatch> {
+        let i = self.profiles.iter().position(|b| b.matches_firmware(fw))?;
+        Some(BoardMatch {
+            profile: self.profiles[i].clone(),
+            is_draft: i >= self.drafts_start,
+            source_path: self.sources.get(i).cloned().flatten(),
+        })
+    }
+
+    /// File `profile` (a reference returned by this registry) was loaded from.
+    pub fn source_path(&self, profile: &BoardProfile) -> Option<&Path> {
+        let i = self
+            .profiles
+            .iter()
+            .position(|p| std::ptr::eq(p, profile))?;
+        self.sources.get(i)?.as_deref()
     }
 
     /// Whether `profile` (a reference returned by this registry) came from an explicit file.
@@ -1219,6 +1262,20 @@ rpm_formula = "linear_factor"
         assert_eq!(draft.board_id, "MS-16V5");
         assert!(r.is_draft(draft));
         assert!(!r.is_external(draft));
+        assert_eq!(
+            r.source_path(draft),
+            Some(drafts.join("draft-ms-16v5.toml").as_path())
+        );
+        assert_eq!(r.source_path(builtin), None);
+
+        let m = r.find_match("16V5EMS1.107").unwrap();
+        assert!(m.is_draft);
+        assert_eq!(m.profile.board_id, "MS-16V5");
+        assert_eq!(m.source_path, Some(drafts.join("draft-ms-16v5.toml")));
+        let m = r.find_match("14C4EMS1.116").unwrap();
+        assert!(!m.is_draft);
+        assert_eq!(m.source_path, None);
+        assert!(r.find_match("XXXXEMS1.000").is_none());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

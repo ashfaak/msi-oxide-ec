@@ -310,6 +310,194 @@ fn spawn_tray_host_poller(shared: Arc<Mutex<SharedState>>, ui_tid: u32) {
     });
 }
 
+// ---------------------------------------------------------------------------
+// Onboarding helpers: elevated `msi-ec onboard` steps, export, browser.
+// ---------------------------------------------------------------------------
+
+/// `msi-ec.exe` next to this executable, else the bare name (resolved on `PATH`).
+fn msi_ec_exe_path() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("msi-ec.exe")))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("msi-ec.exe"))
+}
+
+/// `msi-ec.exe` next to this executable, required to exist. Used for the
+/// elevated launch: never resolved via `PATH`, so a planted `msi-ec.exe`
+/// earlier on `PATH` cannot be run as admin.
+#[cfg(windows)]
+fn sibling_msi_ec_exe() -> Result<std::path::PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("cannot locate msi-ec-tray executable: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| format!("{} has no parent directory", exe.display()))?;
+    let path = dir.join("msi-ec.exe");
+    if path.is_file() {
+        Ok(path)
+    } else {
+        Err(format!(
+            "msi-ec.exe not found next to msi-ec-tray ({}); reinstall msi-oxide-ec",
+            path.display()
+        ))
+    }
+}
+
+/// Quotes one argument for a Windows command line (`CommandLineToArgvW` rules).
+fn quote_windows_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.contains([' ', '\t', '"']) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                out.extend(std::iter::repeat_n('\\', backslashes));
+                out.push(c);
+                backslashes = 0;
+            }
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Joins `args` into a Windows command-line parameter string.
+fn windows_command_line(args: &[&str]) -> String {
+    args.iter()
+        .map(|a| quote_windows_arg(a))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[cfg(windows)]
+fn shell_execute(verb: &str, file: &str, params: Option<&str>) -> Result<(), String> {
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb_w = HSTRING::from(verb);
+    let file_w = HSTRING::from(file);
+    let params_w = params.map(HSTRING::from);
+    // SAFETY: every string is a NUL-terminated HSTRING that outlives the call.
+    let h = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(verb_w.as_ptr()),
+            PCWSTR(file_w.as_ptr()),
+            params_w
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW returns a value > 32 on success.
+    let code = h.0 as isize;
+    if code > 32 {
+        Ok(())
+    } else if code == 5 {
+        Err("access denied or the UAC prompt was cancelled".to_owned())
+    } else if code == 2 || code == 3 {
+        Err(format!("{file} not found"))
+    } else {
+        Err(format!("ShellExecuteW failed (code {code})"))
+    }
+}
+
+/// Launches `msi-ec.exe <args>` elevated via the `runas` verb (UAC prompt)
+/// in its own console window. Returns once the launch was accepted.
+#[cfg(windows)]
+pub(crate) fn launch_elevated_onboard(args: &[&str]) -> Result<(), String> {
+    let exe = sibling_msi_ec_exe()?;
+    let params = windows_command_line(args);
+    tracing::info!(exe = %exe.display(), %params, "launching elevated msi-ec");
+    shell_execute("runas", &exe.display().to_string(), Some(&params))
+}
+
+#[cfg(not(windows))]
+pub(crate) fn launch_elevated_onboard(_args: &[&str]) -> Result<(), String> {
+    Err("elevated onboarding steps are only supported on Windows".to_owned())
+}
+
+/// Opens `url` in the default browser (`ShellExecuteW("open")`).
+#[cfg(windows)]
+pub(crate) fn open_url_in_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") {
+        return Err("refusing to open a non-https URL".to_owned());
+    }
+    shell_execute("open", url, None)
+}
+
+#[cfg(not(windows))]
+pub(crate) fn open_url_in_browser(_url: &str) -> Result<(), String> {
+    Err("opening a browser is only supported on Windows".to_owned())
+}
+
+/// Runs `msi-ec onboard --export-only` (no elevation, no console window) on a
+/// worker thread and reports the outcome as a dashboard toast.
+pub(crate) fn spawn_export_bundle(shared: Arc<Mutex<SharedState>>, pipe: String) {
+    std::thread::spawn(move || {
+        let mut cmd = std::process::Command::new(msi_ec_exe_path());
+        cmd.args([
+            "onboard",
+            "--export-only",
+            "--non-interactive",
+            "--pipe",
+            pipe.as_str(),
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let msg = match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let path = stdout
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("Onboarding bundle written to:"))
+                    .map(|p| p.trim().to_owned());
+                match path {
+                    Some(p) => format!("Export: bundle written to {p}"),
+                    None => "Export: onboarding bundle written to the Desktop".to_owned(),
+                }
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stderr
+                    .lines()
+                    .rev()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or("unknown error")
+                    .trim()
+                    .to_owned();
+                format!("Export failed: {detail}")
+            }
+            Err(e) => format!("Export failed: cannot run msi-ec.exe ({e})"),
+        };
+        let ctx = {
+            let mut g = shared.lock().unwrap();
+            g.last_action_msg = Some(msg);
+            g.egui_ctx.clone()
+        };
+        if let Some(ctx) = ctx {
+            ctx.request_repaint();
+        }
+    });
+}
+
 fn execute_tray_action(shared: &Arc<Mutex<SharedState>>, req: Request, label: &str) {
     let pipe = shared.lock().unwrap().pipe_name.clone();
     match pipe_client::call_ok(&pipe, &req) {
@@ -695,6 +883,26 @@ mod tests {
         let cli = Cli::try_parse_from(["msi-ec-tray", "--quit"]).unwrap();
         assert!(cli.quit);
         assert!(!cli.enable_startup);
+    }
+
+    #[test]
+    fn windows_command_line_quoting() {
+        assert_eq!(
+            windows_command_line(&[
+                "onboard",
+                "--verify-only",
+                "--pipe",
+                r"\\.\pipe\msi-oxide-ec"
+            ]),
+            r"onboard --verify-only --pipe \\.\pipe\msi-oxide-ec"
+        );
+        assert_eq!(quote_windows_arg("a b"), "\"a b\"");
+        assert_eq!(quote_windows_arg(""), "\"\"");
+        assert_eq!(
+            quote_windows_arg(r"C:\dir with space\"),
+            r#""C:\dir with space\\""#
+        );
+        assert_eq!(quote_windows_arg(r#"say "hi""#), r#""say \"hi\"""#);
     }
 
     #[test]

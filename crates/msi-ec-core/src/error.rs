@@ -53,6 +53,11 @@ pub enum EcError {
     #[error("{0} is not supported by this board profile")]
     Unsupported(&'static str),
 
+    /// No board profile is driving the EC (daemon Standby Mode), e.g. the
+    /// board is unsupported or an onboarding trial / draft auto-reverted.
+    #[error("daemon is in Standby Mode: {0}")]
+    StandbyMode(String),
+
     /// A caller-supplied value is outside the range the board allows.
     #[error("invalid argument: {0}")]
     InvalidArgument(String),

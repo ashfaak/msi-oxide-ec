@@ -474,6 +474,7 @@ mod tests {
             top_up_target_pct: Some(100),
             state_warning: None,
             trial: None,
+            onboarding: None,
         }
     }
 

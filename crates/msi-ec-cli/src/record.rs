@@ -333,6 +333,7 @@ mod tests {
             top_up_target_pct: None,
             state_warning: None,
             trial: None,
+            onboarding: None,
         }
     }
 
