@@ -57,12 +57,21 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release --workspace
 ```
 
-Install and start the Windows service from an elevated shell once:
+Install and start the Windows service from an elevated PowerShell **inside the repository root** (note that an elevated shell defaults to `C:\WINDOWS\system32`):
 
 ```powershell
+cd <path-to>\msi-oxide-ec
+New-Item -ItemType Directory -Force "C:\Program Files\msi-oxide-ec" | Out-Null
 Copy-Item target\release\msi-ec-daemon.exe, target\release\msi-ec.exe, target\release\msi-ec-tray.exe "C:\Program Files\msi-oxide-ec\"
 & "C:\Program Files\msi-oxide-ec\msi-ec-daemon.exe" install
 Start-Service msi-oxide-ec
+```
+
+Then, from a normal (non-elevated) terminal, optionally add `C:\Program Files\msi-oxide-ec` to your `PATH` (or use the Inno Setup installer to do this automatically), enable login startup, and open the tray/GUI:
+
+```powershell
+& "C:\Program Files\msi-oxide-ec\msi-ec-tray.exe" --enable-startup
+& "C:\Program Files\msi-oxide-ec\msi-ec-tray.exe"
 ```
 
 ## CLI usage
