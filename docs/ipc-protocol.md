@@ -152,6 +152,21 @@ wakes an Optimus dGPU. `gpu_fan_rpm` uses the bank's `rpm_formula`
 | `os_epp_percent`             | `u8`  | Active Windows power-scheme `PERFEPP` (`0..=100`)         |
 | `os_boost_mode`              | `u8`  | Active Windows power-scheme `PERFBOOSTMODE` (`0` = Off, `2` = Aggressive, ...) |
 | `os_autonomous_mode`         | `bool` | Active Windows power-scheme `PERFAUTONOMOUS` (Autonomous CPPC); omitted when unknown |
+| `os_max_cpu_pct`             | `u8`  | Active Windows power-scheme `PROCTHROTTLEMAX` (maximum processor state, `0..=100` %); omitted when unknown |
+| `os_power_overlay`           | `string` | Effective Windows Settings **Power mode** overlay: `"balanced"`, `"best_power_efficiency"`, `"best_performance"` or `"custom"`; omitted when the `powrprof.dll` overlay export is unavailable |
+
+All OS power fields are additive (wire protocol v3 unchanged): they are omitted
+(not `null`) when unknown, and payloads from older daemons without them parse
+as `None`.
+
+**`OsPowerHint`** (emitted by Auto-Mode, applied by the daemon) carries
+`epp_percent`, `boost_enabled`, `boost_mode` (`0..=6`) and the optional
+`max_cpu_pct` (`5..=100`, written to `PROCTHROTTLEMAX` and best-effort
+`PROCTHROTTLEMAX1`; omitted / `None` leaves the OS value untouched):
+
+```json
+{ "epp_percent": 75, "boost_enabled": true, "boost_mode": 1, "max_cpu_pct": 80 }
+```
 
 ### `StatusSnapshot`
 

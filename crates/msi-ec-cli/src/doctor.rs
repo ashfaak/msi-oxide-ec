@@ -614,6 +614,19 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
                         .into(),
                 });
             }
+            if let Some(ov) = st.telemetry.os_power_overlay.as_deref() {
+                if ov != "balanced" {
+                    checks.push(DoctorCheck {
+                        name: "os_power_overlay".into(),
+                        status: CheckStatus::Warn,
+                        detail: format!(
+                            "Windows Settings Power mode overlay is '{ov}'; it can override \
+                             SCHEME_CURRENT EPP/Boost writes — set Settings > System > Power & \
+                             battery > Power mode to Balanced so daemon OS power hints take effect"
+                        ),
+                    });
+                }
+            }
             status_snapshot = Some(st);
         }
         Ok(Response::Standby(sb)) => {

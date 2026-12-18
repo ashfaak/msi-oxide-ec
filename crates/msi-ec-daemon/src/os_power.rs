@@ -1,4 +1,5 @@
-//! Opt-in OS power-plan actuator (`PERFEPP`, `PERFEPP1` and `PERFBOOSTMODE` via `PowrProf`).
+//! Opt-in OS power-plan actuator (`PERFEPP`, `PERFEPP1`, `PERFBOOSTMODE`,
+//! `PROCTHROTTLEMAX` and `PROCTHROTTLEMAX1` via `PowrProf`).
 //!
 //! On hybrid CPUs (Intel 12th-gen+ P-cores + E-cores) Windows exposes a second
 //! EPP knob, `PERFEPP1`, that applies to the efficiency class; both are written
@@ -21,6 +22,34 @@ pub const SETTING_PERFEPP1_U128: u128 = 0x36687f9e_e3a5_4dbf_b1dc_15eb381c6864;
 pub const SETTING_PERFAUTONOMOUS_U128: u128 = 0x8baa4a8a_14c6_4451_8e8b_14bdbd197537;
 /// Processor Performance Boost Mode (`be337238-0d82-4146-a960-4f3749d470c7`), `0`=Disabled, `2`=Aggressive.
 pub const SETTING_PERFBOOSTMODE_U128: u128 = 0xbe337238_0d82_4146_a960_4f3749d470c7;
+/// Maximum processor state (`bc5038f7-23e0-4960-96da-33abaf5935ec`), `0..=100` %.
+pub const SETTING_PROCTHROTTLEMAX_U128: u128 = 0xbc5038f7_23e0_4960_96da_33abaf5935ec;
+/// Maximum processor state for Processor Power Efficiency Class 1
+/// (`bc5038f7-23e0-4960-96da-33abaf5935ed`) — the E-cores on hybrid CPUs.
+pub const SETTING_PROCTHROTTLEMAX1_U128: u128 = 0xbc5038f7_23e0_4960_96da_33abaf5935ed;
+
+/// Windows Settings "Power mode" overlay: Best power efficiency
+/// (`961cc777-2547-4f9d-8174-7d86181b8a7a`).
+pub const OVERLAY_BEST_EFFICIENCY_U128: u128 = 0x961cc777_2547_4f9d_8174_7d86181b8a7a;
+/// Windows Settings "Power mode" overlay: Balanced (no overlay, all-zero GUID).
+pub const OVERLAY_BALANCED_U128: u128 = 0;
+/// The built-in Balanced power scheme (`381b4222-f694-41f0-9685-ff5bb260df2e`);
+/// some builds report it as the effective overlay when no overlay is active.
+pub const SCHEME_BALANCED_U128: u128 = 0x381b4222_f694_41f0_9685_ff5bb260df2e;
+/// Windows Settings "Power mode" overlay: Best performance
+/// (`ded574b5-45a0-4f42-8737-46345c09c238`).
+pub const OVERLAY_BEST_PERFORMANCE_U128: u128 = 0xded574b5_45a0_4f42_8737_46345c09c238;
+
+/// Maps an effective power-mode overlay GUID to a stable wire label:
+/// `"balanced"`, `"best_power_efficiency"`, `"best_performance"` or `"custom"`.
+pub fn classify_power_overlay(guid_u128: u128) -> &'static str {
+    match guid_u128 {
+        OVERLAY_BALANCED_U128 | SCHEME_BALANCED_U128 => "balanced",
+        OVERLAY_BEST_EFFICIENCY_U128 => "best_power_efficiency",
+        OVERLAY_BEST_PERFORMANCE_U128 => "best_performance",
+        _ => "custom",
+    }
+}
 
 /// Steers OS-level processor power hints and restores original scheme indices on disable/shutdown.
 pub trait OsPowerActuator: Send {
@@ -32,6 +61,16 @@ pub trait OsPowerActuator: Send {
     /// Reads the active Windows power-scheme `PERFAUTONOMOUS` index for
     /// `ac_online` (`None` when unavailable).
     fn read_autonomous(&self, _ac_online: bool) -> Option<bool> {
+        None
+    }
+    /// Reads the active Windows power-scheme `PROCTHROTTLEMAX` (maximum
+    /// processor state, %) for `ac_online` (`None` when unavailable).
+    fn read_max_cpu_pct(&self, _ac_online: bool) -> Option<u8> {
+        None
+    }
+    /// Reads the effective Windows Settings "Power mode" overlay, classified via
+    /// [`classify_power_overlay`] (`None` when unavailable).
+    fn read_power_overlay(&self) -> Option<String> {
         None
     }
 }
@@ -72,6 +111,13 @@ impl OsPowerActuator for NoopOsPowerActuator {
             _ => (None, None),
         }
     }
+
+    fn read_max_cpu_pct(&self, ac_online: bool) -> Option<u8> {
+        match &self.last_applied {
+            Some((h, ac)) if *ac == ac_online => h.max_cpu_pct.map(|v| v.clamp(5, 100)),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -89,6 +135,8 @@ struct SavedIndices {
     epp: Option<u32>,
     epp1: Option<u32>,
     boost: Option<u32>,
+    max_cpu: Option<u32>,
+    max_cpu1: Option<u32>,
 }
 
 #[cfg(windows)]
@@ -116,6 +164,8 @@ impl OsPowerActuator for WindowsOsPowerActuator {
         let setting_epp = GUID::from_u128(SETTING_PERFEPP_U128);
         let setting_epp1 = GUID::from_u128(SETTING_PERFEPP1_U128);
         let setting_boost = GUID::from_u128(SETTING_PERFBOOSTMODE_U128);
+        let setting_max = GUID::from_u128(SETTING_PROCTHROTTLEMAX_U128);
+        let setting_max1 = GUID::from_u128(SETTING_PROCTHROTTLEMAX1_U128);
 
         // SAFETY: Win32 PowrProf APIs with stack-allocated GUIDs and LocalFree on scheme pointer.
         unsafe {
@@ -187,11 +237,49 @@ impl OsPowerActuator for WindowsOsPowerActuator {
                         &mut boost_val,
                     ))
                 };
+                let mut max_val = 0u32;
+                let max_ok = if ac_online {
+                    PowerReadACValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_max),
+                        &mut max_val,
+                    )
+                } else {
+                    WIN32_ERROR(PowerReadDCValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_max),
+                        &mut max_val,
+                    ))
+                };
+                let mut max1_val = 0u32;
+                let max1_ok = if ac_online {
+                    PowerReadACValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_max1),
+                        &mut max1_val,
+                    )
+                } else {
+                    WIN32_ERROR(PowerReadDCValueIndex(
+                        None,
+                        Some(&scheme),
+                        Some(&subgroup),
+                        Some(&setting_max1),
+                        &mut max1_val,
+                    ))
+                };
                 *saved_slot = Some(SavedIndices {
                     scheme,
                     epp: (epp_ok == ERROR_SUCCESS).then_some(epp_val),
                     epp1: (epp1_ok == ERROR_SUCCESS).then_some(epp1_val),
                     boost: (boost_ok == ERROR_SUCCESS).then_some(boost_val),
+                    max_cpu: (max_ok == ERROR_SUCCESS).then_some(max_val),
+                    max_cpu1: (max1_ok == ERROR_SUCCESS).then_some(max1_val),
                 });
             }
 
@@ -264,6 +352,42 @@ impl OsPowerActuator for WindowsOsPowerActuator {
                 }
             }
 
+            if let Some(pct) = hint.max_cpu_pct {
+                let val = u32::from(pct.clamp(5, 100));
+                let w = if ac_online {
+                    PowerWriteACValueIndex(None, &scheme, Some(&subgroup), Some(&setting_max), val)
+                } else {
+                    WIN32_ERROR(PowerWriteDCValueIndex(
+                        None,
+                        &scheme,
+                        Some(&subgroup),
+                        Some(&setting_max),
+                        val,
+                    ))
+                };
+                if w == ERROR_SUCCESS {
+                    wrote_any = true;
+                } else {
+                    errs.push(format!("PowerWrite PROCTHROTTLEMAX failed: {}", w.0));
+                }
+
+                // PROCTHROTTLEMAX1 (efficiency class 1 / E-cores) is best-effort.
+                let w1 = if ac_online {
+                    PowerWriteACValueIndex(None, &scheme, Some(&subgroup), Some(&setting_max1), val)
+                } else {
+                    WIN32_ERROR(PowerWriteDCValueIndex(
+                        None,
+                        &scheme,
+                        Some(&subgroup),
+                        Some(&setting_max1),
+                        val,
+                    ))
+                };
+                if w1 == ERROR_SUCCESS {
+                    wrote_any = true;
+                }
+            }
+
             if wrote_any {
                 let act = PowerSetActiveScheme(None, Some(&scheme));
                 if act != ERROR_SUCCESS {
@@ -291,6 +415,8 @@ impl OsPowerActuator for WindowsOsPowerActuator {
         let setting_epp = GUID::from_u128(SETTING_PERFEPP_U128);
         let setting_epp1 = GUID::from_u128(SETTING_PERFEPP1_U128);
         let setting_boost = GUID::from_u128(SETTING_PERFBOOSTMODE_U128);
+        let setting_max = GUID::from_u128(SETTING_PROCTHROTTLEMAX_U128);
+        let setting_max1 = GUID::from_u128(SETTING_PROCTHROTTLEMAX1_U128);
 
         let mut last_scheme: Option<GUID> = None;
         for (ac_online, saved) in [(true, self.saved_ac.take()), (false, self.saved_dc.take())] {
@@ -354,6 +480,28 @@ impl OsPowerActuator for WindowsOsPowerActuator {
                             Some(&subgroup),
                             Some(&setting_boost),
                             boost,
+                        ))
+                    };
+                }
+                for (setting, value) in [(&setting_max, s.max_cpu), (&setting_max1, s.max_cpu1)] {
+                    let Some(value) = value else {
+                        continue;
+                    };
+                    let _ = if ac_online {
+                        PowerWriteACValueIndex(
+                            None,
+                            &s.scheme,
+                            Some(&subgroup),
+                            Some(setting),
+                            value,
+                        )
+                    } else {
+                        windows::Win32::Foundation::WIN32_ERROR(PowerWriteDCValueIndex(
+                            None,
+                            &s.scheme,
+                            Some(&subgroup),
+                            Some(setting),
+                            value,
                         ))
                     };
                 }
@@ -461,6 +609,78 @@ impl OsPowerActuator for WindowsOsPowerActuator {
             (err == ERROR_SUCCESS).then_some(val != 0)
         }
     }
+
+    fn read_max_cpu_pct(&self, ac_online: bool) -> Option<u8> {
+        use windows::core::GUID;
+        use windows::Win32::Foundation::{LocalFree, ERROR_SUCCESS, HLOCAL, WIN32_ERROR};
+        use windows::Win32::System::Power::{
+            PowerGetActiveScheme, PowerReadACValueIndex, PowerReadDCValueIndex,
+        };
+
+        let subgroup = GUID::from_u128(SUBGROUP_PROCESSOR_U128);
+        let setting = GUID::from_u128(SETTING_PROCTHROTTLEMAX_U128);
+
+        // SAFETY: Win32 PowrProf read query with stack GUIDs and LocalFree on scheme_ptr.
+        unsafe {
+            let mut scheme_ptr: *mut GUID = std::ptr::null_mut();
+            if PowerGetActiveScheme(None, &mut scheme_ptr) != ERROR_SUCCESS || scheme_ptr.is_null()
+            {
+                return None;
+            }
+            let scheme = *scheme_ptr;
+            let _ = LocalFree(Some(HLOCAL(scheme_ptr.cast())));
+
+            let mut val = 0u32;
+            let err = if ac_online {
+                PowerReadACValueIndex(
+                    None,
+                    Some(&scheme),
+                    Some(&subgroup),
+                    Some(&setting),
+                    &mut val,
+                )
+            } else {
+                WIN32_ERROR(PowerReadDCValueIndex(
+                    None,
+                    Some(&scheme),
+                    Some(&subgroup),
+                    Some(&setting),
+                    &mut val,
+                ))
+            };
+            (err == ERROR_SUCCESS).then_some(val.min(100) as u8)
+        }
+    }
+
+    fn read_power_overlay(&self) -> Option<String> {
+        use windows::core::{s, w, GUID};
+        use windows::Win32::System::LibraryLoader::{
+            GetModuleHandleW, GetProcAddress, LoadLibraryW,
+        };
+
+        /// `DWORD PowerGetEffectiveOverlayScheme(GUID *EffectiveOverlayGuid)` and
+        /// `DWORD PowerGetActualOverlayScheme(GUID *ActualOverlayGuid)` (undocumented
+        /// `powrprof.dll` exports, probed at runtime).
+        type OverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
+
+        // SAFETY: `powrprof.dll` is a system DLL; the probed exports take a single
+        // out-pointer to a caller-owned GUID and return a Win32 error code. The
+        // module handle is intentionally never freed (it stays loaded for the
+        // process lifetime anyway because the PowrProf imports above use it).
+        unsafe {
+            let module = GetModuleHandleW(w!("powrprof.dll"))
+                .ok()
+                .or_else(|| LoadLibraryW(w!("powrprof.dll")).ok())?;
+            let proc = GetProcAddress(module, s!("PowerGetEffectiveOverlayScheme"))
+                .or_else(|| GetProcAddress(module, s!("PowerGetActualOverlayScheme")))?;
+            let f: OverlayFn = std::mem::transmute::<_, OverlayFn>(proc);
+            let mut guid = GUID::from_u128(0);
+            if f(&mut guid) != 0 {
+                return None;
+            }
+            Some(classify_power_overlay(guid.to_u128()).to_owned())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -504,6 +724,7 @@ mod tests {
                 epp_percent: Some(33),
                 boost_enabled: None,
                 boost_mode: Some(2),
+                max_cpu_pct: None,
             },
             true,
         )
@@ -518,6 +739,7 @@ mod tests {
             epp_percent: Some(50),
             boost_enabled: Some(true),
             boost_mode: Some(4),
+            max_cpu_pct: None,
         };
         act.apply(&h1, true).unwrap();
         act.apply(&h1, true).unwrap();
@@ -530,5 +752,81 @@ mod tests {
         act.restore().unwrap();
         act.restore().unwrap();
         assert_eq!(act.restore_count, 1);
+    }
+
+    #[test]
+    fn guids_match_procthrottlemax_and_overlays() {
+        assert_eq!(
+            SETTING_PROCTHROTTLEMAX_U128,
+            0xbc5038f7_23e0_4960_96da_33abaf5935ec
+        );
+        assert_eq!(
+            SETTING_PROCTHROTTLEMAX1_U128,
+            0xbc5038f7_23e0_4960_96da_33abaf5935ed
+        );
+        // PROCTHROTTLEMAX1 is PROCTHROTTLEMAX's efficiency-class-1 sibling (last byte +1).
+        assert_eq!(
+            SETTING_PROCTHROTTLEMAX1_U128,
+            SETTING_PROCTHROTTLEMAX_U128 + 1
+        );
+        assert_eq!(
+            OVERLAY_BEST_EFFICIENCY_U128,
+            0x961cc777_2547_4f9d_8174_7d86181b8a7a
+        );
+        assert_eq!(OVERLAY_BALANCED_U128, 0);
+        assert_eq!(SCHEME_BALANCED_U128, 0x381b4222_f694_41f0_9685_ff5bb260df2e);
+        assert_eq!(
+            OVERLAY_BEST_PERFORMANCE_U128,
+            0xded574b5_45a0_4f42_8737_46345c09c238
+        );
+    }
+
+    #[test]
+    fn classify_power_overlay_labels() {
+        assert_eq!(classify_power_overlay(OVERLAY_BALANCED_U128), "balanced");
+        assert_eq!(classify_power_overlay(SCHEME_BALANCED_U128), "balanced");
+        assert_eq!(
+            classify_power_overlay(OVERLAY_BEST_EFFICIENCY_U128),
+            "best_power_efficiency"
+        );
+        assert_eq!(
+            classify_power_overlay(OVERLAY_BEST_PERFORMANCE_U128),
+            "best_performance"
+        );
+        assert_eq!(classify_power_overlay(SETTING_PERFEPP_U128), "custom");
+        assert_eq!(classify_power_overlay(u128::MAX), "custom");
+    }
+
+    #[test]
+    fn noop_actuator_read_max_cpu_pct_and_overlay() {
+        let mut act = NoopOsPowerActuator::default();
+        assert_eq!(act.read_max_cpu_pct(true), None);
+        assert_eq!(act.read_power_overlay(), None);
+        act.apply(
+            &OsPowerHint {
+                epp_percent: Some(50),
+                boost_enabled: None,
+                boost_mode: Some(1),
+                max_cpu_pct: Some(80),
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(act.read_max_cpu_pct(true), Some(80));
+        assert_eq!(act.read_max_cpu_pct(false), None);
+
+        // Out-of-range values are clamped into 5..=100.
+        act.apply(
+            &OsPowerHint {
+                epp_percent: None,
+                boost_enabled: None,
+                boost_mode: None,
+                max_cpu_pct: Some(1),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(act.read_max_cpu_pct(false), Some(5));
+        assert_eq!(act.read_power_overlay(), None);
     }
 }

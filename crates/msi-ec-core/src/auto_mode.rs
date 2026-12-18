@@ -759,27 +759,38 @@ impl AutoModeEngine {
                 epp_percent: Some(100),
                 boost_enabled: Some(false),
                 boost_mode: Some(0),
+                max_cpu_pct: Some(50),
             })
         } else if emergency {
             Some(OsPowerHint {
                 epp_percent: None,
                 boost_enabled: Some(false),
                 boost_mode: Some(0),
+                max_cpu_pct: None,
             })
         } else if cfg.os_power_hints_enabled {
-            let (epp, boost_mode) = match budget {
-                NoiseBudget::Quiet => (cfg.os_epp_quiet.min(100), cfg.os_boost_quiet.min(6)),
-                NoiseBudget::Balanced => {
-                    (cfg.os_epp_balanced.min(100), cfg.os_boost_balanced.min(6))
-                }
-                NoiseBudget::Uncapped => {
-                    (cfg.os_epp_uncapped.min(100), cfg.os_boost_uncapped.min(6))
-                }
+            let (epp, boost_mode, max_cpu) = match budget {
+                NoiseBudget::Quiet => (
+                    cfg.os_epp_quiet.min(100),
+                    cfg.os_boost_quiet.min(6),
+                    cfg.os_max_cpu_pct_quiet.clamp(5, 100),
+                ),
+                NoiseBudget::Balanced => (
+                    cfg.os_epp_balanced.min(100),
+                    cfg.os_boost_balanced.min(6),
+                    cfg.os_max_cpu_pct_balanced.clamp(5, 100),
+                ),
+                NoiseBudget::Uncapped => (
+                    cfg.os_epp_uncapped.min(100),
+                    cfg.os_boost_uncapped.min(6),
+                    cfg.os_max_cpu_pct_uncapped.clamp(5, 100),
+                ),
             };
             Some(OsPowerHint {
                 epp_percent: Some(epp),
                 boost_enabled: Some(boost_mode != 0),
                 boost_mode: Some(boost_mode),
+                max_cpu_pct: Some(max_cpu),
             })
         } else {
             None
@@ -1041,6 +1052,7 @@ mod tests {
         assert!(d.cooler_boost, "uncapped boosts at emergency");
         assert!(d.reason.contains("EMERGENCY"));
         assert!(d.os_power_hint.is_some());
+        assert_eq!(d.os_power_hint.as_ref().and_then(|h| h.max_cpu_pct), None);
     }
 
     #[test]
@@ -1836,6 +1848,11 @@ mod tests {
             d.os_power_hint.as_ref().and_then(|h| h.boost_enabled),
             Some(false)
         );
+        assert_eq!(
+            d.os_power_hint.as_ref().and_then(|h| h.max_cpu_pct),
+            Some(50),
+            "bag guard caps the maximum processor state"
+        );
         // Sustained emergency in a bag also turns on Cooler Boost.
         let hot_bag = SystemSignals {
             cpu_temp_c: 92,
@@ -2469,6 +2486,7 @@ mod tests {
                 epp_percent: Some(50),
                 boost_enabled: Some(true),
                 boost_mode: Some(2),
+                max_cpu_pct: Some(100),
             })
         );
 
@@ -2485,6 +2503,7 @@ mod tests {
                 epp_percent: Some(75),
                 boost_enabled: Some(true),
                 boost_mode: Some(2),
+                max_cpu_pct: Some(100),
             })
         );
 
@@ -2501,6 +2520,7 @@ mod tests {
                 epp_percent: Some(15),
                 boost_enabled: Some(true),
                 boost_mode: Some(2),
+                max_cpu_pct: Some(100),
             })
         );
 
@@ -2508,6 +2528,7 @@ mod tests {
             c.os_power_hints_enabled = true;
             c.os_epp_quiet = 85;
             c.os_boost_quiet = 0;
+            c.os_max_cpu_pct_quiet = 70;
         });
         e_custom.set_override(
             0.0,
@@ -2522,7 +2543,50 @@ mod tests {
                 epp_percent: Some(85),
                 boost_enabled: Some(false),
                 boost_mode: Some(0),
+                max_cpu_pct: Some(70),
             })
+        );
+    }
+
+    #[test]
+    fn os_power_hint_max_cpu_per_budget() {
+        let mut e = engine_with(|c| {
+            c.os_power_hints_enabled = true;
+            c.os_max_cpu_pct_quiet = 60;
+            c.os_max_cpu_pct_balanced = 5;
+            c.os_max_cpu_pct_uncapped = 90;
+        });
+        assert_eq!(
+            e.tick(0.0, &sig())
+                .os_power_hint
+                .and_then(|h| h.max_cpu_pct),
+            Some(5)
+        );
+        e.set_override(
+            1.0,
+            OverrideSpec {
+                budget: Some(NoiseBudget::Quiet),
+                ..spec(OverrideDuration::Indefinite)
+            },
+        );
+        assert_eq!(
+            e.tick(2.0, &sig())
+                .os_power_hint
+                .and_then(|h| h.max_cpu_pct),
+            Some(60)
+        );
+        e.set_override(
+            3.0,
+            OverrideSpec {
+                budget: Some(NoiseBudget::Uncapped),
+                ..spec(OverrideDuration::Indefinite)
+            },
+        );
+        assert_eq!(
+            e.tick(4.0, &sig())
+                .os_power_hint
+                .and_then(|h| h.max_cpu_pct),
+            Some(90)
         );
     }
 }

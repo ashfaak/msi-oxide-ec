@@ -51,6 +51,16 @@ pub struct DaemonConfig {
     /// `PERFBOOSTMODE` (0..=6) for Uncapped budget: 0 = Disabled, 1 = Enabled, 2 = Aggressive
     /// (under Autonomous CPPC / `PERFAUTONOMOUS`=1, indices 1..=4 behave identically as Boost Enabled).
     pub os_boost_uncapped: u8,
+    /// Maximum processor state (`PROCTHROTTLEMAX` / `PROCTHROTTLEMAX1`, `5..=100` %)
+    /// for Quiet budget. `100` = no cap.
+    #[serde(default = "default_100")]
+    pub os_max_cpu_pct_quiet: u8,
+    /// Maximum processor state (`5..=100` %) for Balanced budget.
+    #[serde(default = "default_100")]
+    pub os_max_cpu_pct_balanced: u8,
+    /// Maximum processor state (`5..=100` %) for Uncapped budget.
+    #[serde(default = "default_100")]
+    pub os_max_cpu_pct_uncapped: u8,
     /// Minimum hysteresis (°C) at the lowest fan threshold of every blended
     /// curve. Both anchors must satisfy it.
     pub min_low_hysteresis_c: u8,
@@ -270,6 +280,10 @@ fn default_quiet_max_blend_t() -> f32 {
     0.25
 }
 
+fn default_100() -> u8 {
+    100
+}
+
 fn default_true() -> bool {
     true
 }
@@ -295,6 +309,9 @@ impl Default for DaemonConfig {
             os_boost_quiet: 2,
             os_boost_balanced: 2,
             os_boost_uncapped: 2,
+            os_max_cpu_pct_quiet: 100,
+            os_max_cpu_pct_balanced: 100,
+            os_max_cpu_pct_uncapped: 100,
             min_low_hysteresis_c: 6,
 
             slew_up_per_min: 0.30,
@@ -663,6 +680,15 @@ impl DaemonConfig {
         ] {
             if v > 6 {
                 return bad(format!("{name} {v} must be in 0..=6"));
+            }
+        }
+        for (name, v) in [
+            ("os_max_cpu_pct_quiet", self.os_max_cpu_pct_quiet),
+            ("os_max_cpu_pct_balanced", self.os_max_cpu_pct_balanced),
+            ("os_max_cpu_pct_uncapped", self.os_max_cpu_pct_uncapped),
+        ] {
+            if !(5..=100).contains(&v) {
+                return bad(format!("{name} {v} must be in 5..=100"));
             }
         }
 
@@ -1300,5 +1326,90 @@ mod tests {
             bad_boost.validate(&b),
             Err(EcError::InvalidConfig(m)) if m.contains("os_boost_uncapped")
         ));
+    }
+
+    #[test]
+    fn os_max_cpu_pct_defaults_to_100() {
+        let c = DaemonConfig::default();
+        assert_eq!(c.os_max_cpu_pct_quiet, 100);
+        assert_eq!(c.os_max_cpu_pct_balanced, 100);
+        assert_eq!(c.os_max_cpu_pct_uncapped, 100);
+        c.validate(&board()).unwrap();
+    }
+
+    #[test]
+    fn os_max_cpu_pct_omitted_toml_falls_back_to_100() {
+        let old = DaemonConfig::default()
+            .to_toml_string()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("os_max_cpu_pct_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old.contains("os_max_cpu_pct_"));
+        let c = DaemonConfig::from_toml_str(&old).unwrap();
+        assert_eq!(c.os_max_cpu_pct_quiet, 100);
+        assert_eq!(c.os_max_cpu_pct_balanced, 100);
+        assert_eq!(c.os_max_cpu_pct_uncapped, 100);
+        assert_eq!(c, DaemonConfig::default());
+    }
+
+    #[test]
+    fn os_max_cpu_pct_roundtrip() {
+        let c = DaemonConfig {
+            os_max_cpu_pct_quiet: 60,
+            os_max_cpu_pct_balanced: 85,
+            os_max_cpu_pct_uncapped: 99,
+            ..Default::default()
+        };
+        c.validate(&board()).unwrap();
+        let s = c.to_toml_string().unwrap();
+        assert!(s.contains("os_max_cpu_pct_quiet = 60"), "{s}");
+        let back = DaemonConfig::from_toml_str(&s).unwrap();
+        assert_eq!(back, c);
+    }
+
+    #[test]
+    fn os_max_cpu_pct_out_of_range_rejected() {
+        let b = board();
+        for (cfg, key) in [
+            (
+                DaemonConfig {
+                    os_max_cpu_pct_quiet: 4,
+                    ..Default::default()
+                },
+                "os_max_cpu_pct_quiet",
+            ),
+            (
+                DaemonConfig {
+                    os_max_cpu_pct_balanced: 0,
+                    ..Default::default()
+                },
+                "os_max_cpu_pct_balanced",
+            ),
+            (
+                DaemonConfig {
+                    os_max_cpu_pct_uncapped: 101,
+                    ..Default::default()
+                },
+                "os_max_cpu_pct_uncapped",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    cfg.validate(&b),
+                    Err(EcError::InvalidConfig(ref m)) if m.contains(key)
+                ),
+                "{key}"
+            );
+        }
+        // Boundaries are accepted.
+        DaemonConfig {
+            os_max_cpu_pct_quiet: 5,
+            os_max_cpu_pct_balanced: 100,
+            ..Default::default()
+        }
+        .validate(&b)
+        .unwrap();
     }
 }

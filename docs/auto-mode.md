@@ -266,8 +266,8 @@ a load-duration check.
 
 When `os_power_hints_enabled = true` in `config.toml` (disabled by default), the daemon applies `OsPowerHint` (`epp_percent`, `boost_mode: 0..=6` taking precedence over `boost_enabled`) to the active Windows power scheme via `PowrProf`:
 
-- **Policy budgets:** uses per-budget targets `os_epp_{quiet,balanced,uncapped}` (defaults `75`, `50`, `15`) and `os_boost_{quiet,balanced,uncapped}` (default `2` — Aggressive, `0..=6`).
-- **Safety overrides:** `BagGuard` forces `epp_percent = 100, boost_mode = 0` (Off); sustained `Emergency` forces `boost_mode = 0` (Off).
+- **Policy budgets:** uses per-budget targets `os_epp_{quiet,balanced,uncapped}` (defaults `75`, `50`, `15`), `os_boost_{quiet,balanced,uncapped}` (default `2` — Aggressive, `0..=6`) and `os_max_cpu_pct_{quiet,balanced,uncapped}` (maximum processor state, `5..=100`, default `100` = no cap; validated by `DaemonConfig::validate`, omitted keys fall back to `100`).
+- **Safety overrides:** `BagGuard` forces `epp_percent = 100, boost_mode = 0` (Off) and caps `max_cpu_pct = 50`; sustained `Emergency` forces `boost_mode = 0` (Off) and leaves the max processor state untouched.
 
 ### Settings written
 
@@ -276,7 +276,11 @@ When `os_power_hints_enabled = true` in `config.toml` (disabled by default), the
 | `PERFEPP` | `36687f9e-e3a5-4dbf-b1dc-15eb381c6863` | Processor energy performance preference, `0` = max performance .. `100` = max efficiency. |
 | `PERFEPP1` | `36687f9e-e3a5-4dbf-b1dc-15eb381c6864` | Same preference for processor power-efficiency class 1, i.e. the **E-cores** on hybrid CPUs (Intel 12th-gen+ P-cores + E-cores). Written with the same value as `PERFEPP` on a best-effort basis: older Windows builds or schemes that don't expose it don't fail the apply. Snapshotted and restored alongside `PERFEPP`. |
 | `PERFBOOSTMODE` | `be337238-0d82-4146-a960-4f3749d470c7` | `0` = Disabled, `1` = Enabled, `2` = Aggressive, `3` = Efficient Enabled, `4` = Efficient Aggressive, `5`/`6` = Aggressive / Efficient Aggressive At Guaranteed. |
+| `PROCTHROTTLEMAX` | `bc5038f7-23e0-4960-96da-33abaf5935ec` | Maximum processor state (`%`), from `OsPowerHint.max_cpu_pct` (`5..=100`). Reported back as `os_max_cpu_pct` in telemetry. |
+| `PROCTHROTTLEMAX1` | `bc5038f7-23e0-4960-96da-33abaf5935ed` | Same cap for processor power-efficiency class 1 (the **E-cores** on hybrid CPUs). Written with the same value on a best-effort basis. |
 | `PERFAUTONOMOUS` | `8baa4a8a-14c6-4451-8e8b-14bdbd197537` | **Read-only.** The daemon reports it as `os_autonomous_mode` in telemetry; it never writes it. |
+
+`PROCTHROTTLEMAX` / `PROCTHROTTLEMAX1` are snapshotted and restored together with the EPP / boost indices.
 
 ### Autonomous CPPC (`PERFAUTONOMOUS`)
 
@@ -287,6 +291,8 @@ How Windows uses these indices depends on whether the active scheme has Autonomo
 
 `msi-ec status` adds `Autonomous on` or `Autonomous off (PERFEPP inactive)` to the `OS Power` row. `msi-ec doctor` reports a `[WARN] os_power_autonomous` check when autonomous mode is off. The tray shows the live state under **Settings → Advanced → Windows Power Mode Limits**.
 
-> **Windows 11 Settings → Power Mode overlays:** the *Best power efficiency* / *Balanced* / *Best performance* slider applies an overlay on top of the active scheme, and the overlay can override the scheme's `PERFEPP` / `PERFBOOSTMODE` values. If the live readout doesn't match the configured per-budget limits, check the Power Mode slider. *Balanced* (no overlay) gives the most predictable results.
+The tray's **Boost Mode** dropdown adapts to this: with Autonomous CPPC enabled it offers only `0: Off`, `1: On`, `5: Aggr. Guar.` and `6: Eff. Aggr. Guar.` (and shows a stored `2..=4` as e.g. `On (stored: 2 Aggressive)` without changing it); otherwise it lists all of `0..=6` with numbered labels.
+
+> **Windows 11 Settings → Power Mode overlays:** the *Best power efficiency* / *Balanced* / *Best performance* slider applies an overlay on top of the active scheme, and the overlay can override the scheme's `PERFEPP` / `PERFBOOSTMODE` / `PROCTHROTTLEMAX` values written to `SCHEME_CURRENT`. *Balanced* (no overlay) gives the most predictable results. The daemon probes the effective overlay at runtime (`PowerGetEffectiveOverlayScheme`, falling back to `PowerGetActualOverlayScheme`, loaded dynamically from `powrprof.dll`) and reports it as `os_power_overlay` (`balanced`, `best_power_efficiency`, `best_performance` or `custom`). `msi-ec status` shows it as `Overlay <label>` (with `Max CPU <pct>%`) in the `OS Power` row, `msi-ec doctor` emits a `[WARN] os_power_overlay` check whenever it is not `balanced`, and the tray shows an amber warning in **Settings → Advanced**.
 
 Original AC/DC power-scheme indices are snapshotted before the first write and restored automatically on daemon shutdown, `save_config` / `reload` when `os_power_hints_enabled` is turned off, or revert. See [`docs/diagnostics.md`](diagnostics.md) and [`docs/tray-gui.md`](tray-gui.md) for configuration and live UI readouts.

@@ -56,7 +56,7 @@
   - [x] **Foreground app rules:** Automatically switch to `quiet` or `uncapped` budget for configured `.exe` names.
   - [x] **Quiet hours schedule:** Automatically prefer `quiet` budget during configured local hours.
 - **Optional OS-Level Actuators:**
-  - [x] `OsPowerHint` (`PERFEPP` / `PERFBOOSTMODE` via `PowerWriteACValueIndex` / `PowerWriteDCValueIndex` — opt-in via `os_power_hints_enabled`, see [`docs/diagnostics.md`](diagnostics.md)).
+  - [x] `OsPowerHint` (`PERFEPP` / `PERFBOOSTMODE` / `PROCTHROTTLEMAX` via `PowerWriteACValueIndex` / `PowerWriteDCValueIndex` — opt-in via `os_power_hints_enabled`, see [`docs/diagnostics.md`](diagnostics.md)).
 
 ---
 
@@ -120,4 +120,5 @@
 
 - [ ] **`winget-pkgs` & Code Signing (Phase 11b follow-ups):** First `winget-pkgs` submission after the `v0.1.0` tag, SignPath Foundation OSS signing application, and shipping the PowerToys CmdPal MSIX as a separate release asset.
 - [ ] **Hardware-Verified Optional Toggles (Phase 13 queued):** Expose Webcam kill-switch and USB Power Share in Device Controls once verified on real hardware via `BoardCapabilities`.
+- [ ] **Optional PowerToys Command Palette installer toggle (deferred):** Let the Inno Setup installer optionally install the CmdPal extension, either as a signed `.msix` (needs a trusted code-signing certificate) or behind a Developer-Mode-gated `[Tasks]` checkbox (sideloading an unsigned package). Deferred for now; the extension stays a separate manual install (see [`docs/powertoys.md`](powertoys.md)).
 - [ ] **Additional EC Features (Phase B queued):** GPU MUX Switch, Mic/Speaker-Mute status LEDs, Firmware Windows-Key Lock, and Guided Battery Calibration Workflow as community board profiles are contributed.

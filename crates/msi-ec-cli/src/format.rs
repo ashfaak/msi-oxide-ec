@@ -156,11 +156,19 @@ fn os_power_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
         Some(false) => Some("Autonomous off (PERFEPP inactive)"),
         None => None,
     };
-    match (base, autonomous) {
-        (Some(b), Some(a)) => Some(format!("{b}  |  {a}")),
-        (Some(b), None) => Some(b),
-        (None, Some(a)) => Some(a.to_owned()),
-        (None, None) => None,
+    let mut parts: Vec<String> = Vec::new();
+    parts.extend(base);
+    parts.extend(autonomous.map(str::to_owned));
+    parts.extend(t.os_max_cpu_pct.map(|pct| format!("Max CPU {pct}%")));
+    parts.extend(
+        t.os_power_overlay
+            .as_deref()
+            .map(|label| format!("Overlay {label}")),
+    );
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("  |  "))
     }
 }
 
@@ -531,6 +539,8 @@ mod tests {
                 os_epp_percent: None,
                 os_boost_mode: None,
                 os_autonomous_mode: None,
+                os_max_cpu_pct: None,
+                os_power_overlay: None,
             },
             auto_mode_enabled: false,
             noise_budget: NoiseBudget::Quiet,
@@ -820,6 +830,28 @@ mod tests {
             out.contains("Boost Aggressive (2)  |  Autonomous off (PERFEPP inactive)"),
             "{out}"
         );
+
+        s.telemetry.os_max_cpu_pct = Some(80);
+        s.telemetry.os_power_overlay = Some("best_power_efficiency".into());
+        let out = render_status(&s);
+        assert!(
+            out.contains(
+                "Autonomous off (PERFEPP inactive)  |  Max CPU 80%  |  Overlay best_power_efficiency"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn os_power_row_max_cpu_and_overlay_only() {
+        let mut s = status();
+        s.telemetry.os_max_cpu_pct = Some(50);
+        let out = render_status(&s);
+        assert!(out.contains("OS Power      Max CPU 50%"), "{out}");
+        s.telemetry.os_max_cpu_pct = None;
+        s.telemetry.os_power_overlay = Some("balanced".into());
+        let out = render_status(&s);
+        assert!(out.contains("OS Power      Overlay balanced"), "{out}");
     }
 
     #[test]

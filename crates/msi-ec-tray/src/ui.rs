@@ -1195,7 +1195,7 @@ impl TrayApp {
                         self.wizard_open = true;
                     }
                 }
-                egui::ScrollArea::vertical().show(ui, |ui| {
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     card_frame(p).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         if self.wizard_open {
@@ -1354,7 +1354,7 @@ impl TrayApp {
             self.draft_wizard_dismissed,
         );
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             // Guided onboarding (Trial Mode / newly committed draft board).
             if wizard_visible {
                 let summary = st.onboarding.clone();
@@ -2622,7 +2622,7 @@ impl TrayApp {
             }
         }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.draw_unsaved_bar(ui, p, &board, in_standby);
 
             card_frame(p).show(ui, |ui| {
@@ -3136,11 +3136,12 @@ impl TrayApp {
         let in_standby = latest_status.is_none() && standby.is_some();
         let board = effective_board_profile(caps.as_ref());
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             self.draw_unsaved_bar(ui, p, &board, in_standby);
 
             // 1. Appearance & Windows Startup Card.
             card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     egui::RichText::new("Appearance & Windows Startup")
                         .size(14.0)
@@ -3178,6 +3179,7 @@ impl TrayApp {
 
             // 2. Smart Automation Card.
             card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(
                     egui::RichText::new("Smart Automation (User Session)")
                         .size(14.0)
@@ -3307,6 +3309,7 @@ impl TrayApp {
 
             // 3. Diagnostics Card.
             card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new("Diagnostics").size(14.0).strong());
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
@@ -3369,6 +3372,7 @@ impl TrayApp {
 
             // 4. Collapsible Advanced Policy Limits Card.
             card_frame(p).show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 egui::CollapsingHeader::new(
                     egui::RichText::new("Advanced — Automation & Policy Limits")
                         .size(14.0)
@@ -3410,6 +3414,12 @@ impl TrayApp {
                         if let Some(text) = autonomous_status_label(autonomous_live) {
                             ui.label(egui::RichText::new(text).size(11.5).color(p.text_muted));
                         }
+                        let overlay_live = latest_status
+                            .as_ref()
+                            .and_then(|s| s.telemetry.os_power_overlay.clone());
+                        if let Some(warn) = os_power_overlay_warning(overlay_live.as_deref()) {
+                            ui.label(egui::RichText::new(warn).size(11.5).color(COL_UNCAPPED));
+                        }
                         ui.add_space(4.0);
                         ui.add_enabled_ui(self.daemon_cfg.os_power_hints_enabled, |ui| {
                             ui.label(
@@ -3422,35 +3432,43 @@ impl TrayApp {
                                 "Per-budget PERFEPP (0% = max performance, 100% = max efficiency; also written to PERFEPP1 for hybrid P-core/E-core CPUs) and PERFBOOSTMODE (0 = Disabled, 1 = Enabled, 2 = Aggressive, ..6). When PERFAUTONOMOUS = 1 (Autonomous CPPC), PERFEPP steers boost aggressiveness while PERFBOOSTMODE 1..=4 all act as Boost Enabled. Greyed out when 'Sync Windows power mode' is disabled.",
                             );
                             egui::Grid::new("os_power_limits_grid")
-                                .num_columns(3)
+                                .num_columns(4)
                                 .spacing([12.0, 4.0])
                                 .show(ui, |ui| {
                                     ui.label(egui::RichText::new("Profile").size(11.5).color(p.text_muted));
                                     ui.label(egui::RichText::new("EPP (0-100%)").size(11.5).color(p.text_muted));
                                     ui.label(egui::RichText::new("Boost Mode").size(11.5).color(p.text_muted));
+                                    ui.label(egui::RichText::new("Max CPU (%)").size(11.5).color(p.text_muted))
+                                        .on_hover_text(
+                                            "Maximum processor state written to PROCTHROTTLEMAX (and best-effort PROCTHROTTLEMAX1 for the E-cores on hybrid CPUs), 5-100%. 100% = no cap. config.toml: os_max_cpu_pct_quiet / _balanced / _uncapped.",
+                                        );
                                     ui.end_row();
 
-                                    let rows: [(&str, &str, &mut u8, &mut u8); 3] = [
+                                    let boost_options = os_boost_dropdown_options(autonomous_live);
+                                    let rows: [(&str, &str, &mut u8, &mut u8, &mut u8); 3] = [
                                         (
                                             "Quiet",
                                             "os_epp_quiet / os_boost_quiet",
                                             &mut self.daemon_cfg.os_epp_quiet,
                                             &mut self.daemon_cfg.os_boost_quiet,
+                                            &mut self.daemon_cfg.os_max_cpu_pct_quiet,
                                         ),
                                         (
                                             "Balanced",
                                             "os_epp_balanced / os_boost_balanced",
                                             &mut self.daemon_cfg.os_epp_balanced,
                                             &mut self.daemon_cfg.os_boost_balanced,
+                                            &mut self.daemon_cfg.os_max_cpu_pct_balanced,
                                         ),
                                         (
                                             "Uncapped",
                                             "os_epp_uncapped / os_boost_uncapped",
                                             &mut self.daemon_cfg.os_epp_uncapped,
                                             &mut self.daemon_cfg.os_boost_uncapped,
+                                            &mut self.daemon_cfg.os_max_cpu_pct_uncapped,
                                         ),
                                     ];
-                                    for (label, id, epp, boost) in rows {
+                                    for (label, id, epp, boost, max_cpu) in rows {
                                         ui.label(label);
                                         ui.add(
                                             egui::DragValue::new(epp)
@@ -3458,16 +3476,28 @@ impl TrayApp {
                                                 .suffix("%"),
                                         );
                                         egui::ComboBox::from_id_salt(id)
-                                            .selected_text(os_boost_label(*boost))
+                                            .selected_text(os_boost_selected_text(
+                                                *boost,
+                                                autonomous_live,
+                                            ))
                                             .show_ui(ui, |ui| {
-                                                for mode in 0u8..=6 {
-                                                    ui.selectable_value(
-                                                        boost,
-                                                        mode,
-                                                        os_boost_label(mode),
-                                                    );
+                                                for &mode in boost_options {
+                                                    let text = if autonomous_live == Some(true) {
+                                                        os_boost_autonomous_label(mode)
+                                                    } else {
+                                                        os_boost_numbered_label(mode).to_owned()
+                                                    };
+                                                    ui.selectable_value(boost, mode, text);
                                                 }
                                             });
+                                        ui.add(
+                                            egui::DragValue::new(max_cpu)
+                                                .range(5..=100)
+                                                .suffix("%"),
+                                        )
+                                        .on_hover_text(
+                                            "PROCTHROTTLEMAX / PROCTHROTTLEMAX1 (maximum processor state) for this budget.",
+                                        );
                                         ui.end_row();
                                     }
                                 });
@@ -4748,12 +4778,76 @@ fn os_boost_label(b: u8) -> &'static str {
     }
 }
 
+/// Numbered `PERFBOOSTMODE` label for the Boost Mode dropdown (non-autonomous / unknown).
+fn os_boost_numbered_label(b: u8) -> &'static str {
+    match b {
+        0 => "0: Off",
+        1 => "1: Enabled",
+        2 => "2: Aggressive",
+        3 => "3: Eff. Enabled",
+        4 => "4: Eff. Aggressive",
+        5 => "5: Aggr. Guar.",
+        6 => "6: Eff. Aggr. Guar.",
+        _ => "Custom",
+    }
+}
+
+/// Boost Mode label under Autonomous CPPC, where `PERFBOOSTMODE` `1..=4` all act as
+/// "Boost On". Stored `2..=4` values are shown verbatim so they stay visible and intact.
+fn os_boost_autonomous_label(b: u8) -> String {
+    match b {
+        0 => "0: Off".to_owned(),
+        1 => "1: On".to_owned(),
+        2..=4 => format!("On (stored: {b} {})", os_boost_label(b)),
+        _ => os_boost_numbered_label(b).to_owned(),
+    }
+}
+
+/// Boost Mode dropdown choices: under Autonomous CPPC only the distinct behaviours
+/// (`0` Off, `1` On, `5`/`6` at-guaranteed variants); otherwise all of `0..=6`.
+fn os_boost_dropdown_options(autonomous: Option<bool>) -> &'static [u8] {
+    if autonomous == Some(true) {
+        &[0, 1, 5, 6]
+    } else {
+        &[0, 1, 2, 3, 4, 5, 6]
+    }
+}
+
+/// Selected text for the Boost Mode dropdown given the live autonomous mode.
+fn os_boost_selected_text(b: u8, autonomous: Option<bool>) -> String {
+    if autonomous == Some(true) {
+        os_boost_autonomous_label(b)
+    } else {
+        os_boost_numbered_label(b).to_owned()
+    }
+}
+
+/// Human label for a daemon `os_power_overlay` wire value.
+fn os_power_overlay_label(ov: &str) -> &'static str {
+    match ov {
+        "balanced" => "Balanced",
+        "best_power_efficiency" => "Best power efficiency",
+        "best_performance" => "Best performance",
+        _ => "Custom",
+    }
+}
+
+/// Amber warning shown when the Windows Settings Power mode overlay is not Balanced.
+fn os_power_overlay_warning(ov: Option<&str>) -> Option<String> {
+    let ov = ov?;
+    (ov != "balanced").then(|| {
+        format!(
+            "⚠ Windows Power mode is '{}': its overlay can override EPP/Boost/Max CPU writes. \
+             Set Settings > System > Power & battery > Power mode to Balanced.",
+            os_power_overlay_label(ov)
+        )
+    })
+}
+
 /// Live `PERFAUTONOMOUS` (Autonomous CPPC) status line for Settings -> Advanced.
 fn autonomous_status_label(mode: Option<bool>) -> Option<&'static str> {
     match mode {
-        Some(true) => {
-            Some("Autonomous CPPC: Enabled (PERFEPP/PERFEPP1 active; Boost 1-4 behave identically)")
-        }
+        Some(true) => Some("Autonomous CPPC: Enabled — boost strength follows EPP"),
         Some(false) => {
             Some("Autonomous CPPC: Disabled (PERFEPP ignored; Boost Enabled vs Aggressive active)")
         }
@@ -4762,12 +4856,20 @@ fn autonomous_status_label(mode: Option<bool>) -> Option<&'static str> {
 }
 
 fn format_os_power(t: &TelemetrySnapshot) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
     match (t.os_epp_percent, t.os_boost_mode) {
-        (Some(epp), Some(b)) => Some(format!("EPP {epp}% • Boost: {}", os_boost_label(b))),
-        (Some(epp), None) => Some(format!("EPP {epp}%")),
-        (None, Some(b)) => Some(format!("Boost: {}", os_boost_label(b))),
-        (None, None) => None,
+        (Some(epp), Some(b)) => parts.push(format!("EPP {epp}% • Boost: {}", os_boost_label(b))),
+        (Some(epp), None) => parts.push(format!("EPP {epp}%")),
+        (None, Some(b)) => parts.push(format!("Boost: {}", os_boost_label(b))),
+        (None, None) => {}
     }
+    if let Some(pct) = t.os_max_cpu_pct {
+        parts.push(format!("Max CPU {pct}%"));
+    }
+    if let Some(ov) = t.os_power_overlay.as_deref() {
+        parts.push(format!("Overlay: {}", os_power_overlay_label(ov)));
+    }
+    (!parts.is_empty()).then(|| parts.join(" • "))
 }
 
 fn format_battery_health(t: &TelemetrySnapshot) -> Option<String> {
@@ -4822,6 +4924,8 @@ mod tests {
                 os_epp_percent: None,
                 os_boost_mode: None,
                 os_autonomous_mode: None,
+                os_max_cpu_pct: None,
+                os_power_overlay: None,
             },
             auto_mode_enabled,
             noise_budget,
@@ -5195,6 +5299,84 @@ mod tests {
         assert!(autonomous_status_label(Some(false))
             .unwrap()
             .starts_with("Autonomous CPPC: Disabled"));
+    }
+
+    #[test]
+    fn os_boost_numbered_labels() {
+        let expected = [
+            "0: Off",
+            "1: Enabled",
+            "2: Aggressive",
+            "3: Eff. Enabled",
+            "4: Eff. Aggressive",
+            "5: Aggr. Guar.",
+            "6: Eff. Aggr. Guar.",
+        ];
+        for (b, want) in (0u8..=6).zip(expected) {
+            assert_eq!(os_boost_numbered_label(b), want);
+        }
+        assert_eq!(os_boost_numbered_label(7), "Custom");
+        assert_eq!(os_boost_dropdown_options(None), &[0, 1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            os_boost_dropdown_options(Some(false)),
+            &[0, 1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn os_boost_autonomous_labels_keep_stored_values_visible() {
+        assert_eq!(os_boost_autonomous_label(0), "0: Off");
+        assert_eq!(os_boost_autonomous_label(1), "1: On");
+        assert_eq!(os_boost_autonomous_label(2), "On (stored: 2 Aggressive)");
+        assert_eq!(os_boost_autonomous_label(3), "On (stored: 3 Eff. Enabled)");
+        assert_eq!(
+            os_boost_autonomous_label(4),
+            "On (stored: 4 Eff. Aggressive)"
+        );
+        assert_eq!(os_boost_autonomous_label(5), "5: Aggr. Guar.");
+        assert_eq!(os_boost_autonomous_label(6), "6: Eff. Aggr. Guar.");
+        assert_eq!(os_boost_dropdown_options(Some(true)), &[0, 1, 5, 6]);
+        // Selected-text helper switches on autonomous mode.
+        assert_eq!(
+            os_boost_selected_text(2, Some(true)),
+            "On (stored: 2 Aggressive)"
+        );
+        assert_eq!(os_boost_selected_text(2, Some(false)), "2: Aggressive");
+        assert_eq!(os_boost_selected_text(2, None), "2: Aggressive");
+        assert!(autonomous_status_label(Some(true))
+            .unwrap()
+            .contains("boost strength follows EPP"));
+    }
+
+    #[test]
+    fn os_power_overlay_label_formatting() {
+        assert_eq!(os_power_overlay_label("balanced"), "Balanced");
+        assert_eq!(
+            os_power_overlay_label("best_power_efficiency"),
+            "Best power efficiency"
+        );
+        assert_eq!(
+            os_power_overlay_label("best_performance"),
+            "Best performance"
+        );
+        assert_eq!(os_power_overlay_label("custom"), "Custom");
+        assert_eq!(os_power_overlay_warning(None), None);
+        assert_eq!(os_power_overlay_warning(Some("balanced")), None);
+        let w = os_power_overlay_warning(Some("best_performance")).unwrap();
+        assert!(
+            w.contains("Best performance") && w.contains("Balanced"),
+            "{w}"
+        );
+
+        let mut st = sample_status(true, NoiseBudget::Balanced);
+        st.telemetry.os_epp_percent = Some(50);
+        st.telemetry.os_boost_mode = Some(2);
+        st.telemetry.os_max_cpu_pct = Some(80);
+        st.telemetry.os_power_overlay = Some("best_power_efficiency".into());
+        assert_eq!(
+            format_os_power(&st.telemetry).as_deref(),
+            Some("EPP 50% • Boost: Aggressive • Max CPU 80% • Overlay: Best power efficiency")
+        );
     }
 
     #[test]

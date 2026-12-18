@@ -419,6 +419,8 @@ mod tests {
                 os_epp_percent: None,
                 os_boost_mode: None,
                 os_autonomous_mode: None,
+                os_max_cpu_pct: None,
+                os_power_overlay: None,
             },
             auto_mode_enabled: true,
             noise_budget: NoiseBudget::Balanced,

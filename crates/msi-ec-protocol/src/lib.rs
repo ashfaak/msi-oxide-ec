@@ -158,6 +158,10 @@ pub struct OsPowerHint {
     /// EfficientAggressiveAtGuaranteed). Takes precedence over `boost_enabled`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boost_mode: Option<u8>,
+    /// Maximum processor state (`PROCTHROTTLEMAX` / `PROCTHROTTLEMAX1`), `5..=100` %.
+    /// `None` leaves the OS value untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cpu_pct: Option<u8>,
 }
 
 /// Wire form of a 7-point fan curve (mirrors `msi_ec_core::FanCurve`, which
@@ -275,6 +279,13 @@ pub struct TelemetrySnapshot {
     /// aggressiveness; `PERFBOOSTMODE` `1..=4` all act as Boost Enabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_autonomous_mode: Option<bool>,
+    /// Active Windows power-scheme `PROCTHROTTLEMAX` (maximum processor state, %).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_max_cpu_pct: Option<u8>,
+    /// Effective Windows Settings "Power mode" overlay: `"balanced"`,
+    /// `"best_power_efficiency"`, `"best_performance"` or `"custom"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_power_overlay: Option<String>,
 }
 
 /// Full daemon status: telemetry plus policy state.
@@ -812,6 +823,8 @@ mod tests {
             os_epp_percent: None,
             os_boost_mode: None,
             os_autonomous_mode: None,
+            os_max_cpu_pct: None,
+            os_power_overlay: None,
         }
     }
 
@@ -1084,6 +1097,36 @@ mod tests {
     }
 
     #[test]
+    fn os_max_cpu_and_overlay_roundtrip_and_backward_compatible() {
+        let with = TelemetrySnapshot {
+            os_max_cpu_pct: Some(80),
+            os_power_overlay: Some("best_power_efficiency".into()),
+            ..sample_telemetry()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["os_max_cpu_pct"], 80);
+        assert_eq!(v["os_power_overlay"], "best_power_efficiency");
+        roundtrip(&with);
+        roundtrip(&StatusSnapshot {
+            telemetry: with,
+            ..sample_status()
+        });
+
+        // Omitted when unknown; an older daemon payload without the keys parses as `None`.
+        let without = sample_telemetry();
+        let mut v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("os_max_cpu_pct").is_none());
+        assert!(v.get("os_power_overlay").is_none());
+        let obj = v.as_object_mut().unwrap();
+        obj.remove("os_max_cpu_pct");
+        obj.remove("os_power_overlay");
+        let back: TelemetrySnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(back.os_max_cpu_pct, None);
+        assert_eq!(back.os_power_overlay, None);
+        assert_eq!(back, without);
+    }
+
+    #[test]
     fn fan_target_wire_names() {
         assert_eq!(FanTarget::default(), FanTarget::Cpu);
         assert_eq!(serde_json::to_value(FanTarget::Cpu).unwrap(), json!("cpu"));
@@ -1324,6 +1367,7 @@ mod tests {
             epp_percent: Some(33),
             boost_enabled: Some(false),
             boost_mode: Some(2),
+            max_cpu_pct: Some(80),
         });
         let p: OsPowerHint = serde_json::from_value(json!({})).unwrap();
         assert_eq!(
@@ -1332,8 +1376,34 @@ mod tests {
                 epp_percent: None,
                 boost_enabled: None,
                 boost_mode: None,
+                max_cpu_pct: None,
             }
         );
+    }
+
+    #[test]
+    fn os_power_hint_max_cpu_roundtrip_and_backward_compatible() {
+        let with = OsPowerHint {
+            epp_percent: Some(70),
+            boost_enabled: None,
+            boost_mode: Some(1),
+            max_cpu_pct: Some(50),
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["max_cpu_pct"], 50);
+        roundtrip(&with);
+
+        // Omitted when `None`; an older payload without the key parses as `None`.
+        let without = OsPowerHint {
+            max_cpu_pct: None,
+            ..with.clone()
+        };
+        let v = serde_json::to_value(&without).unwrap();
+        assert!(v.get("max_cpu_pct").is_none());
+        let back: OsPowerHint =
+            serde_json::from_value(json!({"epp_percent": 70, "boost_mode": 1})).unwrap();
+        assert_eq!(back.max_cpu_pct, None);
+        assert_eq!(back, without);
     }
 
     #[test]
