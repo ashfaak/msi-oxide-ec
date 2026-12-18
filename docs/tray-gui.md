@@ -4,7 +4,7 @@
 
 ## CLI flags
 
-Launching `msi-ec-tray.exe` with no arguments opens the GUI directly with no console window; closing the window hides it to the system tray. A single-instance guard (`Local\msi-oxide-ec-tray` mutex) prevents duplicate tray icons and focuses the existing dashboard window if launched again interactively, while `tray-icon` automatically restores the icon after an Explorer restart (`TaskbarCreated`).
+Launching `msi-ec-tray.exe` with no arguments starts a lightweight Win32 tray host (`GetMessageW` loop, ~0% idle CPU and no OpenGL context) and opens the Dashboard window as an on-demand child process (`--dashboard-window`). Closing the window exits that child process cleanly—releasing all GPU/OpenGL memory—while the tray host keeps running in the system tray, updating the tray icon/tooltip and pushing `ContextHint` signals. Single-instance guards (`Local\msi-oxide-ec-tray` and `Local\msi-oxide-ec-dashboard`) prevent duplicate tray icons or windows and focus the existing dashboard if launched again interactively, while `tray-icon` automatically restores the icon after an Explorer restart (`TaskbarCreated`).
 
 | Flag | Purpose |
 |---|---|
@@ -26,7 +26,7 @@ The tray icon is rendered programmatically at 32×32 RGBA as a radial gauge arc 
 - **Cyan/Violet (full ring + center dot):** `Auto-Mode` active
 - **Slate gray (hollow ring):** Daemon disconnected
 
-Right-clicking the tray icon shows a live status header (including override end clock time) and quick actions (`Open Dashboard`, `Resume Auto`, `Profile: Quiet`, `Profile: Balanced`, `Profile: Uncapped`, `Toggle Cooler Boost`, `Quit`). Double-clicking or left-clicking the tray icon opens the dashboard window; closing the window hides it back to the tray.
+Right-clicking the tray icon shows a live status header (including override end clock time) and quick actions (`Open Dashboard`, `Resume Auto`, `Profile: Quiet`, `Profile: Balanced`, `Profile: Uncapped`, `Toggle Cooler Boost`, `Quit`). Double-clicking or left-clicking the tray icon opens or focuses the on-demand dashboard window; closing the window exits the UI child process back to the lightweight tray host.
 
 ## 3-tab `egui` window ("Oxide EC")
 

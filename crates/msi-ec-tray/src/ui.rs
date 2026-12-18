@@ -256,7 +256,6 @@ pub struct SharedState {
     pub rules: TrayRulesConfig,
     pub last_session: SessionContext,
     pub last_hint: Option<ContextHint>,
-    pub window_visible: bool,
     pub quitting: bool,
     pub hwnd: Option<isize>,
     pub egui_ctx: Option<egui::Context>,
@@ -268,7 +267,7 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    pub fn new(pipe_name: String, window_visible: bool) -> Self {
+    pub fn new(pipe_name: String) -> Self {
         Self {
             pipe_name,
             latest_status: None,
@@ -277,7 +276,6 @@ impl SharedState {
             rules: TrayRulesConfig::load_or_default(),
             last_session: SessionContext::default(),
             last_hint: None,
-            window_visible,
             quitting: false,
             hwnd: None,
             egui_ctx: None,
@@ -308,13 +306,18 @@ impl SharedState {
 pub fn win32_show_window(hwnd: Option<isize>) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SetForegroundWindow, ShowWindowAsync, SW_SHOWNORMAL,
+        IsIconic, SetForegroundWindow, ShowWindowAsync, SW_RESTORE, SW_SHOWNORMAL,
     };
     if let Some(h) = hwnd {
         // SAFETY: `h` is the application's own top-level HWND from CreationContext.
         unsafe {
             let hwnd = HWND(h as *mut _);
-            let _ = ShowWindowAsync(hwnd, SW_SHOWNORMAL);
+            let cmd = if IsIconic(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOWNORMAL
+            };
+            let _ = ShowWindowAsync(hwnd, cmd);
             let _ = SetForegroundWindow(hwnd);
         }
     }
@@ -322,21 +325,6 @@ pub fn win32_show_window(hwnd: Option<isize>) {
 
 #[cfg(not(windows))]
 pub fn win32_show_window(_hwnd: Option<isize>) {}
-
-#[cfg(windows)]
-pub fn win32_hide_window(hwnd: Option<isize>) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
-    if let Some(h) = hwnd {
-        // SAFETY: `h` is the application's own top-level HWND from CreationContext.
-        unsafe {
-            let _ = ShowWindowAsync(HWND(h as *mut _), SW_HIDE);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn win32_hide_window(_hwnd: Option<isize>) {}
 
 #[cfg(windows)]
 pub fn win32_close_window(hwnd: Option<isize>) {
@@ -391,7 +379,6 @@ fn card_frame(p: &ThemePalette) -> egui::Frame {
 
 pub struct TrayApp {
     pub shared: Arc<Mutex<SharedState>>,
-    pub tray: Option<TrayHandles>,
     tab: ActiveTab,
     theme_mode: ThemeMode,
     applied_light: Option<bool>,
@@ -414,17 +401,10 @@ pub struct TrayApp {
     start_at_login: bool,
     preview_test_until: Option<Instant>,
     toast: Option<Toast>,
-    hide_after_first_frame: bool,
-    frames_rendered: u32,
 }
 
 impl TrayApp {
-    pub fn new(
-        cc: &eframe::CreationContext<'_>,
-        shared: Arc<Mutex<SharedState>>,
-        tray: Option<TrayHandles>,
-        start_minimized: bool,
-    ) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, shared: Arc<Mutex<SharedState>>) -> Self {
         let is_light = crate::startup::system_prefers_light_theme();
         let palette = if is_light {
             ThemePalette::light()
@@ -448,7 +428,6 @@ impl TrayApp {
         }
         Self {
             shared,
-            tray,
             tab: ActiveTab::Dashboard,
             theme_mode: ThemeMode::System,
             applied_light: Some(is_light),
@@ -469,8 +448,6 @@ impl TrayApp {
             start_at_login: crate::startup::is_startup_enabled(),
             preview_test_until: None,
             toast: None,
-            hide_after_first_frame: start_minimized,
-            frames_rendered: 0,
         }
     }
 
@@ -578,61 +555,7 @@ impl TrayApp {
         }
     }
 
-    fn sync_tray_visuals(&mut self) {
-        let (visual_state, tooltip, menu_status) = {
-            let g = self.shared.lock().unwrap();
-            let vs = g.visual_state();
-            match &g.latest_status {
-                Some(st) => {
-                    let mode = if st.telemetry.cooler_boost {
-                        "Cooler Boost"
-                    } else if st.auto_mode_enabled {
-                        "Auto"
-                    } else {
-                        match st.noise_budget {
-                            NoiseBudget::Quiet => "Quiet",
-                            NoiseBudget::Balanced => "Balanced",
-                            NoiseBudget::Uncapped => "Uncapped",
-                        }
-                    };
-                    let override_tag = st
-                        .active_override_remaining_secs
-                        .map(|rem| format!(" (Auto at {})", format_end_clock(local_time_hm(), rem)))
-                        .unwrap_or_default();
-                    let tip = format!(
-                        "Oxide EC: {mode}{override_tag} | {}°C | {} RPM | {}",
-                        st.telemetry.cpu_temp_c,
-                        st.telemetry.fan_rpm,
-                        perf_mode_label(st.telemetry.shift_mode)
-                    );
-                    let menu_str = format!(
-                        "{mode}{override_tag} • {}°C • {} RPM",
-                        st.telemetry.cpu_temp_c, st.telemetry.fan_rpm
-                    );
-                    (vs, tip, menu_str)
-                }
-                None => (
-                    vs,
-                    "Oxide EC: disconnected".to_owned(),
-                    "Oxide EC: disconnected".to_owned(),
-                ),
-            }
-        };
-
-        if let Some(tray) = &mut self.tray {
-            let _ = tray.tray_icon.set_tooltip(Some(tooltip));
-            if tray.last_menu_status != menu_status {
-                tray.status_item.set_text(&menu_status);
-                tray.last_menu_status = menu_status;
-            }
-            if tray.last_visual_state != visual_state {
-                if let Ok(icon) = build_tray_icon(visual_state) {
-                    let _ = tray.tray_icon.set_icon(Some(icon));
-                    tray.last_visual_state = visual_state;
-                }
-            }
-        }
-    }
+    // Tray visual synchronization is handled by the Win32 tray host via `sync_tray_handles`.
 
     fn draw_header(
         &mut self,
@@ -2279,37 +2202,11 @@ impl TrayApp {
 
 impl eframe::App for TrayApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.sync_tray_visuals();
-
         let pending_msg = self.shared.lock().unwrap().last_action_msg.take();
         if let Some(msg) = pending_msg {
             let is_err = msg.contains("failed") || msg.contains("mismatch");
             self.show_toast(msg, is_err);
         }
-
-        if ctx.input(|i| i.viewport().close_requested()) {
-            let (quitting, hwnd) = {
-                let g = self.shared.lock().unwrap();
-                (g.quitting, g.hwnd)
-            };
-            if !quitting {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.shared.lock().unwrap().window_visible = false;
-                win32_hide_window(hwnd);
-            }
-        }
-
-        if self.hide_after_first_frame && self.frames_rendered >= 1 {
-            self.hide_after_first_frame = false;
-            let hwnd = {
-                let mut g = self.shared.lock().unwrap();
-                g.window_visible = false;
-                g.hwnd
-            };
-            win32_hide_window(hwnd);
-        }
-        self.frames_rendered = self.frames_rendered.saturating_add(1);
 
         let palette = self.current_palette(ctx);
         let status_snap = self.shared.lock().unwrap().latest_status.clone();
@@ -2349,8 +2246,61 @@ impl eframe::App for TrayApp {
 
         self.draw_toast(ctx, &palette);
 
-        if self.shared.lock().unwrap().window_visible {
-            ctx.request_repaint_after(Duration::from_millis(500));
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+/// Updates the Win32 tray icon, tooltip, and status menu item from the latest
+/// daemon status snapshot.
+pub fn sync_tray_handles(
+    tray: &mut TrayHandles,
+    status: Option<&StatusSnapshot>,
+    visual_state: TrayVisualState,
+) {
+    let (tooltip, menu_status) = match status {
+        Some(st) => {
+            let mode = if st.telemetry.cooler_boost {
+                "Cooler Boost"
+            } else if st.auto_mode_enabled {
+                "Auto"
+            } else {
+                match st.noise_budget {
+                    NoiseBudget::Quiet => "Quiet",
+                    NoiseBudget::Balanced => "Balanced",
+                    NoiseBudget::Uncapped => "Uncapped",
+                }
+            };
+            let override_tag = st
+                .active_override_remaining_secs
+                .map(|rem| format!(" (Auto at {})", format_end_clock(local_time_hm(), rem)))
+                .unwrap_or_default();
+            let tip = format!(
+                "Oxide EC: {mode}{override_tag} | {}°C | {} RPM | {}",
+                st.telemetry.cpu_temp_c,
+                st.telemetry.fan_rpm,
+                perf_mode_label(st.telemetry.shift_mode)
+            );
+            let menu_str = format!(
+                "{mode}{override_tag} • {}°C • {} RPM",
+                st.telemetry.cpu_temp_c, st.telemetry.fan_rpm
+            );
+            (tip, menu_str)
+        }
+        None => (
+            "Oxide EC: disconnected".to_owned(),
+            "Oxide EC: disconnected".to_owned(),
+        ),
+    };
+
+    let _ = tray.tray_icon.set_tooltip(Some(tooltip));
+    if tray.last_menu_status != menu_status {
+        tray.status_item.set_text(&menu_status);
+        tray.last_menu_status = menu_status;
+    }
+    if tray.last_visual_state != visual_state {
+        if let Ok(icon) = build_tray_icon(visual_state) {
+            let _ = tray.tray_icon.set_icon(Some(icon));
+            tray.last_visual_state = visual_state;
         }
     }
 }

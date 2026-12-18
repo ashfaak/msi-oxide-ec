@@ -1,65 +1,24 @@
-//! Single-instance guard for `msi-ec-tray`.
+//! Single-instance guards for `msi-ec-tray` (tray host & dashboard window).
 //!
-//! The first instance owns the named mutex `Local\msi-oxide-ec-tray` and
-//! waits on two auto-reset events:
+//! Each role owns a named mutex and waits on two auto-reset events:
 //!
-//! * `Local\msi-oxide-ec-tray-show`: a second launch finds the mutex already
-//!   present, optionally signals this event so the running instance brings
-//!   its dashboard to the front, and exits.
-//! * `Local\msi-oxide-ec-tray-quit`: `msi-ec-tray --quit` (e.g. from the
-//!   installer / uninstaller) signals this event so the running instance
-//!   shuts down exactly like the tray menu's *Quit*.
+//! * `Local\msi-oxide-ec-tray` (`-show`, `-quit`): the resident Win32 tray host.
+//! * `Local\msi-oxide-ec-dashboard` (`-show`, `-quit`): the on-demand egui
+//!   dashboard window child process.
 //!
 //! Explorer restarts (`TaskbarCreated`) are handled natively by `tray-icon`.
 
-use std::sync::{Arc, Mutex};
-
-use crate::ui::SharedState;
-
-/// Result of [`acquire`].
 pub enum InstanceGuard {
-    /// This process is the only tray instance; keep the guard alive until exit.
+    /// This process is the only instance for its role; keep alive until exit.
     Primary(PrimaryGuard),
-    /// Another tray instance is already running; this process should exit.
+    /// Another instance is already running; this process should exit.
     Secondary,
-}
-
-/// Shows the dashboard from a non-UI thread (same path as a tray click).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn show_dashboard(shared: &Arc<Mutex<SharedState>>) {
-    let (hwnd, egui_ctx) = {
-        let mut g = shared.lock().unwrap();
-        if g.quitting {
-            return;
-        }
-        g.window_visible = true;
-        (g.hwnd, g.egui_ctx.clone())
-    };
-    crate::ui::win32_show_window(hwnd);
-    if let Some(ctx) = egui_ctx {
-        ctx.request_repaint();
-    }
-}
-
-/// Quits the app from a non-UI thread (same path as the tray menu's *Quit*).
-#[cfg_attr(not(windows), allow(dead_code))]
-fn quit_app(shared: &Arc<Mutex<SharedState>>) {
-    let (hwnd, egui_ctx) = {
-        let mut g = shared.lock().unwrap();
-        g.quitting = true;
-        (g.hwnd, g.egui_ctx.clone())
-    };
-    crate::ui::win32_show_window(hwnd);
-    crate::ui::win32_close_window(hwnd);
-    if let Some(ctx) = egui_ctx {
-        ctx.request_repaint();
-    }
 }
 
 #[cfg(windows)]
 mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
@@ -71,13 +30,31 @@ mod imp {
         CreateEventW, CreateMutexW, OpenEventW, OpenMutexW, SetEvent, WaitForMultipleObjects,
         EVENT_MODIFY_STATE, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 
-    use super::{quit_app, show_dashboard, InstanceGuard};
-    use crate::ui::SharedState;
+    use super::InstanceGuard;
 
-    const MUTEX_NAME: PCWSTR = w!("Local\\msi-oxide-ec-tray");
-    const SHOW_EVENT_NAME: PCWSTR = w!("Local\\msi-oxide-ec-tray-show");
-    const QUIT_EVENT_NAME: PCWSTR = w!("Local\\msi-oxide-ec-tray-quit");
+    #[derive(Clone, Copy)]
+    struct TargetNames {
+        mutex: PCWSTR,
+        show: PCWSTR,
+        quit: PCWSTR,
+        label: &'static str,
+    }
+
+    const TRAY_NAMES: TargetNames = TargetNames {
+        mutex: w!("Local\\msi-oxide-ec-tray"),
+        show: w!("Local\\msi-oxide-ec-tray-show"),
+        quit: w!("Local\\msi-oxide-ec-tray-quit"),
+        label: "msi-ec-tray",
+    };
+
+    const DASHBOARD_NAMES: TargetNames = TargetNames {
+        mutex: w!("Local\\msi-oxide-ec-dashboard"),
+        show: w!("Local\\msi-oxide-ec-dashboard-show"),
+        quit: w!("Local\\msi-oxide-ec-dashboard-quit"),
+        label: "msi-ec-tray dashboard",
+    };
 
     /// How long [`request_quit`] waits for the primary to release its mutex.
     const QUIT_WAIT: Duration = Duration::from_millis(1500);
@@ -119,10 +96,13 @@ mod imp {
     }
 
     impl PrimaryGuard {
-        /// Spawns a thread that shows the dashboard whenever a second launch
-        /// signals the show event, and quits the app when `--quit` signals
-        /// the quit event. No-op if neither event could be created.
-        pub fn spawn_show_listener(&mut self, shared: Arc<Mutex<SharedState>>) {
+        /// Spawns a thread that invokes `on_show` whenever another process
+        /// signals the show event, and `on_quit` when quit is signalled.
+        pub fn spawn_listener(
+            &mut self,
+            on_show: impl Fn() + Send + 'static,
+            on_quit: impl Fn() + Send + 'static,
+        ) {
             if self.listener.is_some() {
                 return;
             }
@@ -148,10 +128,10 @@ mod imp {
                     }
                     let idx = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
                     match waits.get(idx).map(|(sig, _)| *sig) {
-                        Some(Signal::Show) => show_dashboard(&shared),
+                        Some(Signal::Show) => on_show(),
                         Some(Signal::Quit) => {
-                            tracing::info!("quit requested by another msi-ec-tray process");
-                            quit_app(&shared);
+                            tracing::info!("quit requested by another process");
+                            on_quit();
                             break;
                         }
                         None => {
@@ -198,9 +178,9 @@ mod imp {
             .ok()
     }
 
-    pub fn acquire(signal_existing: bool) -> InstanceGuard {
+    fn acquire_named(names: TargetNames, signal_existing: bool) -> InstanceGuard {
         // SAFETY: plain Win32 call with a static NUL-terminated name.
-        let mutex = unsafe { CreateMutexW(None, false, MUTEX_NAME) };
+        let mutex = unsafe { CreateMutexW(None, false, names.mutex) };
         // Must be read immediately after CreateMutexW.
         // SAFETY: thread-local last-error read.
         let already_exists = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
@@ -208,8 +188,8 @@ mod imp {
         let mutex = match mutex {
             Ok(h) => OwnedHandle(h),
             Err(e) => {
-                // Fail open: better two trays than none.
-                tracing::warn!("single-instance mutex unavailable ({e}); continuing");
+                // Fail open: better two instances than none.
+                tracing::warn!("{} mutex unavailable ({e}); continuing", names.label);
                 return InstanceGuard::Primary(PrimaryGuard {
                     _mutex: OwnedHandle(HANDLE::default()),
                     show_event: None,
@@ -221,22 +201,23 @@ mod imp {
         };
 
         // Opens the existing event if the primary instance already created it.
-        let show_event = create_event(SHOW_EVENT_NAME, "show");
+        let show_event = create_event(names.show, "show");
 
         if already_exists {
             if signal_existing {
                 if let Some(ev) = &show_event {
                     // SAFETY: valid event handle owned by `ev`.
                     unsafe {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
                         let _ = SetEvent(ev.0);
                     }
                 }
             }
-            tracing::info!("msi-ec-tray is already running; exiting");
+            tracing::info!("{} is already running; exiting", names.label);
             return InstanceGuard::Secondary;
         }
 
-        let quit_event = create_event(QUIT_EVENT_NAME, "quit");
+        let quit_event = create_event(names.quit, "quit");
 
         InstanceGuard::Primary(PrimaryGuard {
             _mutex: mutex,
@@ -247,18 +228,37 @@ mod imp {
         })
     }
 
-    /// Asks a running tray instance to quit. Returns `false` when no instance
-    /// is running (the quit event does not exist). Otherwise signals it and
-    /// waits up to 1.5 s for the primary to release its mutex, returning `true`.
-    pub fn request_quit() -> bool {
+    pub fn acquire(signal_existing: bool) -> InstanceGuard {
+        acquire_named(TRAY_NAMES, signal_existing)
+    }
+
+    pub fn acquire_dashboard(signal_existing: bool) -> InstanceGuard {
+        acquire_named(DASHBOARD_NAMES, signal_existing)
+    }
+
+    /// Signals a running dashboard child process to come to the foreground.
+    pub fn signal_dashboard_show() -> bool {
         // SAFETY: plain Win32 call with a static NUL-terminated name.
-        let ev = match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, QUIT_EVENT_NAME) } {
+        let ev = match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, DASHBOARD_NAMES.show) } {
+            Ok(h) => OwnedHandle(h),
+            Err(_) => return false,
+        };
+        // SAFETY: valid event handle owned by `ev`.
+        unsafe {
+            let _ = AllowSetForegroundWindow(ASFW_ANY);
+            SetEvent(ev.0).is_ok()
+        }
+    }
+
+    fn request_named_quit(names: TargetNames) -> bool {
+        // SAFETY: plain Win32 call with a static NUL-terminated name.
+        let ev = match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, names.quit) } {
             Ok(h) => OwnedHandle(h),
             Err(_) => return false,
         };
         // SAFETY: valid event handle owned by `ev`.
         if let Err(e) = unsafe { SetEvent(ev.0) } {
-            tracing::warn!("failed to signal running msi-ec-tray to quit: {e}");
+            tracing::warn!("failed to signal running {} to quit: {e}", names.label);
             return false;
         }
         drop(ev);
@@ -267,31 +267,41 @@ mod imp {
         loop {
             // The named mutex disappears once the primary closes its handle.
             // SAFETY: plain Win32 call with a static NUL-terminated name.
-            match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, MUTEX_NAME) } {
+            match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, names.mutex) } {
                 Ok(h) => drop(OwnedHandle(h)),
                 Err(_) => break,
             }
             if Instant::now() >= deadline {
-                tracing::warn!("running msi-ec-tray did not exit within {QUIT_WAIT:?}");
+                tracing::warn!("running {} did not exit within {QUIT_WAIT:?}", names.label);
                 break;
             }
             std::thread::sleep(QUIT_POLL);
         }
         true
     }
+
+    pub fn request_quit() -> bool {
+        request_named_quit(TRAY_NAMES)
+    }
+
+    pub fn request_dashboard_quit() -> bool {
+        request_named_quit(DASHBOARD_NAMES)
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    use std::sync::{Arc, Mutex};
-
     use super::InstanceGuard;
-    use crate::ui::SharedState;
 
     pub struct PrimaryGuard;
 
     impl PrimaryGuard {
-        pub fn spawn_show_listener(&mut self, _shared: Arc<Mutex<SharedState>>) {}
+        pub fn spawn_listener(
+            &mut self,
+            _on_show: impl Fn() + Send + 'static,
+            _on_quit: impl Fn() + Send + 'static,
+        ) {
+        }
         pub fn signal_exit(&mut self) {}
     }
 
@@ -299,9 +309,24 @@ mod imp {
         InstanceGuard::Primary(PrimaryGuard)
     }
 
+    pub fn acquire_dashboard(_signal_existing: bool) -> InstanceGuard {
+        InstanceGuard::Primary(PrimaryGuard)
+    }
+
+    pub fn signal_dashboard_show() -> bool {
+        false
+    }
+
     pub fn request_quit() -> bool {
+        false
+    }
+
+    pub fn request_dashboard_quit() -> bool {
         false
     }
 }
 
-pub use imp::{acquire, request_quit, PrimaryGuard};
+pub use imp::{
+    acquire, acquire_dashboard, request_dashboard_quit, request_quit, signal_dashboard_show,
+    PrimaryGuard,
+};

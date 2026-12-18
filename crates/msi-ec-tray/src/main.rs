@@ -21,7 +21,7 @@ use tray_icon::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tray_icon::TrayIconBuilder;
 
 use crate::icon::{build_tray_icon, TrayVisualState};
-use crate::rules::evaluate_rules;
+use crate::rules::{evaluate_rules, TrayRulesConfig};
 use crate::ui::{SharedState, TrayApp, TrayHandles, TrayMenuIds};
 
 #[derive(Debug, Parser)]
@@ -53,6 +53,10 @@ struct Cli {
     /// Ask a running tray instance to quit (no-op if none is running) and exit.
     #[arg(long)]
     quit: bool,
+
+    /// Internal: run only the on-demand egui dashboard window (spawned by the tray host).
+    #[arg(long, hide = true)]
+    dashboard_window: bool,
 }
 
 #[cfg(windows)]
@@ -152,11 +156,24 @@ fn fetch_daemon_info(pipe: &str) -> Option<(u32, Option<BoardCapabilities>)> {
     }
 }
 
-fn spawn_background_poller(shared: Arc<Mutex<SharedState>>) {
+#[cfg(windows)]
+const WM_APP_SYNC_TRAY: u32 = 0x8000 + 1; // WM_APP + 1
+#[cfg(windows)]
+const WM_APP_OPEN_DASHBOARD: u32 = 0x8000 + 2; // WM_APP + 2
+
+#[cfg(windows)]
+fn post_thread_msg(tid: u32, msg: u32) {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::PostThreadMessageW;
+    // SAFETY: `tid` is the tray host's live Win32 UI thread ID with an initialized queue.
+    unsafe {
+        let _ = PostThreadMessageW(tid, msg, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
     std::thread::spawn(move || {
-        let mut last_hint_sent = Instant::now() - Duration::from_secs(60);
-        // Set once capabilities were fetched (or found unsupported) for the
-        // current connection; reset when the daemon disconnects.
+        let mut last_hint_eval = Instant::now() - Duration::from_secs(60);
         let mut caps_resolved = false;
         loop {
             let (pipe, rules, quitting) = {
@@ -196,22 +213,70 @@ fn spawn_background_poller(shared: Arc<Mutex<SharedState>>) {
                 }
             };
 
-            if last_hint_sent.elapsed() >= Duration::from_secs(5) {
+            if last_hint_eval.elapsed() >= Duration::from_secs(5) {
                 let ctx = sensors::sample_session_context();
                 let hint = evaluate_rules(&rules, &ctx);
-                {
-                    let mut g = shared.lock().unwrap();
-                    g.last_session = ctx;
-                    g.last_hint = hint.clone();
-                }
-                if let Some(h) = hint {
-                    let _ = pipe_client::call_ok(&pipe, &Request::PushContextHint(h));
-                }
-                last_hint_sent = Instant::now();
+                let mut g = shared.lock().unwrap();
+                g.last_session = ctx;
+                g.last_hint = hint;
+                last_hint_eval = Instant::now();
             }
 
             if let Some(ctx) = egui_ctx {
                 ctx.request_repaint();
+            }
+
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    });
+}
+
+#[cfg(windows)]
+fn spawn_tray_host_poller(shared: Arc<Mutex<SharedState>>, ui_tid: u32) {
+    std::thread::spawn(move || {
+        let mut last_hint_sent = Instant::now() - Duration::from_secs(60);
+        let mut last_rules_mtime = TrayRulesConfig::rules_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        loop {
+            let (pipe, mut rules, quitting) = {
+                let g = shared.lock().unwrap();
+                (g.pipe_name.clone(), g.rules.clone(), g.quitting)
+            };
+            if quitting {
+                break;
+            }
+
+            match pipe_client::call_ok(&pipe, &Request::GetStatus) {
+                Ok(Response::Status(st)) => {
+                    let mut g = shared.lock().unwrap();
+                    g.latest_status = Some(st);
+                    g.last_error = None;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    let mut g = shared.lock().unwrap();
+                    g.last_error = Some(e);
+                    g.latest_status = None;
+                }
+            }
+            post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
+
+            if last_hint_sent.elapsed() >= Duration::from_secs(5) {
+                let cur_mtime = TrayRulesConfig::rules_path()
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .and_then(|m| m.modified().ok());
+                if cur_mtime != last_rules_mtime {
+                    rules = TrayRulesConfig::load_or_default();
+                    shared.lock().unwrap().rules = rules.clone();
+                    last_rules_mtime = cur_mtime;
+                }
+                let ctx = sensors::sample_session_context();
+                let hint = evaluate_rules(&rules, &ctx);
+                if let Some(h) = hint {
+                    let _ = pipe_client::call_ok(&pipe, &Request::PushContextHint(h));
+                }
+                last_hint_sent = Instant::now();
             }
 
             std::thread::sleep(Duration::from_secs(2));
@@ -221,32 +286,25 @@ fn spawn_background_poller(shared: Arc<Mutex<SharedState>>) {
 
 fn execute_tray_action(shared: &Arc<Mutex<SharedState>>, req: Request, label: &str) {
     let pipe = shared.lock().unwrap().pipe_name.clone();
-    let msg = match pipe_client::call_ok(&pipe, &req) {
-        Ok(Response::Applied(r)) | Ok(Response::Verified(r)) => format!(
-            "{label}: {} ({} ops)",
-            if r.verified { "verified" } else { "mismatch" },
-            r.operations.len()
-        ),
-        Ok(other) => format!("{label}: {other:?}"),
-        Err(e) => format!("{label} failed: {e}"),
-    };
-    let refreshed = pipe_client::call_ok(&pipe, &Request::GetStatus);
-    let egui_ctx = {
-        let mut g = shared.lock().unwrap();
-        g.last_action_msg = Some(msg);
-        if let Ok(Response::Status(st)) = refreshed {
-            g.latest_status = Some(st);
-            g.last_error = None;
+    match pipe_client::call_ok(&pipe, &req) {
+        Ok(Response::Applied(_)) | Ok(Response::Verified(_)) => {
+            if let Ok(Response::Status(st)) = pipe_client::call_ok(&pipe, &Request::GetStatus) {
+                let mut g = shared.lock().unwrap();
+                g.latest_status = Some(st);
+                g.last_error = None;
+            }
         }
-        g.egui_ctx.clone()
-    };
-    if let Some(ctx) = egui_ctx {
-        ctx.request_repaint();
+        Ok(other) => {
+            tracing::warn!("{label}: unexpected response {other:?}");
+        }
+        Err(e) => {
+            tracing::warn!("{label} failed: {e}");
+        }
     }
 }
 
-fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
-    let shared_click = Arc::clone(&shared);
+#[cfg(windows)]
+fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds, ui_tid: u32) {
     std::thread::spawn(move || {
         for ev in tray_icon::TrayIconEvent::receiver().iter() {
             if matches!(
@@ -258,15 +316,7 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                         ..
                     }
             ) {
-                let (hwnd, egui_ctx) = {
-                    let mut g = shared_click.lock().unwrap();
-                    g.window_visible = true;
-                    (g.hwnd, g.egui_ctx.clone())
-                };
-                ui::win32_show_window(hwnd);
-                if let Some(ctx) = egui_ctx {
-                    ctx.request_repaint();
-                }
+                post_thread_msg(ui_tid, WM_APP_OPEN_DASHBOARD);
             }
         }
     });
@@ -274,17 +324,10 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
     std::thread::spawn(move || {
         for ev in tray_icon::menu::MenuEvent::receiver().iter() {
             if ev.id == ids.id_open {
-                let (hwnd, egui_ctx) = {
-                    let mut g = shared.lock().unwrap();
-                    g.window_visible = true;
-                    (g.hwnd, g.egui_ctx.clone())
-                };
-                ui::win32_show_window(hwnd);
-                if let Some(ctx) = egui_ctx {
-                    ctx.request_repaint();
-                }
+                post_thread_msg(ui_tid, WM_APP_OPEN_DASHBOARD);
             } else if ev.id == ids.id_auto {
                 execute_tray_action(&shared, Request::SetAutoMode, "Auto Mode");
+                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
             } else if ev.id == ids.id_quiet {
                 execute_tray_action(
                     &shared,
@@ -294,6 +337,7 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                     },
                     "Profile Quiet",
                 );
+                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
             } else if ev.id == ids.id_balanced {
                 execute_tray_action(
                     &shared,
@@ -303,6 +347,7 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                     },
                     "Profile Balanced",
                 );
+                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
             } else if ev.id == ids.id_uncapped {
                 execute_tray_action(
                     &shared,
@@ -312,6 +357,7 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                     },
                     "Profile Uncapped",
                 );
+                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
             } else if ev.id == ids.id_cooler_boost {
                 let current_cb = shared
                     .lock()
@@ -328,17 +374,11 @@ fn spawn_tray_event_threads(shared: Arc<Mutex<SharedState>>, ids: TrayMenuIds) {
                     },
                     "Toggle Cooler Boost",
                 );
+                post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
             } else if ev.id == ids.id_quit {
-                let (hwnd, egui_ctx) = {
-                    let mut g = shared.lock().unwrap();
-                    g.quitting = true;
-                    (g.hwnd, g.egui_ctx.clone())
-                };
-                ui::win32_show_window(hwnd);
-                ui::win32_close_window(hwnd);
-                if let Some(ctx) = egui_ctx {
-                    ctx.request_repaint();
-                }
+                shared.lock().unwrap().quitting = true;
+                let _ = single_instance::request_dashboard_quit();
+                post_thread_msg(ui_tid, 0x0012); // WM_QUIT
                 break;
             }
         }
@@ -396,6 +436,163 @@ fn build_tray_handles() -> Result<TrayHandles, String> {
     })
 }
 
+#[cfg(windows)]
+fn open_or_focus_dashboard(pipe: &str) {
+    if single_instance::signal_dashboard_show() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::warn!("failed to resolve current_exe for dashboard launch");
+        return;
+    };
+    if let Err(e) = std::process::Command::new(exe)
+        .args(["--dashboard-window", "--pipe", pipe])
+        .spawn()
+    {
+        tracing::warn!("failed to launch dashboard window: {e}");
+    }
+}
+
+fn run_dashboard_window(pipe: String) -> ExitCode {
+    let mut instance = match single_instance::acquire_dashboard(true) {
+        single_instance::InstanceGuard::Primary(g) => g,
+        single_instance::InstanceGuard::Secondary => return ExitCode::SUCCESS,
+    };
+
+    let shared = Arc::new(Mutex::new(SharedState::new(pipe)));
+    let shared_show = Arc::clone(&shared);
+    let shared_quit = Arc::clone(&shared);
+    instance.spawn_listener(
+        move || {
+            let (hwnd, egui_ctx) = {
+                let g = shared_show.lock().unwrap();
+                if g.quitting {
+                    return;
+                }
+                (g.hwnd, g.egui_ctx.clone())
+            };
+            ui::win32_show_window(hwnd);
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        },
+        move || {
+            let (hwnd, egui_ctx) = {
+                let mut g = shared_quit.lock().unwrap();
+                g.quitting = true;
+                (g.hwnd, g.egui_ctx.clone())
+            };
+            ui::win32_close_window(hwnd);
+            if let Some(ctx) = egui_ctx {
+                ctx.request_repaint();
+            }
+        },
+    );
+    spawn_dashboard_poller(Arc::clone(&shared));
+
+    let native_options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("Oxide EC")
+            .with_icon(Arc::new(icon::build_window_icon()))
+            .with_inner_size([800.0, 620.0])
+            .with_min_inner_size([700.0, 520.0]),
+        ..Default::default()
+    };
+
+    let res = eframe::run_native(
+        "Oxide EC",
+        native_options,
+        Box::new(move |cc| Ok(Box::new(TrayApp::new(cc, shared)))),
+    );
+    instance.signal_exit();
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("eframe error: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, PeekMessageW, TranslateMessage, MSG, PM_NOREMOVE, WM_QUIT,
+    };
+
+    let mut instance = match single_instance::acquire(!start_minimized) {
+        single_instance::InstanceGuard::Primary(g) => g,
+        single_instance::InstanceGuard::Secondary => return ExitCode::SUCCESS,
+    };
+
+    // Initialize this thread's Win32 message queue before any worker calls PostThreadMessageW.
+    let mut msg = MSG::default();
+    // SAFETY: standard Win32 message queue initialization on the current thread.
+    unsafe {
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    let ui_tid = unsafe { GetCurrentThreadId() };
+
+    let mut tray = match build_tray_handles() {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::warn!("tray icon unavailable ({e}); falling back to dashboard window");
+            instance.signal_exit();
+            return run_dashboard_window(pipe);
+        }
+    };
+
+    let shared = Arc::new(Mutex::new(SharedState::new(pipe.clone())));
+    spawn_tray_event_threads(Arc::clone(&shared), tray.ids.clone(), ui_tid);
+    spawn_tray_host_poller(Arc::clone(&shared), ui_tid);
+
+    let shared_quit = Arc::clone(&shared);
+    instance.spawn_listener(
+        move || {
+            post_thread_msg(ui_tid, WM_APP_OPEN_DASHBOARD);
+        },
+        move || {
+            shared_quit.lock().unwrap().quitting = true;
+            let _ = single_instance::request_dashboard_quit();
+            post_thread_msg(ui_tid, WM_QUIT);
+        },
+    );
+
+    if !start_minimized {
+        open_or_focus_dashboard(&pipe);
+    }
+
+    // SAFETY: standard blocking Win32 message pump on the tray owner thread.
+    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+        if msg.message == WM_APP_SYNC_TRAY {
+            let (status, vs) = {
+                let g = shared.lock().unwrap();
+                (g.latest_status.clone(), g.visual_state())
+            };
+            ui::sync_tray_handles(&mut tray, status.as_ref(), vs);
+        } else if msg.message == WM_APP_OPEN_DASHBOARD {
+            open_or_focus_dashboard(&pipe);
+        } else {
+            // SAFETY: `msg` was retrieved from `GetMessageW` on this thread.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    shared.lock().unwrap().quitting = true;
+    drop(tray);
+    instance.signal_exit();
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(windows))]
+fn run_tray_host(pipe: String, _start_minimized: bool) -> ExitCode {
+    run_dashboard_window(pipe)
+}
+
 fn main() -> ExitCode {
     attach_parent_console_if_needed();
 
@@ -420,6 +617,7 @@ fn main() -> ExitCode {
         };
     }
     if cli.quit {
+        let _ = single_instance::request_dashboard_quit();
         if single_instance::request_quit() {
             println!("asked the running msi-ec-tray to quit");
         } else {
@@ -428,51 +626,12 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let start_minimized = cli.minimized && !cli.show;
-    let mut instance = match single_instance::acquire(!start_minimized) {
-        single_instance::InstanceGuard::Primary(g) => g,
-        single_instance::InstanceGuard::Secondary => return ExitCode::SUCCESS,
-    };
-
-    let start_visible = !start_minimized;
-    let shared = Arc::new(Mutex::new(SharedState::new(cli.pipe, start_visible)));
-    instance.spawn_show_listener(Arc::clone(&shared));
-    spawn_background_poller(Arc::clone(&shared));
-
-    let tray = match build_tray_handles() {
-        Ok(t) => {
-            spawn_tray_event_threads(Arc::clone(&shared), t.ids.clone());
-            Some(t)
-        }
-        Err(e) => {
-            tracing::warn!("tray icon unavailable ({e}); running window only");
-            None
-        }
-    };
-
-    let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Oxide EC")
-            .with_icon(Arc::new(icon::build_window_icon()))
-            .with_inner_size([800.0, 620.0])
-            .with_min_inner_size([700.0, 520.0]),
-        ..Default::default()
-    };
-
-    let res = eframe::run_native(
-        "Oxide EC",
-        native_options,
-        Box::new(move |cc| Ok(Box::new(TrayApp::new(cc, shared, tray, start_minimized)))),
-    );
-    // Quit: wake and join the show-listener; the mutex is released on drop.
-    instance.signal_exit();
-    match res {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("eframe error: {e}");
-            ExitCode::from(1)
-        }
+    if cli.dashboard_window {
+        return run_dashboard_window(cli.pipe);
     }
+
+    let start_minimized = cli.minimized && !cli.show;
+    run_tray_host(cli.pipe, start_minimized)
 }
 
 #[cfg(test)]
@@ -485,6 +644,13 @@ mod tests {
         assert!(!cli.enable_startup);
         assert!(!cli.quit);
         assert!(!cli.check);
+        assert!(!cli.dashboard_window);
+    }
+
+    #[test]
+    fn cli_parses_dashboard_window() {
+        let cli = Cli::try_parse_from(["msi-ec-tray", "--dashboard-window"]).unwrap();
+        assert!(cli.dashboard_window);
     }
 
     #[test]
