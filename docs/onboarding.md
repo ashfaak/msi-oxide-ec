@@ -26,6 +26,13 @@ The guided workflow runs through the daemon (preventing dual EC writers):
 
 You can also run the **Guided Onboarding Wizard** directly from the `msi-ec-tray` Dashboard in Standby Mode: it runs read-only probes unprivileged, hands off UAC steps to sibling `msi-ec.exe` (`--verify-only`, `--start-trial --formula ...`, `--commit`, `--revert`) so the tray itself stays unprivileged, previews live RPM under both formulas, and exports the Desktop bundle (`--export-only`).
 
+### Optional Features ("Extras": Charge Limit, Keyboard Backlight, Win/Fn Swap)
+
+Conservative draft profiles leave `[charge_limit]`, `[keyboard_backlight]`, and `[fn_swap]` disabled (`None`) until verified:
+
+- **Passive filter:** `0xD7` vs `0xEF` ambiguity guard for Charge Limit (`0x8A..=0xE4`), `0xD3` in `0x80..=0x83` for Keyboard Backlight, and `0xE8 != 0xFF` for Win/Fn Swap.
+- **Interactive test + opt-in enable:** Run `msi-ec onboard --extras` (or use **Settings -> Draft board active -> Optional Features (Extras)** in `msi-ec-tray`). Each candidate runs a reversible hardware test with read-back & automatic restore (`--test-feature`), and only writes the section to `draft-*.toml` and hot-reloads capabilities after you confirm (`--enable-feature` / `--disable-feature`).
+
 ## 2. Board Precedence & Draft Profiles
 
 1. `C:\ProgramData\msi-oxide-ec\boards\*.toml` — explicit user overrides (highest priority).

@@ -40,9 +40,10 @@ pub use controller::{
 pub use curve::FanCurve;
 pub use error::{EcError, Result};
 pub use probe::{
-    dump_ec_ram, run_probe_readonly, run_probe_with_write_check, run_probe_with_write_check_timed,
-    run_rpm_formula_pulse, EcDump, EcReadError, FanBankProbe, ProbeEvent, ProbeReport,
-    RpmPulseResult, SmbiosInfo, WriteCheck, RPM_PULSE_DURATION,
+    detect_optional_candidates, dump_ec_ram, looks_like_charge_limit, run_probe_readonly,
+    run_probe_with_write_check, run_probe_with_write_check_timed, run_rpm_formula_pulse,
+    test_optional_feature, EcDump, EcReadError, FanBankProbe, OptionalCandidates, ProbeEvent,
+    ProbeReport, RpmPulseResult, SmbiosInfo, WriteCheck, ALT_CHARGE_LIMIT_REG, RPM_PULSE_DURATION,
 };
 pub use tune::{build_sweep_curve, compute_calibration, CalibrationResult, RpmSample};
 #[cfg(windows)]

@@ -8,8 +8,9 @@ use eframe::egui;
 use msi_ec_core::{blend_curves, BoardProfile, DaemonConfig, FanCurve, TopUpSchedule, Weekday};
 use msi_ec_protocol::{
     error_codes, BoardCapabilities, ContextHint, FanCurveSpec, FanTarget, NoiseBudget,
-    OnboardingPhase, OnboardingSummary, OverrideDuration, Request, Response, RpmFormulaWire,
-    ShiftMode, StandbyStatus, StatusSnapshot, TelemetrySnapshot, WIRE_PROTOCOL_VERSION,
+    OnboardingPhase, OnboardingSummary, OptionalFeatureCandidates, OverrideDuration, Request,
+    Response, RpmFormulaWire, ShiftMode, StandbyStatus, StatusSnapshot, TelemetrySnapshot,
+    WIRE_PROTOCOL_VERSION,
 };
 
 use crate::icon::{build_tray_icon, TrayVisualState};
@@ -576,6 +577,9 @@ pub struct TrayApp {
     draft_wizard_dismissed: bool,
     /// Firmware for which `draft_wizard_dismissed` was loaded from disk.
     draft_dismiss_checked_fw: Option<String>,
+    /// Optional features tested via UAC `[Test]` in this session (`ChargeLimit`,
+    /// `KeyboardBacklight`, `FnSwap`).
+    tested_optional_features: [bool; 3],
 }
 
 impl TrayApp {
@@ -630,6 +634,7 @@ impl TrayApp {
             trial_max_remaining: None,
             draft_wizard_dismissed: false,
             draft_dismiss_checked_fw: None,
+            tested_optional_features: [false; 3],
         }
     }
 
@@ -2086,6 +2091,26 @@ impl TrayApp {
                 }
             });
             ui.add_space(4.0);
+            if let Some(cands) = s.optional_candidates.as_ref().filter(|c| {
+                c.charge_limit_reg.is_some()
+                    || c.charge_limit_enabled
+                    || c.keyboard_backlight_candidate
+                    || c.keyboard_backlight_enabled
+                    || c.fn_swap_candidate
+                    || c.fn_swap_enabled
+            }) {
+                egui::CollapsingHeader::new(
+                    egui::RichText::new("Enable battery & keyboard controls (optional)")
+                        .size(12.0)
+                        .color(p.text_primary),
+                )
+                .id_salt("wizard_optional_extras")
+                .default_open(false)
+                .show(ui, |ui| {
+                    self.draw_optional_extras_section(ui, p, cands);
+                });
+                ui.add_space(4.0);
+            }
             egui::CollapsingHeader::new(
                 egui::RichText::new("Details").size(11.5).color(p.text_muted),
             )
@@ -3276,9 +3301,123 @@ impl TrayApp {
                             self.launch_admin_step(&["onboard", "--revert"], "Revert Draft");
                         }
                     });
+                    if let Some(cands) = s.optional_candidates.as_ref().filter(|c| {
+                        c.charge_limit_reg.is_some()
+                            || c.charge_limit_enabled
+                            || c.keyboard_backlight_candidate
+                            || c.keyboard_backlight_enabled
+                            || c.fn_swap_candidate
+                            || c.fn_swap_enabled
+                    }) {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new("Optional Features (Extras)")
+                                .size(12.0)
+                                .strong()
+                                .color(p.text_primary),
+                        );
+                        self.draw_optional_extras_section(ui, p, cands);
+                    }
                 });
             }
         });
+    }
+
+    fn draw_optional_extras_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        cands: &OptionalFeatureCandidates,
+    ) {
+        let rows: [(usize, bool, bool, String, &str, &str, &str); 3] = [
+            (
+                0,
+                cands.charge_limit_reg.is_some() || cands.charge_limit_enabled,
+                cands.charge_limit_enabled,
+                match cands.charge_limit_reg {
+                    Some(r) => format!("Battery Charge Limit (0x{r:02X})"),
+                    None => "Battery Charge Limit".to_owned(),
+                },
+                "Test (Admin)",
+                "Read-back test passed? Enable 50-100% cap:",
+                "charge-limit",
+            ),
+            (
+                1,
+                cands.keyboard_backlight_candidate || cands.keyboard_backlight_enabled,
+                cands.keyboard_backlight_enabled,
+                "Keyboard Backlight (0xD3)".to_owned(),
+                "Test Flash (Admin)",
+                "Did your keyboard backlight change?",
+                "keyboard-backlight",
+            ),
+            (
+                2,
+                cands.fn_swap_candidate || cands.fn_swap_enabled,
+                cands.fn_swap_enabled,
+                "Win / Fn Swap (0xE8)".to_owned(),
+                "Test Swap 3s (Admin)",
+                "Did Win key swap during the 3s test?",
+                "fn-swap",
+            ),
+        ];
+
+        for (idx, available, enabled, label, test_btn, confirm_q, cli_name) in rows {
+            if !available {
+                continue;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(label).size(12.0).color(p.text_primary));
+                if enabled {
+                    ui.label(egui::RichText::new("Enabled").size(11.5).color(COL_QUIET));
+                    if ui.small_button("Disable (Admin)").clicked() {
+                        self.tested_optional_features[idx] = false;
+                        self.launch_admin_step(
+                            &["onboard", "--disable-feature", cli_name],
+                            "Disable Optional Feature",
+                        );
+                    }
+                } else if !self.tested_optional_features[idx] {
+                    if ui.small_button(test_btn).clicked() {
+                        self.launch_admin_step(
+                            &["onboard", "--test-feature", cli_name],
+                            "Test Optional Feature",
+                        );
+                        self.tested_optional_features[idx] = true;
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(confirm_q)
+                            .size(11.5)
+                            .color(COL_UNCAPPED),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Yes, Enable (Admin)")
+                                    .size(11.5)
+                                    .color(egui::Color32::BLACK),
+                            )
+                            .fill(COL_QUIET),
+                        )
+                        .clicked()
+                    {
+                        self.launch_admin_step(
+                            &["onboard", "--enable-feature", cli_name],
+                            "Enable Optional Feature",
+                        );
+                    }
+                    if ui.small_button("Re-test").clicked() {
+                        self.launch_admin_step(
+                            &["onboard", "--test-feature", cli_name],
+                            "Test Optional Feature",
+                        );
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -3969,6 +4108,7 @@ mod tests {
             cpu_raw_during: Some(120),
             last_revert_reason: None,
             draft_path: None,
+            optional_candidates: None,
         }
     }
 

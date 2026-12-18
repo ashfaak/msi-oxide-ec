@@ -19,8 +19,8 @@ use std::time::Duration;
 
 use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
 use msi_ec_protocol::{
-    ContextHint, NoiseBudget, OverrideDuration, Request, Response, RpmFormulaWire, ShiftMode,
-    StatusSnapshot, PIPE_NAME, PROTOCOL_VERSION, WIRE_PROTOCOL_VERSION,
+    ContextHint, NoiseBudget, OptionalFeature, OverrideDuration, Request, Response, RpmFormulaWire,
+    ShiftMode, StatusSnapshot, PIPE_NAME, PROTOCOL_VERSION, WIRE_PROTOCOL_VERSION,
 };
 
 use crate::client::{ClientError, PipeClient, DEFAULT_BUSY_TIMEOUT};
@@ -164,6 +164,19 @@ enum Command {
         /// redacted Markdown bundle (no verification, no Trial Mode).
         #[arg(long, conflicts_with_all = ["commit", "revert"])]
         export_only: bool,
+        /// Single step (elevated helper): test an optional feature (`charge-limit`,
+        /// `keyboard-backlight`, `fn-swap`) on the active draft, then exit.
+        #[arg(long, value_enum, conflicts_with_all = ["verify_only", "start_trial", "export_only", "commit", "revert", "enable_feature", "disable_feature", "extras"])]
+        test_feature: Option<FeatureArg>,
+        /// Single step (elevated helper): enable a tested optional feature on the active draft.
+        #[arg(long, value_enum, conflicts_with_all = ["verify_only", "start_trial", "export_only", "commit", "revert", "test_feature", "disable_feature", "extras"])]
+        enable_feature: Option<FeatureArg>,
+        /// Single step (elevated helper): disable an optional feature on the active draft.
+        #[arg(long, value_enum, conflicts_with_all = ["verify_only", "start_trial", "export_only", "commit", "revert", "test_feature", "enable_feature", "extras"])]
+        disable_feature: Option<FeatureArg>,
+        /// Interactive walkthrough to test & enable optional features on an active draft.
+        #[arg(long, conflicts_with_all = ["verify_only", "start_trial", "export_only", "commit", "revert", "test_feature", "enable_feature", "disable_feature"])]
+        extras: bool,
         /// RPM formula for `--start-trial` (default: the verified detection,
         /// else period-divisor).
         #[arg(long, value_enum, requires = "start_trial")]
@@ -292,6 +305,23 @@ impl From<FormulaArg> for RpmFormulaWire {
         match f {
             FormulaArg::PeriodDivisor => RpmFormulaWire::PeriodDivisor,
             FormulaArg::LinearFactor => RpmFormulaWire::LinearFactor,
+        }
+    }
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum FeatureArg {
+    ChargeLimit,
+    KeyboardBacklight,
+    FnSwap,
+}
+
+impl From<FeatureArg> for OptionalFeature {
+    fn from(f: FeatureArg) -> Self {
+        match f {
+            FeatureArg::ChargeLimit => OptionalFeature::ChargeLimit,
+            FeatureArg::KeyboardBacklight => OptionalFeature::KeyboardBacklight,
+            FeatureArg::FnSwap => OptionalFeature::FnSwap,
         }
     }
 }
@@ -446,6 +476,10 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
             verify_only,
             start_trial,
             export_only,
+            test_feature,
+            enable_feature,
+            disable_feature,
+            extras,
             formula,
             ref bundle,
             duration,
@@ -458,6 +492,10 @@ fn plan(cmd: &Command) -> Result<Plan, String> {
                 verify_only,
                 start_trial,
                 export_only,
+                test_feature: test_feature.map(Into::into),
+                enable_feature: enable_feature.map(Into::into),
+                disable_feature: disable_feature.map(Into::into),
+                extras,
                 formula: formula.map(Into::into),
                 bundle: bundle.clone(),
                 duration,
@@ -681,6 +719,14 @@ fn report(
             | (Request::OnboardCommit, Response::BoardCommitted { .. })
             | (Request::OnboardRevert, Response::BoardReverted { .. })
             | (
+                Request::OnboardTestFeature { .. },
+                Response::FeatureTested(_)
+            )
+            | (
+                Request::OnboardSetFeature { .. },
+                Response::FeatureUpdated { .. }
+            )
+            | (
                 Request::SetAutoMode
                     | Request::SetShiftMode { .. }
                     | Request::SetNoiseBudget { .. }
@@ -777,6 +823,33 @@ fn report(
             }
             Response::BoardReverted { note } => {
                 emit(&format!("{note}\n"));
+            }
+            Response::FeatureTested(r) => {
+                emit(&format!(
+                    "{:?} @ 0x{:02X}: candidate={}, writable={}, restored={} \
+                     (0x{:02X} -> 0x{:02X} read 0x{:02X}, restored 0x{:02X}): {}\n",
+                    r.feature,
+                    r.reg,
+                    r.passive_candidate,
+                    r.writable,
+                    r.restored,
+                    r.original,
+                    r.test_value,
+                    r.read_back,
+                    r.restored_value,
+                    r.note
+                ));
+            }
+            Response::FeatureUpdated {
+                feature,
+                enabled,
+                path,
+                note,
+            } => {
+                emit(&format!(
+                    "{feature:?} {} in {path}: {note}\n",
+                    if *enabled { "enabled" } else { "disabled" }
+                ));
             }
             Response::Error(e) => eprintln!("error: {} [{}]", e.message, e.code),
         }

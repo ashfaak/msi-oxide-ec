@@ -403,6 +403,7 @@ Any request can return `error` instead.
 - `GetStatus` returns `Response::Standby` when the daemon is in read-only Standby Mode.
 - `probe_hardware_ex` (`{"type":"probe_hardware_ex","include_ec_dump":true}`) runs a read-only probe with optional bounded 256-byte EC RAM dump (`0x00..=0xFF`) and returns `probe_report` with a cached `probe_id`.
 - `onboard_verify`, `onboard_start_trial`, `onboard_commit`, and `onboard_revert` require an elevated local Administrator caller, verified on the Named Pipe via `ImpersonateNamedPipeClient` + `TokenElevation` + `CheckTokenMembership(WinBuiltinAdministratorsSid)` (otherwise `admin_required`).
+- **Phase 2.5 Optional Features (draft boards):** `onboard_test_feature` (`{"type":"onboard_test_feature","feature":"charge_limit"|"keyboard_backlight"|"fn_swap"}` -> `feature_tested`) runs a passive check plus reversible write/read-back/restore without holding the state lock; `onboard_set_feature` (`{"type":"onboard_set_feature","feature":...,"enabled":true|false}` -> `feature_updated`) updates the committed `draft-*.toml` atomically and hot-swaps the controller. `OnboardingSummary.optional_candidates` reports detected candidates and live enabled flags.
 
 The payload's fields sit at the top level, next to `"type"`.
 

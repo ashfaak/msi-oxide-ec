@@ -13,7 +13,7 @@
 //! command can never interleave half-way. IPC `set_*` commands run a tick
 //! synchronously and answer with the resulting read-back receipt.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,17 +22,19 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use msi_ec_core::{
-    dump_ec_ram, run_probe_readonly, run_probe_with_write_check_timed, run_rpm_formula_pulse,
-    AutoModeEngine, BoardMatch, BoardProfile, BoardRegistry, ControllerConfig, DaemonConfig,
-    EcBackend, EcController, EcError, ExpectedState, FanCurve, MockEcBackend, PolicyDecision,
-    ProbeEvent, ProbeReport, RpmFormula, SmbiosInfo, SystemSignals, RPM_PULSE_DURATION,
+    detect_optional_candidates, dump_ec_ram, run_probe_readonly, run_probe_with_write_check_timed,
+    run_rpm_formula_pulse, test_optional_feature, AutoModeEngine, BoardMatch, BoardProfile,
+    BoardRegistry, ChargeLimitConfig, ControllerConfig, DaemonConfig, EcBackend, EcController,
+    EcError, ExpectedState, FanCurve, FnSwapConfig, KeyboardBacklightConfig, MockEcBackend,
+    OptionalCandidates, PolicyDecision, ProbeEvent, ProbeReport, RpmFormula, SmbiosInfo,
+    SystemSignals, RPM_PULSE_DURATION,
 };
 use msi_ec_protocol::{
     error_codes, BoardCapabilities, FanCurveSpec, FanMode, FanTarget, NoiseBudget,
     OnboardVerifyReport, OnboardingPhase, OnboardingSummary, OnboardingTrialStatus,
-    OverrideDuration, OverrideSpec, PresenceState, RegisterVerification, Request, Response,
-    RpmFormulaWire, ShiftMode, StandbyReason, StandbyStatus, StatusSnapshot, VerificationReceipt,
-    PIPE_NAME,
+    OptionalFeature, OptionalFeatureCandidates, OverrideDuration, OverrideSpec, PresenceState,
+    RegisterVerification, Request, Response, RpmFormulaWire, ShiftMode, StandbyReason,
+    StandbyStatus, StatusSnapshot, VerificationReceipt, PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
@@ -422,6 +424,12 @@ struct State<B: EcBackend> {
     active_is_draft: bool,
     /// Draft file to delete on `OnboardRevert` / quarantine on watchdog revert.
     committed_draft_path: Option<PathBuf>,
+    /// Optional features that passed `onboard_test_feature` on the active
+    /// draft, keyed to the verified register. Cleared on revert / new trial.
+    verified_optional_features: HashMap<OptionalFeature, u8>,
+    /// Read-only optional-feature candidates for the active draft (detected
+    /// at commit / draft startup). Cleared on revert / new trial.
+    cached_optional_candidates: Option<OptionalFeatureCandidates>,
     cached_probe: Option<CachedProbe>,
     trial: Option<TrialState>,
     probation: ProbationStrikes,
@@ -516,6 +524,26 @@ fn standby_error() -> Response {
         error_codes::STANDBY_MODE,
         "daemon is in Standby Mode (no active board profile); run `msi-ec onboard`",
     )
+}
+
+/// Wire form of passive optional-feature candidates (the `*_enabled` flags
+/// are filled from the live board when the summary is built).
+fn candidates_to_wire(c: OptionalCandidates) -> OptionalFeatureCandidates {
+    OptionalFeatureCandidates {
+        charge_limit_reg: c.charge_limit_reg,
+        keyboard_backlight_candidate: c.keyboard_backlight_candidate,
+        fn_swap_candidate: c.fn_swap_candidate,
+        ..OptionalFeatureCandidates::default()
+    }
+}
+
+/// Whether `feature` is configured on `board`.
+fn optional_feature_enabled(board: &BoardProfile, feature: OptionalFeature) -> bool {
+    match feature {
+        OptionalFeature::ChargeLimit => board.charge_limit.is_some(),
+        OptionalFeature::KeyboardBacklight => board.keyboard_backlight.is_some(),
+        OptionalFeature::FnSwap => board.fn_swap.is_some(),
+    }
 }
 
 fn formula_from_wire(w: RpmFormulaWire) -> RpmFormula {
@@ -849,6 +877,7 @@ impl<B: EcBackend> Shared<B> {
                 .committed_draft_path
                 .as_ref()
                 .map(|p| p.display().to_string()),
+            optional_candidates: None,
         };
         match st.controller.as_ref() {
             Some(ctrl) => {
@@ -859,7 +888,15 @@ impl<B: EcBackend> Shared<B> {
                     }
                     None if st.active_is_draft => {
                         summary.phase = OnboardingPhase::DraftActive;
-                        ctrl.board()
+                        let live = ctrl.board();
+                        summary.optional_candidates =
+                            st.cached_optional_candidates.clone().map(|mut c| {
+                                c.charge_limit_enabled = live.charge_limit.is_some();
+                                c.keyboard_backlight_enabled = live.keyboard_backlight.is_some();
+                                c.fn_swap_enabled = live.fn_swap.is_some();
+                                c
+                            });
+                        live
                     }
                     None => return None,
                 };
@@ -1425,6 +1462,8 @@ impl<B: EcBackend> Shared<B> {
         st.pending_auto_restore = None;
         st.standby = None;
         st.active_is_draft = false;
+        st.verified_optional_features.clear();
+        st.cached_optional_candidates = None;
         st.probation = ProbationStrikes::default();
         st.engine = AutoModeEngine::new(config.clone());
         st.expected = ExpectedState {
@@ -1526,6 +1565,12 @@ impl<B: EcBackend> Shared<B> {
         // The Draft Probation watchdog stays armed after commit.
         st.active_is_draft = true;
         st.committed_draft_path = Some(path.clone());
+        // Quick read-only optional-feature detection (opt-in via
+        // `onboard_test_feature` / `onboard_set_feature`).
+        st.verified_optional_features.clear();
+        st.cached_optional_candidates = Some(candidates_to_wire(detect_optional_candidates(
+            self.backend.as_ref(),
+        )));
         self.record_onboarding_locked(
             &mut st,
             &format!("trial committed: {board_id} -> {}", path.display()),
@@ -1583,6 +1628,237 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
+    /// Optional-feature onboarding only runs on a committed draft board.
+    #[allow(clippy::result_large_err)]
+    fn require_draft_locked(st: &State<B>) -> Result<(), Response> {
+        if st.controller.is_none() || st.trial.is_some() || !st.active_is_draft {
+            return Err(precondition(
+                "optional features can only be tested or set while a committed draft board is \
+                 active (run `msi-ec onboard` and commit the trial first)",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Admin-only reversible write test of one optional feature register on
+    /// the active draft board. The slow test (it holds the test value for up
+    /// to a few seconds so the user can see it) runs without the state lock.
+    fn onboard_test_feature(&self, feature: OptionalFeature, peer: PeerIdentity) -> Response {
+        if let Err(r) = Self::require_admin(peer) {
+            return r;
+        }
+        info!(?feature, "IPC: onboard_test_feature");
+        let _busy = match self.begin_onboarding() {
+            Ok(g) => g,
+            Err(r) => return r,
+        };
+        {
+            let st = self.lock_state();
+            if let Err(r) = Self::require_draft_locked(&st) {
+                return r;
+            }
+            // The policy loop owns an enabled feature's register; testing it
+            // unlocked could race the ticker's writes.
+            if st
+                .controller
+                .as_ref()
+                .is_some_and(|c| optional_feature_enabled(c.board(), feature))
+            {
+                return precondition(format!(
+                    "{feature:?} is already enabled on the draft board; disable it before re-testing"
+                ));
+            }
+        }
+
+        let hold = if self.controller_config.min_write_spacing.is_zero() {
+            Duration::ZERO
+        } else {
+            match feature {
+                OptionalFeature::ChargeLimit => Duration::from_millis(20),
+                OptionalFeature::KeyboardBacklight => Duration::from_millis(2000),
+                OptionalFeature::FnSwap => Duration::from_millis(3000),
+            }
+        };
+        let result = test_optional_feature(self.backend.as_ref(), feature, hold);
+
+        let mut st = self.lock_state();
+        let report = match result {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(?feature, "onboard_test_feature failed: {e}");
+                st.verified_optional_features.remove(&feature);
+                st.onboarding_events.push(ProbeEvent {
+                    step: "optional_feature".into(),
+                    operation: format!("test_{feature:?}"),
+                    register: None,
+                    detail: e.to_string(),
+                    reverted: None,
+                    readback: None,
+                });
+                return ec_error_response(&e);
+            }
+        };
+        let passed = report.passive_candidate && report.writable && report.restored;
+        // The draft may have been reverted while the test ran unlocked.
+        if passed && st.active_is_draft && st.controller.is_some() {
+            st.verified_optional_features.insert(feature, report.reg);
+        } else {
+            st.verified_optional_features.remove(&feature);
+        }
+        if !report.restored {
+            error!(
+                ?feature,
+                reg = report.reg,
+                "optional feature test: original byte not confirmed restored"
+            );
+        }
+        self.record_onboarding_locked(
+            &mut st,
+            &format!(
+                "optional feature {feature:?} tested ({}): {}",
+                if passed { "passed" } else { "not verified" },
+                report.note
+            ),
+            None,
+        );
+        Response::FeatureTested(report)
+    }
+
+    /// Admin-only: enables (after a passed `onboard_test_feature`) or
+    /// disables an optional feature on the active draft board, rewrites the
+    /// draft file atomically and hot-swaps the controller.
+    fn onboard_set_feature(
+        &self,
+        feature: OptionalFeature,
+        enabled: bool,
+        peer: PeerIdentity,
+    ) -> Response {
+        if let Err(r) = Self::require_admin(peer) {
+            return r;
+        }
+        info!(?feature, enabled, "IPC: onboard_set_feature");
+        let mut st = self.lock_state();
+        if let Err(r) = Self::require_draft_locked(&st) {
+            return r;
+        }
+        let Some(path) = st.committed_draft_path.clone() else {
+            return precondition("the active draft board has no file on disk to update");
+        };
+        let Some(ctrl) = st.controller.as_ref().cloned() else {
+            return standby_error();
+        };
+        let verified_reg = match (
+            enabled,
+            st.verified_optional_features.get(&feature).copied(),
+        ) {
+            (false, _) => None,
+            (true, Some(reg)) => Some(reg),
+            (true, None) => {
+                return precondition(format!(
+                    "{feature:?} has not passed onboard_test_feature on this draft board; \
+                     test it first"
+                ))
+            }
+        };
+        if !enabled && feature == OptionalFeature::ChargeLimit && st.top_up_active {
+            return precondition(
+                "a charge top-up is active; cancel it before disabling the charge limit",
+            );
+        }
+
+        let mut board = ctrl.board().clone();
+        match feature {
+            OptionalFeature::ChargeLimit => {
+                board.charge_limit = verified_reg.map(|reg| ChargeLimitConfig {
+                    reg,
+                    offset: 0x80,
+                    min_pct: 50,
+                    max_pct: 100,
+                });
+            }
+            OptionalFeature::KeyboardBacklight => {
+                board.keyboard_backlight = verified_reg.map(|reg| KeyboardBacklightConfig {
+                    reg,
+                    base: 0x80,
+                    max_level: 3,
+                });
+            }
+            OptionalFeature::FnSwap => {
+                board.fn_swap = verified_reg.map(|reg| FnSwapConfig {
+                    reg,
+                    mask: 0x10,
+                    swapped_bits: 0x10,
+                    normal_bits: 0x00,
+                });
+            }
+        }
+        if let Err(e) = board.validate() {
+            return ec_error_response(&e);
+        }
+        let toml_body = match board.to_toml_string() {
+            Ok(s) => s,
+            Err(e) => return ec_error_response(&e),
+        };
+        // The draft must reload at the next startup exactly as it runs now.
+        if let Err(e) = BoardProfile::from_toml_str(&toml_body) {
+            return Response::error(
+                error_codes::INTERNAL,
+                format!("updated draft board does not re-parse: {e}"),
+            );
+        }
+        if let Err(e) = state_store::write_bytes_atomic(&path, toml_body.as_bytes()) {
+            return Response::error(
+                error_codes::INTERNAL,
+                format!("failed to write {}: {e}", path.display()),
+            );
+        }
+
+        // Hot-swap the controller onto the updated board.
+        let config = load_config_or_default(&self.config_path, &board);
+        st.controller = Some(Arc::new(EcController::with_config(
+            Arc::clone(&self.backend),
+            board,
+            self.controller_config,
+        )));
+        if st.engine.config() != &config {
+            st.engine.update_config(config);
+        }
+        if !enabled {
+            match feature {
+                OptionalFeature::ChargeLimit => st.expected.charge_limit_pct = None,
+                OptionalFeature::KeyboardBacklight => {
+                    st.expected.keyboard_backlight = None;
+                    st.kbd_auto_dim = None;
+                }
+                OptionalFeature::FnSwap => st.expected.fn_swapped = None,
+            }
+        }
+        st.force_reapply = true;
+        let cached = st.cached_optional_candidates.get_or_insert_with(|| {
+            candidates_to_wire(detect_optional_candidates(self.backend.as_ref()))
+        });
+        if let (OptionalFeature::ChargeLimit, Some(reg)) = (feature, verified_reg) {
+            cached.charge_limit_reg = Some(reg);
+        }
+
+        let note = match verified_reg {
+            Some(reg) => format!("{feature:?} enabled at 0x{reg:02X} on the draft board"),
+            None => format!("{feature:?} disabled on the draft board"),
+        };
+        self.record_onboarding_locked(
+            &mut st,
+            &format!("optional feature: {note} ({})", path.display()),
+            None,
+        );
+        self.wake(&mut st);
+        Response::FeatureUpdated {
+            feature,
+            enabled,
+            path: path.display().to_string(),
+            note,
+        }
+    }
+
     /// Hands the fan back to firmware: Cooler Boost off, then `FanMode::Auto`
     /// confirmed by an independent read-back.
     fn restore_ec_auto(ctrl: &EcController<Arc<B>>) -> Result<(), EcError> {
@@ -1623,6 +1899,8 @@ impl<B: EcBackend> Shared<B> {
             Some(reason.as_str()),
         );
         st.active_is_draft = false;
+        st.verified_optional_features.clear();
+        st.cached_optional_candidates = None;
         st.probation = ProbationStrikes::default();
         let _ = st.os_power.restore();
         st.trial = None;
@@ -2814,6 +3092,10 @@ impl<B: EcBackend> Shared<B> {
             } => self.onboard_start_trial(&probe_id, gpu_fan, rpm_formula, duration_secs, peer),
             Request::OnboardCommit => self.onboard_commit(peer),
             Request::OnboardRevert => self.onboard_revert(peer),
+            Request::OnboardTestFeature { feature } => self.onboard_test_feature(feature, peer),
+            Request::OnboardSetFeature { feature, enabled } => {
+                self.onboard_set_feature(feature, enabled, peer)
+            }
             Request::PreviewCurve {
                 curve,
                 ttl_secs,
@@ -3303,6 +3585,9 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
 
         let default_budget: NoiseBudget = config.default_noise_budget;
         let is_active = controller.is_some();
+        // A draft loaded at startup: quick read-only optional-feature scan.
+        let cached_optional_candidates = (active_is_draft && is_active)
+            .then(|| candidates_to_wire(detect_optional_candidates(backend.as_ref())));
         // The onboarding journal survives restarts so the last trial / draft
         // revert reason stays visible in Standby Mode.
         let onboarding_journal = match opts
@@ -3350,6 +3635,8 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 standby,
                 active_is_draft,
                 committed_draft_path: draft_path,
+                verified_optional_features: HashMap::new(),
+                cached_optional_candidates,
                 cached_probe: None,
                 trial: None,
                 probation: ProbationStrikes::default(),
@@ -5767,6 +6054,231 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
             Response::Status(s) => s.onboarding,
             other => panic!("unexpected status response: {other:?}"),
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase 2.5 opt-in optional feature verification
+    // -----------------------------------------------------------------------
+
+    fn test_feature_req(feature: OptionalFeature) -> Request {
+        Request::OnboardTestFeature { feature }
+    }
+
+    fn set_feature_req(feature: OptionalFeature, enabled: bool) -> Request {
+        Request::OnboardSetFeature { feature, enabled }
+    }
+
+    fn capabilities_of(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> BoardCapabilities {
+        match rt.handle_request(Request::GetCapabilities) {
+            Response::Capabilities(c) => c,
+            other => panic!("unexpected capabilities response: {other:?}"),
+        }
+    }
+
+    fn draft_on_disk(path: &Path) -> BoardProfile {
+        BoardProfile::from_toml_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    /// Standby -> probe -> verify -> trial -> commit: a conservative draft
+    /// (no optional features) is active.
+    fn committed_draft_rt(
+        tag: &str,
+    ) -> (
+        DaemonRuntime<Arc<MockEcBackend>>,
+        Arc<MockEcBackend>,
+        PathBuf,
+        PathBuf,
+    ) {
+        let (rt, mock, dir) = standby_rt(tag);
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        let path = commit(&rt);
+        (rt, mock, dir, path)
+    }
+
+    #[test]
+    fn optional_feature_requests_need_admin_and_a_draft() {
+        let (rt, _mock, dir) = standby_rt("optfeat-gate");
+        // Standby Mode: no draft board yet.
+        assert_eq!(
+            error_code(rt.handle_request(test_feature_req(OptionalFeature::ChargeLimit))),
+            error_codes::PRECONDITION_FAILED
+        );
+        assert_eq!(
+            error_code(rt.handle_request(set_feature_req(OptionalFeature::FnSwap, false))),
+            error_codes::PRECONDITION_FAILED
+        );
+        // Trial Mode is not a committed draft either.
+        let id = probe_and_verify(&rt);
+        start_trial(&rt, &id);
+        assert_eq!(
+            error_code(rt.handle_request(test_feature_req(OptionalFeature::FnSwap))),
+            error_codes::PRECONDITION_FAILED
+        );
+        let path = commit(&rt);
+
+        // Non-admin callers are rejected before anything else.
+        for req in [
+            test_feature_req(OptionalFeature::ChargeLimit),
+            set_feature_req(OptionalFeature::ChargeLimit, true),
+            set_feature_req(OptionalFeature::KeyboardBacklight, false),
+        ] {
+            assert_eq!(
+                error_code(rt.handle_request_as(req, NON_ADMIN)),
+                error_codes::ADMIN_REQUIRED
+            );
+        }
+        // Enabling without a passed test is refused; the draft is untouched.
+        let before = std::fs::read_to_string(&path).unwrap();
+        for f in [
+            OptionalFeature::ChargeLimit,
+            OptionalFeature::KeyboardBacklight,
+            OptionalFeature::FnSwap,
+        ] {
+            assert_eq!(
+                error_code(rt.handle_request(set_feature_req(f, true))),
+                error_codes::PRECONDITION_FAILED,
+                "{f:?}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        assert!(!rt.shared.onboarding_busy.load(Ordering::SeqCst));
+
+        let _ = rt.handle_request(Request::OnboardRevert);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optional_feature_test_enable_disable_round_trip() {
+        let (rt, mock, dir, path) = committed_draft_rt("optfeat-flow");
+        let caps = capabilities_of(&rt);
+        assert_eq!(caps.charge_limit_range, None);
+        assert_eq!(caps.keyboard_backlight_max, None);
+        assert!(!caps.has_fn_swap);
+
+        // Passive candidates from the seeded MS-14C4-style bytes.
+        let cands = onboarding_of(&rt).unwrap().optional_candidates.unwrap();
+        assert_eq!(cands.charge_limit_reg, Some(0xD7));
+        assert!(cands.keyboard_backlight_candidate && cands.fn_swap_candidate);
+        assert!(!cands.charge_limit_enabled && !cands.keyboard_backlight_enabled);
+        assert!(!cands.fn_swap_enabled);
+
+        // Charge limit: test (reversible), then enable.
+        let cl_before = mock.peek(0xD7);
+        match rt.handle_request(test_feature_req(OptionalFeature::ChargeLimit)) {
+            Response::FeatureTested(r) => {
+                assert_eq!(r.reg, 0xD7);
+                assert!(r.passive_candidate && r.writable && r.restored, "{r:?}");
+            }
+            other => panic!("unexpected test response: {other:?}"),
+        }
+        assert_eq!(mock.peek(0xD7), cl_before, "test must restore the byte");
+        match rt.handle_request(set_feature_req(OptionalFeature::ChargeLimit, true)) {
+            Response::FeatureUpdated {
+                feature,
+                enabled,
+                path: p,
+                ..
+            } => {
+                assert_eq!(feature, OptionalFeature::ChargeLimit);
+                assert!(enabled);
+                assert_eq!(PathBuf::from(p), path);
+            }
+            other => panic!("unexpected set response: {other:?}"),
+        }
+        assert_eq!(capabilities_of(&rt).charge_limit_range, Some((50, 100)));
+        let disk = draft_on_disk(&path);
+        let cl = disk
+            .charge_limit
+            .expect("charge_limit persisted to the draft");
+        assert_eq!(
+            (cl.reg, cl.offset, cl.min_pct, cl.max_pct),
+            (0xD7, 0x80, 50, 100)
+        );
+        assert!(
+            onboarding_of(&rt)
+                .unwrap()
+                .optional_candidates
+                .unwrap()
+                .charge_limit_enabled
+        );
+        // An enabled feature belongs to the policy loop: no re-test.
+        assert_eq!(
+            error_code(rt.handle_request(test_feature_req(OptionalFeature::ChargeLimit))),
+            error_codes::PRECONDITION_FAILED
+        );
+
+        // Fn swap: bit-4-only test, enable.
+        match rt.handle_request(test_feature_req(OptionalFeature::FnSwap)) {
+            Response::FeatureTested(r) => {
+                assert_eq!(r.test_value ^ r.original, 0x10);
+                assert!(r.writable && r.restored, "{r:?}");
+            }
+            other => panic!("unexpected test response: {other:?}"),
+        }
+        assert!(matches!(
+            rt.handle_request(set_feature_req(OptionalFeature::FnSwap, true)),
+            Response::FeatureUpdated { enabled: true, .. }
+        ));
+        assert!(capabilities_of(&rt).has_fn_swap);
+        let fs = draft_on_disk(&path).fn_swap.unwrap();
+        assert_eq!(
+            (fs.reg, fs.mask, fs.swapped_bits, fs.normal_bits),
+            (0xE8, 0x10, 0x10, 0x00)
+        );
+        assert!(
+            draft_on_disk(&path).charge_limit.is_some(),
+            "earlier feature kept"
+        );
+
+        // Disabling clears it from the live board and the draft file.
+        assert!(matches!(
+            rt.handle_request(set_feature_req(OptionalFeature::ChargeLimit, false)),
+            Response::FeatureUpdated { enabled: false, .. }
+        ));
+        assert_eq!(capabilities_of(&rt).charge_limit_range, None);
+        assert!(draft_on_disk(&path).charge_limit.is_none());
+        assert!(draft_on_disk(&path).fn_swap.is_some());
+        let cands = onboarding_of(&rt).unwrap().optional_candidates.unwrap();
+        assert!(!cands.charge_limit_enabled && cands.fn_swap_enabled);
+
+        // Revert clears the verification cache.
+        assert!(matches!(
+            rt.handle_request(Request::OnboardRevert),
+            Response::BoardReverted { .. }
+        ));
+        {
+            let st = rt.shared.lock_state();
+            assert!(st.verified_optional_features.is_empty());
+            assert!(st.cached_optional_candidates.is_none());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optional_feature_non_candidate_is_not_verified() {
+        let (rt, mock, dir, _path) = committed_draft_rt("optfeat-skip");
+        // Keyboard backlight byte out of range: passive check fails, no write.
+        mock.poke(0xD3, 0x00);
+        mock.clear_write_log();
+        match rt.handle_request(test_feature_req(OptionalFeature::KeyboardBacklight)) {
+            Response::FeatureTested(r) => {
+                assert!(!r.passive_candidate && !r.writable, "{r:?}");
+            }
+            other => panic!("unexpected test response: {other:?}"),
+        }
+        assert!(
+            !mock.write_log().iter().any(|(reg, _)| *reg == 0xD3),
+            "non-candidate must not be written"
+        );
+        assert_eq!(
+            error_code(
+                rt.handle_request(set_feature_req(OptionalFeature::KeyboardBacklight, true))
+            ),
+            error_codes::PRECONDITION_FAILED
+        );
+        let _ = rt.handle_request(Request::OnboardRevert);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

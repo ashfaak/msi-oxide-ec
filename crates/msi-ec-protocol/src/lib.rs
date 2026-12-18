@@ -346,6 +346,60 @@ pub struct OnboardingSummary {
     pub last_revert_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft_path: Option<String>,
+    /// Passive optional-feature candidates and their enablement on the draft
+    /// board (`Some` only while a committed draft board is active).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_candidates: Option<OptionalFeatureCandidates>,
+}
+
+/// Optional board feature that can be verified and opted into on a draft board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionalFeature {
+    ChargeLimit,
+    KeyboardBacklight,
+    FnSwap,
+}
+
+/// Result of an admin-gated reversible write test of one optional feature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionalFeatureTestReport {
+    pub feature: OptionalFeature,
+    /// Register that was tested.
+    pub reg: u8,
+    /// Value read before the test.
+    pub original: u8,
+    /// Value written during the test.
+    pub test_value: u8,
+    /// Value read back after writing `test_value`.
+    pub read_back: u8,
+    /// Value read back after restoring `original`.
+    pub restored_value: u8,
+    /// The passive (read-only) check considered the register a candidate.
+    pub passive_candidate: bool,
+    /// The test write was confirmed by read-back.
+    pub writable: bool,
+    /// The original value was confirmed restored by read-back.
+    pub restored: bool,
+    pub note: String,
+}
+
+/// Passive optional-feature detection results plus whether each feature is
+/// currently enabled on the active draft board.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OptionalFeatureCandidates {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charge_limit_reg: Option<u8>,
+    #[serde(default)]
+    pub charge_limit_enabled: bool,
+    #[serde(default)]
+    pub keyboard_backlight_candidate: bool,
+    #[serde(default)]
+    pub keyboard_backlight_enabled: bool,
+    #[serde(default)]
+    pub fn_swap_candidate: bool,
+    #[serde(default)]
+    pub fn_swap_enabled: bool,
 }
 
 /// Why the daemon is running in read-only Standby Mode instead of Active Mode.
@@ -577,6 +631,17 @@ pub enum Request {
     OnboardCommit,
     /// Admin-only: revert Trial Mode or a draft board back to EC Auto + Standby.
     OnboardRevert,
+    /// Admin-only (draft board active): reversibly write-test one optional
+    /// feature register and restore it.
+    OnboardTestFeature {
+        feature: OptionalFeature,
+    },
+    /// Admin-only (draft board active): enable (requires a passed
+    /// `onboard_test_feature`) or disable an optional feature on the draft.
+    OnboardSetFeature {
+        feature: OptionalFeature,
+        enabled: bool,
+    },
 }
 
 /// Daemon -> client message.
@@ -624,6 +689,15 @@ pub enum Response {
     },
     /// Result of `onboard_revert`.
     BoardReverted {
+        note: String,
+    },
+    /// Result of `onboard_test_feature`.
+    FeatureTested(OptionalFeatureTestReport),
+    /// Result of `onboard_set_feature`.
+    FeatureUpdated {
+        feature: OptionalFeature,
+        enabled: bool,
+        path: String,
         note: String,
     },
     Error(ProtocolError),
@@ -768,6 +842,7 @@ mod tests {
             cpu_raw_during: Some(95),
             last_revert_reason: Some("trial expired".into()),
             draft_path: None,
+            optional_candidates: None,
         }
     }
 
@@ -799,11 +874,30 @@ mod tests {
             cpu_raw_during: None,
             last_revert_reason: None,
             draft_path: None,
+            optional_candidates: None,
         };
         let v = serde_json::to_value(&bare).unwrap();
         assert!(v.get("probe_id").is_none());
         assert!(v.get("draft_path").is_none());
+        assert!(v.get("optional_candidates").is_none());
         roundtrip(&bare);
+
+        // Draft summary with optional-feature candidates.
+        let draft = OnboardingSummary {
+            optional_candidates: Some(OptionalFeatureCandidates {
+                charge_limit_reg: Some(0xD7),
+                charge_limit_enabled: true,
+                keyboard_backlight_candidate: true,
+                keyboard_backlight_enabled: false,
+                fn_swap_candidate: false,
+                fn_swap_enabled: false,
+            }),
+            ..sample_onboarding(OnboardingPhase::DraftActive)
+        };
+        let v = serde_json::to_value(&draft).unwrap();
+        assert_eq!(v["optional_candidates"]["charge_limit_reg"], 0xD7);
+        roundtrip(&draft);
+        roundtrip(&OptionalFeatureCandidates::default());
 
         // StatusSnapshot / StandbyStatus carry it optionally.
         let status = StatusSnapshot {
@@ -1338,9 +1432,46 @@ mod tests {
                 fan: FanTarget::Gpu,
             },
             Request::GetCapabilities,
+            Request::OnboardTestFeature {
+                feature: OptionalFeature::ChargeLimit,
+            },
+            Request::OnboardTestFeature {
+                feature: OptionalFeature::KeyboardBacklight,
+            },
+            Request::OnboardSetFeature {
+                feature: OptionalFeature::FnSwap,
+                enabled: true,
+            },
+            Request::OnboardSetFeature {
+                feature: OptionalFeature::ChargeLimit,
+                enabled: false,
+            },
         ];
         for r in &all {
             roundtrip(r);
+        }
+        assert_eq!(
+            serde_json::to_value(Request::OnboardTestFeature {
+                feature: OptionalFeature::FnSwap
+            })
+            .unwrap(),
+            json!({"type": "onboard_test_feature", "feature": "fn_swap"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::OnboardSetFeature {
+                feature: OptionalFeature::KeyboardBacklight,
+                enabled: true
+            })
+            .unwrap(),
+            json!({"type": "onboard_set_feature", "feature": "keyboard_backlight", "enabled": true})
+        );
+        for (f, name) in [
+            (OptionalFeature::ChargeLimit, "charge_limit"),
+            (OptionalFeature::KeyboardBacklight, "keyboard_backlight"),
+            (OptionalFeature::FnSwap, "fn_swap"),
+        ] {
+            assert_eq!(serde_json::to_value(f).unwrap(), json!(name));
+            roundtrip(&f);
         }
     }
 
@@ -1467,6 +1598,24 @@ mod tests {
             },
             Response::BoardReverted {
                 note: "reverted to standby".into(),
+            },
+            Response::FeatureTested(OptionalFeatureTestReport {
+                feature: OptionalFeature::FnSwap,
+                reg: 0xE8,
+                original: 0x05,
+                test_value: 0x15,
+                read_back: 0x15,
+                restored_value: 0x05,
+                passive_candidate: true,
+                writable: true,
+                restored: true,
+                note: "ok".into(),
+            }),
+            Response::FeatureUpdated {
+                feature: OptionalFeature::ChargeLimit,
+                enabled: true,
+                path: r"C:\ProgramData\msi-oxide-ec\boards\drafts\draft-ms-16v5.toml".into(),
+                note: "charge limit enabled at 0xD7".into(),
             },
         ];
         for r in &all {

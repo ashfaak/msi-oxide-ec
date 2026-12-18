@@ -182,6 +182,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
     std::thread::spawn(move || {
         let mut last_hint_eval = Instant::now() - Duration::from_secs(60);
         let mut caps_resolved = false;
+        let mut last_caps_key: Option<(bool, bool, bool)> = None;
         loop {
             let (pipe, rules, quitting) = {
                 let g = shared.lock().unwrap();
@@ -193,7 +194,20 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
 
             let egui_ctx = match pipe_client::call_ok(&pipe, &Request::GetStatus) {
                 Ok(Response::Status(st)) => {
-                    let need_caps = !caps_resolved && shared.lock().unwrap().capabilities.is_none();
+                    let caps_key = st
+                        .onboarding
+                        .as_ref()
+                        .and_then(|o| o.optional_candidates.as_ref())
+                        .map(|c| {
+                            (
+                                c.charge_limit_enabled,
+                                c.keyboard_backlight_enabled,
+                                c.fn_swap_enabled,
+                            )
+                        });
+                    let need_caps = (!caps_resolved
+                        && shared.lock().unwrap().capabilities.is_none())
+                        || caps_key != last_caps_key;
                     let info = if need_caps {
                         fetch_daemon_info(&pipe)
                     } else {
@@ -205,6 +219,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                     g.last_error = None;
                     if let Some((proto, caps)) = info {
                         caps_resolved = true;
+                        last_caps_key = caps_key;
                         g.daemon_protocol_version = Some(proto);
                         g.capabilities = caps;
                     }
@@ -212,6 +227,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                 }
                 Ok(Response::Standby(sb)) => {
                     caps_resolved = false;
+                    last_caps_key = None;
                     let mut g = shared.lock().unwrap();
                     g.latest_status = None;
                     g.last_standby = Some(sb);
@@ -222,6 +238,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                 Ok(_) => shared.lock().unwrap().egui_ctx.clone(),
                 Err(e) => {
                     caps_resolved = false;
+                    last_caps_key = None;
                     let mut g = shared.lock().unwrap();
                     g.last_error = Some(e);
                     g.last_standby = None;

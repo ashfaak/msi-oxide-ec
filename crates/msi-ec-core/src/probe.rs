@@ -16,6 +16,7 @@ use crate::board::{
     BoardProfile, DownThresholdMode, FanModeValues, RpmFormula, SecondaryFanConfig, ShiftModeValues,
 };
 use crate::error::Result;
+use msi_ec_protocol::{OptionalFeature, OptionalFeatureTestReport};
 
 /// Register layout of one fan bank (sensors + 7-point curve).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +59,8 @@ pub const SHIFT_REG: u8 = 0xD2;
 pub const FAN_MODE_REG: u8 = 0xD4;
 pub const COOLER_BOOST_REG: u8 = 0x98;
 pub const CHARGE_LIMIT_REG: u8 = 0xD7;
+/// Alternate battery charge-limit register used by some MSI EC layouts.
+pub const ALT_CHARGE_LIMIT_REG: u8 = 0xEF;
 pub const KEYBOARD_BACKLIGHT_REG: u8 = 0xD3;
 pub const FN_SWAP_REG: u8 = 0xE8;
 pub const WEBCAM_REG: u8 = 0x2E;
@@ -697,6 +700,194 @@ pub fn run_probe_with_write_check<B: EcBackend + ?Sized>(
     smbios: SmbiosInfo,
 ) -> Result<ProbeReport> {
     run_probe_with_write_check_timed(backend, smbios, WRITE_SETTLE)
+}
+
+// ---------------------------------------------------------------------------
+// Optional features (Phase 2.5: opt-in verification on draft boards)
+// ---------------------------------------------------------------------------
+
+/// Read-only optional-feature candidates detected on the live EC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct OptionalCandidates {
+    /// [`CHARGE_LIMIT_REG`] or [`ALT_CHARGE_LIMIT_REG`]; `None` when neither
+    /// (or, ambiguously, both) holds a plausible charge-limit byte.
+    pub charge_limit_reg: Option<u8>,
+    /// [`KEYBOARD_BACKLIGHT_REG`] holds `0x80..=0x83`.
+    pub keyboard_backlight_candidate: bool,
+    /// [`FN_SWAP_REG`] reads successfully and is not `0xFF`.
+    pub fn_swap_candidate: bool,
+}
+
+/// `0x80 | pct` with bit 7 set and `pct` in `10..=100` (`0x8A..=0xE4`).
+pub fn looks_like_charge_limit(v: u8) -> bool {
+    (0x8A..=0xE4).contains(&v)
+}
+
+fn looks_like_keyboard_backlight(v: u8) -> bool {
+    (0x80..=0x83).contains(&v)
+}
+
+fn looks_like_fn_swap(v: u8) -> bool {
+    v != 0xFF
+}
+
+/// Picks the charge-limit register; `None` if neither or both look plausible
+/// (ambiguity guard: never guess between two candidates).
+fn pick_charge_limit_reg(primary: Option<u8>, alt: Option<u8>) -> Option<u8> {
+    let p = primary.is_some_and(looks_like_charge_limit);
+    let a = alt.is_some_and(looks_like_charge_limit);
+    match (p, a) {
+        (true, false) => Some(CHARGE_LIMIT_REG),
+        (false, true) => Some(ALT_CHARGE_LIMIT_REG),
+        _ => None,
+    }
+}
+
+/// Passive optional-feature detection. Never writes; read errors count as
+/// "not a candidate".
+pub fn detect_optional_candidates<B: EcBackend + ?Sized>(b: &B) -> OptionalCandidates {
+    let read = |reg: u8| b.read_byte(reg).ok();
+    OptionalCandidates {
+        charge_limit_reg: pick_charge_limit_reg(read(CHARGE_LIMIT_REG), read(ALT_CHARGE_LIMIT_REG)),
+        keyboard_backlight_candidate: read(KEYBOARD_BACKLIGHT_REG)
+            .is_some_and(looks_like_keyboard_backlight),
+        fn_swap_candidate: read(FN_SWAP_REG).is_some_and(looks_like_fn_swap),
+    }
+}
+
+/// Reversible write test of one optional feature register.
+///
+/// Runs the passive check first; a non-candidate returns
+/// `passive_candidate: false` without writing anything. Otherwise writes a
+/// test value, holds it for `hold` (charge limit: 20 ms unless `hold` is
+/// zero), reads it back, then restores the original byte. A [`RestoreGuard`]
+/// stays armed until the restore is confirmed by read-back, so any error or
+/// panic in between still writes the original byte back.
+///
+/// * Charge limit: `0xD0` (80 %), or `0xBC` (60 %) if already at 80 %.
+/// * Keyboard backlight: `0x83` (level 3), or `0x81` if already at level 3.
+/// * Fn swap: flips only bit 4 (`orig ^ 0x10`); the read-back confirms the
+///   other seven bits were preserved.
+pub fn test_optional_feature<B: EcBackend + ?Sized>(
+    b: &B,
+    feature: OptionalFeature,
+    hold: Duration,
+) -> Result<OptionalFeatureTestReport> {
+    let (reg, original, candidate) = match feature {
+        OptionalFeature::ChargeLimit => {
+            let primary = b.read_byte(CHARGE_LIMIT_REG)?;
+            let alt = b.read_byte(ALT_CHARGE_LIMIT_REG)?;
+            match pick_charge_limit_reg(Some(primary), Some(alt)) {
+                Some(ALT_CHARGE_LIMIT_REG) => (ALT_CHARGE_LIMIT_REG, alt, true),
+                Some(r) => (r, primary, true),
+                None => (CHARGE_LIMIT_REG, primary, false),
+            }
+        }
+        OptionalFeature::KeyboardBacklight => {
+            let v = b.read_byte(KEYBOARD_BACKLIGHT_REG)?;
+            (KEYBOARD_BACKLIGHT_REG, v, looks_like_keyboard_backlight(v))
+        }
+        OptionalFeature::FnSwap => {
+            let v = b.read_byte(FN_SWAP_REG)?;
+            (FN_SWAP_REG, v, looks_like_fn_swap(v))
+        }
+    };
+
+    if !candidate {
+        let note = match feature {
+            OptionalFeature::ChargeLimit => format!(
+                "passive check failed: 0x{CHARGE_LIMIT_REG:02X} / 0x{ALT_CHARGE_LIMIT_REG:02X} \
+                 do not hold exactly one plausible charge-limit byte (0x8A..=0xE4); nothing written"
+            ),
+            OptionalFeature::KeyboardBacklight => format!(
+                "passive check failed: 0x{reg:02X} holds 0x{original:02X}, outside 0x80..=0x83; \
+                 nothing written"
+            ),
+            OptionalFeature::FnSwap => format!(
+                "passive check failed: 0x{reg:02X} reads 0xFF (unimplemented); nothing written"
+            ),
+        };
+        return Ok(OptionalFeatureTestReport {
+            feature,
+            reg,
+            original,
+            test_value: original,
+            read_back: original,
+            restored_value: original,
+            passive_candidate: false,
+            writable: false,
+            restored: true,
+            note,
+        });
+    }
+
+    let (test_value, settle) = match feature {
+        OptionalFeature::ChargeLimit => (
+            if original == 0xD0 { 0xBC } else { 0xD0 },
+            if hold.is_zero() {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(20)
+            },
+        ),
+        OptionalFeature::KeyboardBacklight => (if original == 0x83 { 0x81 } else { 0x83 }, hold),
+        OptionalFeature::FnSwap => (original ^ 0x10, hold),
+    };
+
+    // Armed before the first write: any failure below restores `original`.
+    let mut guard = RestoreGuard {
+        backend: b,
+        saved: vec![(reg, original)],
+    };
+    guard.backend.write_byte(reg, test_value)?;
+    if !settle.is_zero() {
+        thread::sleep(settle);
+    }
+    let read_back = guard.backend.read_byte(reg)?;
+    guard.backend.write_byte(reg, original)?;
+    if !hold.is_zero() {
+        thread::sleep(WRITE_SETTLE);
+    }
+    let mut restored_value = guard.backend.read_byte(reg)?;
+    let first_restore_ok = restored_value == original;
+    if first_restore_ok {
+        // Restore confirmed: disarm.
+        guard.saved.clear();
+    }
+    // Still armed on a mismatched read-back: `Drop` retries the restore.
+    drop(guard);
+    if !first_restore_ok {
+        if let Ok(v) = b.read_byte(reg) {
+            restored_value = v;
+        }
+    }
+
+    let writable = read_back == test_value;
+    let restored = restored_value == original;
+    let mut note = format!(
+        "0x{reg:02X}: wrote 0x{test_value:02X}, read back 0x{read_back:02X} ({}); \
+         restored 0x{original:02X}, read back 0x{restored_value:02X} ({})",
+        if writable { "ok" } else { "mismatch" },
+        if restored { "ok" } else { "MISMATCH" },
+    );
+    if feature == OptionalFeature::FnSwap && writable {
+        note.push_str("; only bit 4 changed, other bits preserved");
+    }
+    if !first_restore_ok {
+        note.push_str("; restore guard retried the restore");
+    }
+    Ok(OptionalFeatureTestReport {
+        feature,
+        reg,
+        original,
+        test_value,
+        read_back,
+        restored_value,
+        passive_candidate: true,
+        writable,
+        restored,
+        note,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1887,5 +2078,221 @@ mod tests {
         m.poke(FAN_MODE_REG, 0x00);
         let r = run_probe_readonly(&m, smbios("MS-14C4", "x")).unwrap();
         assert!(!r.layout_defaults_ok());
+    }
+}
+
+#[cfg(test)]
+mod optional_feature_tests {
+    use super::*;
+    use crate::backend::MockEcBackend;
+    use crate::error::EcError;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[test]
+    fn charge_limit_byte_range() {
+        assert!(!looks_like_charge_limit(0x89));
+        assert!(looks_like_charge_limit(0x8A));
+        assert!(looks_like_charge_limit(0xBC));
+        assert!(looks_like_charge_limit(0xE4));
+        assert!(!looks_like_charge_limit(0xE5));
+        assert!(!looks_like_charge_limit(0x3C));
+        assert!(!looks_like_charge_limit(0xFF));
+    }
+
+    #[test]
+    fn charge_limit_d7_vs_ef_ambiguity_guard() {
+        let m = MockEcBackend::new("X");
+        // Only 0xD7 plausible.
+        m.poke(CHARGE_LIMIT_REG, 0xBC);
+        m.poke(ALT_CHARGE_LIMIT_REG, 0x00);
+        assert_eq!(
+            detect_optional_candidates(&m).charge_limit_reg,
+            Some(CHARGE_LIMIT_REG)
+        );
+        // Only 0xEF plausible.
+        m.poke(CHARGE_LIMIT_REG, 0x00);
+        m.poke(ALT_CHARGE_LIMIT_REG, 0xD0);
+        assert_eq!(
+            detect_optional_candidates(&m).charge_limit_reg,
+            Some(ALT_CHARGE_LIMIT_REG)
+        );
+        // Neither.
+        m.poke(ALT_CHARGE_LIMIT_REG, 0xFF);
+        assert_eq!(detect_optional_candidates(&m).charge_limit_reg, None);
+        // Both: ambiguous -> None, and the write test refuses to write.
+        m.poke(CHARGE_LIMIT_REG, 0xBC);
+        m.poke(ALT_CHARGE_LIMIT_REG, 0xE4);
+        assert_eq!(detect_optional_candidates(&m).charge_limit_reg, None);
+        let r = test_optional_feature(&m, OptionalFeature::ChargeLimit, Duration::ZERO).unwrap();
+        assert!(!r.passive_candidate && !r.writable && r.restored);
+        assert!(
+            m.write_log().is_empty(),
+            "ambiguous charge limit must not write"
+        );
+    }
+
+    #[test]
+    fn charge_limit_write_test_targets_detected_register() {
+        let m = MockEcBackend::new("X");
+        m.poke(CHARGE_LIMIT_REG, 0xBC);
+        let r = test_optional_feature(&m, OptionalFeature::ChargeLimit, Duration::ZERO).unwrap();
+        assert_eq!((r.reg, r.original, r.test_value), (0xD7, 0xBC, 0xD0));
+        assert!(r.passive_candidate && r.writable && r.restored);
+        assert_eq!(m.write_log(), vec![(0xD7, 0xD0), (0xD7, 0xBC)]);
+        assert_eq!(m.peek(0xD7), 0xBC);
+
+        // Already at 80 %: test with 60 % instead.
+        let m = MockEcBackend::new("X");
+        m.poke(ALT_CHARGE_LIMIT_REG, 0xD0);
+        let r = test_optional_feature(&m, OptionalFeature::ChargeLimit, Duration::ZERO).unwrap();
+        assert_eq!((r.reg, r.original, r.test_value), (0xEF, 0xD0, 0xBC));
+        assert!(r.writable && r.restored);
+        assert_eq!(m.write_log(), vec![(0xEF, 0xBC), (0xEF, 0xD0)]);
+        assert_eq!(m.peek(0xD7), 0x00, "the other register is never touched");
+    }
+
+    #[test]
+    fn keyboard_backlight_out_of_range_is_skipped() {
+        for v in [0x00, 0x7F, 0x84, 0xFF] {
+            let m = MockEcBackend::new("X");
+            m.poke(KEYBOARD_BACKLIGHT_REG, v);
+            assert!(!detect_optional_candidates(&m).keyboard_backlight_candidate);
+            let r = test_optional_feature(&m, OptionalFeature::KeyboardBacklight, Duration::ZERO)
+                .unwrap();
+            assert!(
+                !r.passive_candidate && !r.writable && r.restored,
+                "{v:#04X}"
+            );
+            assert_eq!(r.reg, 0xD3);
+            assert!(
+                m.write_log().is_empty(),
+                "0xD3 = {v:#04X} must not be written"
+            );
+        }
+        // In range: tested and restored.
+        for (orig, test) in [(0x80, 0x83), (0x83, 0x81)] {
+            let m = MockEcBackend::new("X");
+            m.poke(KEYBOARD_BACKLIGHT_REG, orig);
+            assert!(detect_optional_candidates(&m).keyboard_backlight_candidate);
+            let r = test_optional_feature(&m, OptionalFeature::KeyboardBacklight, Duration::ZERO)
+                .unwrap();
+            assert_eq!(r.test_value, test);
+            assert!(r.passive_candidate && r.writable && r.restored);
+            assert_eq!(m.peek(0xD3), orig);
+        }
+    }
+
+    #[test]
+    fn fn_swap_flips_only_bit_4_and_preserves_other_bits() {
+        let m = MockEcBackend::new("X");
+        m.poke(FN_SWAP_REG, 0xA5);
+        assert!(detect_optional_candidates(&m).fn_swap_candidate);
+        let r = test_optional_feature(&m, OptionalFeature::FnSwap, Duration::ZERO).unwrap();
+        assert_eq!(r.reg, 0xE8);
+        assert_eq!(r.test_value, 0xB5);
+        assert_eq!(r.read_back, 0xB5);
+        assert_eq!(r.test_value ^ r.original, 0x10, "exactly bit 4 differs");
+        assert!(r.passive_candidate && r.writable && r.restored);
+        assert_eq!(m.write_log(), vec![(0xE8, 0xB5), (0xE8, 0xA5)]);
+        assert_eq!(m.peek(0xE8), 0xA5);
+
+        // Firmware that ignores bit 4 fails the read-back check (and the
+        // original byte is still restored).
+        let m = MockEcBackend::new("X");
+        m.poke(FN_SWAP_REG, 0x05);
+        m.set_sticky_bits(FN_SWAP_REG, 0x10, 0x00);
+        let r = test_optional_feature(&m, OptionalFeature::FnSwap, Duration::ZERO).unwrap();
+        assert_eq!((r.test_value, r.read_back), (0x15, 0x05));
+        assert!(!r.writable && r.restored);
+        assert_eq!(m.peek(FN_SWAP_REG), 0x05);
+
+        // 0xFF = unimplemented: no writes.
+        let m = MockEcBackend::new("X");
+        m.poke(FN_SWAP_REG, 0xFF);
+        assert!(!detect_optional_candidates(&m).fn_swap_candidate);
+        let r = test_optional_feature(&m, OptionalFeature::FnSwap, Duration::ZERO).unwrap();
+        assert!(!r.passive_candidate);
+        assert!(m.write_log().is_empty());
+    }
+
+    /// Fails exactly the `fail_at`-th write and silently drops the
+    /// `drop_at`-th write (both 1-based).
+    struct FailNthWrite {
+        inner: MockEcBackend,
+        writes: AtomicU32,
+        fail_at: u32,
+        drop_at: u32,
+    }
+
+    impl EcBackend for FailNthWrite {
+        fn read_firmware_version(&self) -> Result<String> {
+            self.inner.read_firmware_version()
+        }
+        fn read_byte(&self, reg: u8) -> Result<u8> {
+            self.inner.read_byte(reg)
+        }
+        fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
+            let n = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.fail_at {
+                return Err(EcError::Backend(format!("injected failure on write #{n}")));
+            }
+            if n == self.drop_at {
+                return Ok(());
+            }
+            self.inner.write_byte(reg, val)
+        }
+    }
+
+    #[test]
+    fn restore_guard_restores_original_when_explicit_restore_fails() {
+        let b = FailNthWrite {
+            inner: MockEcBackend::new("X"),
+            writes: AtomicU32::new(0),
+            fail_at: 2,
+            drop_at: u32::MAX,
+        };
+        b.inner.poke(KEYBOARD_BACKLIGHT_REG, 0x81);
+        // Write #1 (test value) succeeds, write #2 (explicit restore) fails.
+        let err = test_optional_feature(&b, OptionalFeature::KeyboardBacklight, Duration::ZERO);
+        assert!(err.is_err());
+        // The armed guard wrote the original back on drop (write #3).
+        assert_eq!(b.writes.load(Ordering::SeqCst), 3);
+        assert_eq!(b.inner.peek(KEYBOARD_BACKLIGHT_REG), 0x81);
+        assert_eq!(
+            b.inner.write_log(),
+            vec![
+                (KEYBOARD_BACKLIGHT_REG, 0x83),
+                (KEYBOARD_BACKLIGHT_REG, 0x81)
+            ]
+        );
+    }
+
+    #[test]
+    fn restore_guard_disarms_after_confirmed_restore() {
+        let m = MockEcBackend::new("X");
+        m.poke(FN_SWAP_REG, 0x00);
+        test_optional_feature(&m, OptionalFeature::FnSwap, Duration::ZERO).unwrap();
+        // Exactly test + restore: no extra guard write.
+        assert_eq!(m.write_log().len(), 2);
+    }
+
+    #[test]
+    fn restore_guard_retries_on_mismatched_restore_readback() {
+        let b = FailNthWrite {
+            inner: MockEcBackend::new("X"),
+            writes: AtomicU32::new(0),
+            fail_at: u32::MAX,
+            drop_at: 2,
+        };
+        b.inner.poke(CHARGE_LIMIT_REG, 0xBC);
+        // Write #2 (explicit restore) is silently dropped: the restore
+        // read-back still shows the test value, so the guard stays armed
+        // and its `Drop` writes the original back (write #3).
+        let r = test_optional_feature(&b, OptionalFeature::ChargeLimit, Duration::ZERO).unwrap();
+        assert!(r.writable);
+        assert_eq!(b.writes.load(Ordering::SeqCst), 3);
+        assert!(r.restored, "{}", r.note);
+        assert!(r.note.contains("restore guard retried"));
+        assert_eq!(b.inner.peek(CHARGE_LIMIT_REG), 0xBC);
     }
 }

@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use msi_ec_protocol::{
-    error_codes, OnboardVerifyReport, OnboardingPhase, Request, Response, RpmFormulaWire,
-    StatusSnapshot,
+    error_codes, OnboardVerifyReport, OnboardingPhase, OptionalFeature, Request, Response,
+    RpmFormulaWire, StatusSnapshot,
 };
 
 use crate::client::PipeClient;
@@ -26,6 +26,14 @@ pub struct OnboardArgs {
     pub start_trial: bool,
     /// Single step: read-only probe + doctor + log tail bundle, then exit.
     pub export_only: bool,
+    /// Single step (elevated helper): run passive + reversible test on an optional feature.
+    pub test_feature: Option<OptionalFeature>,
+    /// Single step (elevated helper): enable a tested optional feature on the active draft.
+    pub enable_feature: Option<OptionalFeature>,
+    /// Single step (elevated helper): disable an optional feature on the active draft.
+    pub disable_feature: Option<OptionalFeature>,
+    /// Interactive walkthrough to test and enable optional features on an active draft.
+    pub extras: bool,
     /// RPM formula for `--start-trial` (`None`: verified detection, else
     /// period-divisor).
     pub formula: Option<RpmFormulaWire>,
@@ -43,6 +51,10 @@ impl OnboardArgs {
             (self.export_only, "--export-only"),
             (self.commit, "--commit"),
             (self.revert, "--revert"),
+            (self.test_feature.is_some(), "--test-feature"),
+            (self.enable_feature.is_some(), "--enable-feature"),
+            (self.disable_feature.is_some(), "--disable-feature"),
+            (self.extras, "--extras"),
         ]
         .into_iter()
         .filter_map(|(on, name)| on.then_some(name))
@@ -636,6 +648,18 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
     if args.start_trial {
         return run_start_trial(out, json, pipe, &mut client, args);
     }
+    if let Some(feature) = args.test_feature {
+        return run_test_feature(out, json, pipe, &mut client, feature, args);
+    }
+    if let Some(feature) = args.enable_feature {
+        return run_set_feature(out, json, pipe, &mut client, feature, true, args);
+    }
+    if let Some(feature) = args.disable_feature {
+        return run_set_feature(out, json, pipe, &mut client, feature, false, args);
+    }
+    if args.extras {
+        return run_extras_walkthrough(out, json, pipe, &mut client, args);
+    }
 
     if args.revert {
         let req = Request::OnboardRevert;
@@ -967,6 +991,166 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
     write_bundle_and_print_next_steps(out, &bundle_path, &board_id, &firmware, &bundle)
 }
 
+fn feature_name(f: OptionalFeature) -> &'static str {
+    match f {
+        OptionalFeature::ChargeLimit => "Charge Limit",
+        OptionalFeature::KeyboardBacklight => "Keyboard Backlight",
+        OptionalFeature::FnSwap => "Win/Fn Swap",
+    }
+}
+
+fn run_test_feature(
+    out: &mut dyn Write,
+    json: bool,
+    pipe: &str,
+    client: &mut PipeClient,
+    feature: OptionalFeature,
+    args: &OnboardArgs,
+) -> u8 {
+    let req = Request::OnboardTestFeature { feature };
+    match client.call(&req) {
+        Ok(Response::FeatureTested(r)) => {
+            if json {
+                emit_to(
+                    out,
+                    &format!("{}\n", serde_json::to_string(&r).unwrap_or_default()),
+                );
+            } else {
+                emit_to(
+                    out,
+                    &format!(
+                        "{} (reg 0x{:02X}): candidate={}, writable={}, restored={} — {}\n",
+                        feature_name(r.feature),
+                        r.reg,
+                        r.passive_candidate,
+                        r.writable,
+                        r.restored,
+                        r.note
+                    ),
+                );
+            }
+            if r.passive_candidate && r.writable && r.restored {
+                0
+            } else {
+                pause_on_error(args.non_interactive || json);
+                EXIT_STEP_FAILED
+            }
+        }
+        Ok(other) => step_failed(
+            out,
+            json,
+            &req,
+            "onboard --test-feature",
+            pipe,
+            &other,
+            args,
+        ),
+        Err(e) => {
+            let code = report_client_error(out, json, &e);
+            pause_on_error(args.non_interactive || json);
+            code
+        }
+    }
+}
+
+fn run_set_feature(
+    out: &mut dyn Write,
+    json: bool,
+    pipe: &str,
+    client: &mut PipeClient,
+    feature: OptionalFeature,
+    enabled: bool,
+    args: &OnboardArgs,
+) -> u8 {
+    let req = Request::OnboardSetFeature { feature, enabled };
+    let label = if enabled {
+        "onboard --enable-feature"
+    } else {
+        "onboard --disable-feature"
+    };
+    match client.call(&req) {
+        Ok(resp @ Response::FeatureUpdated { .. }) => report(out, json, &req, label, pipe, &resp),
+        Ok(other) => step_failed(out, json, &req, label, pipe, &other, args),
+        Err(e) => {
+            let code = report_client_error(out, json, &e);
+            pause_on_error(args.non_interactive || json);
+            code
+        }
+    }
+}
+
+fn run_extras_walkthrough(
+    out: &mut dyn Write,
+    json: bool,
+    pipe: &str,
+    client: &mut PipeClient,
+    args: &OnboardArgs,
+) -> u8 {
+    let st = match client.call(&Request::GetStatus) {
+        Ok(Response::Status(s)) => s,
+        Ok(Response::Standby(_)) => {
+            return step_message_failed(
+                "daemon is in Standby Mode; onboard and commit a draft board first",
+                args,
+                json,
+            );
+        }
+        Ok(other) => return report(out, json, &Request::GetStatus, "status", pipe, &other),
+        Err(e) => return report_client_error(out, json, &e),
+    };
+    let Some(cands) = st.onboarding.and_then(|o| o.optional_candidates) else {
+        return step_message_failed(
+            "extras walkthrough only applies to an active draft board",
+            args,
+            json,
+        );
+    };
+    let mut to_test = Vec::new();
+    if cands.charge_limit_reg.is_some() && !cands.charge_limit_enabled {
+        to_test.push((
+            OptionalFeature::ChargeLimit,
+            "Did the charge-limit register accept and restore the test cap? [y/N]: ",
+        ));
+    }
+    if cands.keyboard_backlight_candidate && !cands.keyboard_backlight_enabled {
+        to_test.push((
+            OptionalFeature::KeyboardBacklight,
+            "Did your keyboard backlight change during the test? [y/N]: ",
+        ));
+    }
+    if cands.fn_swap_candidate && !cands.fn_swap_enabled {
+        to_test.push((
+            OptionalFeature::FnSwap,
+            "Did the Windows key swap with Fn during the 3s test? [y/N]: ",
+        ));
+    }
+    if to_test.is_empty() {
+        if !json {
+            emit_to(
+                out,
+                "No unenabled optional feature candidates found on this draft.\n",
+            );
+        }
+        return 0;
+    }
+    for (feature, question) in to_test {
+        if !json {
+            emit_to(out, &format!("\nTesting {}...\n", feature_name(feature)));
+        }
+        let code = run_test_feature(out, json, pipe, client, feature, args);
+        if code != 0 || args.non_interactive || json {
+            continue;
+        }
+        let ans = prompt_line(out, question);
+        if ans.eq_ignore_ascii_case("y") || ans.eq_ignore_ascii_case("yes") {
+            let _ = run_set_feature(out, json, pipe, client, feature, true, args);
+        } else {
+            emit_to(out, &format!("Skipped {}.\n", feature_name(feature)));
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -979,6 +1163,10 @@ mod tests {
             verify_only: false,
             start_trial: false,
             export_only: false,
+            test_feature: None,
+            enable_feature: None,
+            disable_feature: None,
+            extras: false,
             formula: None,
             bundle: None,
             duration: 180,
