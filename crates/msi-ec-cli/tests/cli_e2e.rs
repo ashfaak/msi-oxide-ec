@@ -662,15 +662,32 @@ fn standby_mode_cli_e2e() {
     let bundle_text = std::fs::read_to_string(&bundle_path).unwrap();
     assert!(bundle_text.contains("# msi-oxide-ec Onboarding Bundle"));
 
-    // unelevated onboard --verify-only --non-interactive -> ADMIN_REQUIRED, exit 1
+    // onboard --verify-only --non-interactive:
+    // - unelevated (local dev) -> ADMIN_REQUIRED, exit 1
+    // - elevated (e.g. GitHub Actions runneradmin) -> ProbeReport, exit 0
     let verify_out = msi_ec(
         &pipe,
         &["--json", "onboard", "--verify-only", "--non-interactive"],
-    )
-    .failed_with(1);
-    match verify_out.json() {
-        Response::Error(e) => assert_eq!(e.code, error_codes::ADMIN_REQUIRED),
-        other => panic!("expected ADMIN_REQUIRED, got {other:?}"),
+    );
+    match verify_out.code {
+        1 => match verify_out.json() {
+            Response::Error(e) => assert_eq!(e.code, error_codes::ADMIN_REQUIRED),
+            other => panic!("expected ADMIN_REQUIRED, got {other:?}"),
+        },
+        0 => {
+            let last = verify_out
+                .stdout
+                .lines()
+                .last()
+                .unwrap_or_else(|| panic!("expected JSON output on exit 0:\n{verify_out:#?}"));
+            match decode_line(last) {
+                Ok(Response::ProbeReport { .. }) => {}
+                other => panic!("expected ProbeReport on elevated verify, got {other:?}"),
+            }
+        }
+        other => {
+            panic!("unexpected exit code {other} from onboard --verify-only:\n{verify_out:#?}")
+        }
     }
 
     // Active-only commands all exit 1 cleanly in Standby Mode.
