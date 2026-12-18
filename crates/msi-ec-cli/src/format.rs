@@ -3,8 +3,8 @@
 use std::fmt::Write as _;
 
 use msi_ec_protocol::{
-    BoardCapabilities, FanMode, NoiseBudget, PresenceState, RpmFormulaWire, ShiftMode,
-    StandbyReason, StandbyStatus, StatusSnapshot, VerificationReceipt,
+    BoardCapabilities, FanMode, NoiseBudget, OnboardingPhase, PresenceState, RpmFormulaWire,
+    ShiftMode, StandbyReason, StandbyStatus, StatusSnapshot, VerificationReceipt,
 };
 
 use crate::duration::format_duration;
@@ -101,7 +101,11 @@ pub fn blend_bar(t: f32, width: usize) -> String {
 }
 
 fn row(out: &mut String, label: &str, value: impl std::fmt::Display) {
-    let _ = writeln!(out, "  {label:<LABEL_WIDTH$}{value}");
+    if label.len() >= LABEL_WIDTH {
+        let _ = writeln!(out, "  {label} {value}");
+    } else {
+        let _ = writeln!(out, "  {label:<LABEL_WIDTH$}{value}");
+    }
 }
 
 fn battery_health_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
@@ -226,6 +230,50 @@ pub fn render_status(s: &StatusSnapshot) -> String {
             ),
         );
     }
+    if let Some(ob) = &s.onboarding {
+        if ob.phase == OnboardingPhase::DraftActive {
+            let mut parts = Vec::new();
+            if let Some(p) = &ob.draft_path {
+                parts.push(p.clone());
+            }
+            if let Some(c) = &ob.optional_candidates {
+                let mut enabled = Vec::new();
+                let mut candidates = Vec::new();
+                if c.charge_limit_enabled {
+                    enabled.push("charge-limit");
+                } else if c.charge_limit_reg.is_some() {
+                    candidates.push("charge-limit");
+                }
+                if c.keyboard_backlight_enabled {
+                    enabled.push("kbd-backlight");
+                } else if c.keyboard_backlight_candidate {
+                    candidates.push("kbd-backlight");
+                }
+                if c.fn_swap_enabled {
+                    enabled.push("fn-swap");
+                } else if c.fn_swap_candidate {
+                    candidates.push("fn-swap");
+                }
+                if enabled.is_empty() {
+                    parts.push("extras enabled: none".to_owned());
+                } else {
+                    parts.push(format!("extras enabled: {}", enabled.join(", ")));
+                }
+                if !candidates.is_empty() {
+                    parts.push(format!(
+                        "candidates: {} — run `msi-ec onboard --extras`",
+                        candidates.join(", ")
+                    ));
+                }
+            }
+            let detail = if parts.is_empty() {
+                "active".to_owned()
+            } else {
+                parts.join("  |  ")
+            };
+            row(&mut out, "Draft Board", detail);
+        }
+    }
     row(&mut out, "Firmware", &t.firmware);
     row(&mut out, "CPU Temp", format!("{} °C", t.cpu_temp_c));
     row(
@@ -309,6 +357,18 @@ pub fn render_standby(s: &StandbyStatus) -> String {
     }
     if let Some(rev) = &s.last_trial_revert_reason {
         row(&mut out, "Last Revert", rev);
+    }
+    if let Some(ob) = &s.onboarding {
+        if ob.phase == OnboardingPhase::Verified {
+            row(
+                &mut out,
+                "Onboarding",
+                format!(
+                    "verified ({} / {}) — run `msi-ec onboard --start-trial`",
+                    ob.board_id, ob.firmware
+                ),
+            );
+        }
     }
     let _ = writeln!(
         out,
@@ -735,5 +795,81 @@ mod tests {
                 && out.contains("OS Power      EPP 50%  |  Boost Aggressive (2)"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn standby_alignment_and_verified_onboarding_row() {
+        use msi_ec_protocol::{OnboardingSummary, RpmFormulaWire};
+        let mut st = StandbyStatus {
+            reason: StandbyReason::UnsupportedBoard,
+            firmware: "16V5EMS1.107".into(),
+            smbios_model: "Vector GP68HX".into(),
+            smbios_board_id: "MS-16V5".into(),
+            known_prefixes: vec!["14C4EMS1.".into(), "SIMULATED-UNMATCHED.".into()],
+            boards_dir: r"C:\ProgramData\msi-oxide-ec\boards".into(),
+            last_trial_revert_reason: None,
+            onboarding: None,
+        };
+        let out = render_standby(&st);
+        assert!(
+            out.contains("Known Prefixes 14C4EMS1., SIMULATED-UNMATCHED."),
+            "{out}"
+        );
+        assert!(!out.contains("Onboarding"), "{out}");
+
+        st.onboarding = Some(OnboardingSummary {
+            phase: OnboardingPhase::Verified,
+            probe_id: Some("p1".into()),
+            firmware: "16V5EMS1.107".into(),
+            board_id: "MS-16V5".into(),
+            fan_count: 2,
+            write_checks_ok: Some(true),
+            detected_rpm_formula: Some(RpmFormulaWire::PeriodDivisor),
+            ambiguous_rpm: false,
+            cpu_raw_before: None,
+            cpu_raw_during: None,
+            last_revert_reason: None,
+            draft_path: None,
+            optional_candidates: None,
+        });
+        let out = render_standby(&st);
+        assert!(
+            out.contains("Onboarding    verified (MS-16V5 / 16V5EMS1.107)"),
+            "{out}"
+        );
+        assert!(out.contains("msi-ec onboard --start-trial"), "{out}");
+    }
+
+    #[test]
+    fn status_draft_board_row() {
+        use msi_ec_protocol::{OnboardingSummary, OptionalFeatureCandidates};
+        let mut s = status();
+        s.onboarding = Some(OnboardingSummary {
+            phase: OnboardingPhase::DraftActive,
+            probe_id: None,
+            firmware: "16V5EMS1.107".into(),
+            board_id: "MS-16V5".into(),
+            fan_count: 2,
+            write_checks_ok: Some(true),
+            detected_rpm_formula: None,
+            ambiguous_rpm: false,
+            cpu_raw_before: None,
+            cpu_raw_during: None,
+            last_revert_reason: None,
+            draft_path: Some(r"boards\drafts\draft-ms-16v5.toml".into()),
+            optional_candidates: Some(OptionalFeatureCandidates {
+                charge_limit_reg: Some(0xEF),
+                charge_limit_enabled: true,
+                keyboard_backlight_candidate: true,
+                keyboard_backlight_enabled: false,
+                fn_swap_candidate: true,
+                fn_swap_enabled: false,
+            }),
+        });
+        let out = render_status(&s);
+        assert!(out.contains("Draft Board   "), "{out}");
+        assert!(out.contains("extras enabled: charge-limit"), "{out}");
+        assert!(out.contains("candidates: kbd-backlight, fn-swap"), "{out}");
+        assert!(out.contains("msi-ec onboard --extras"), "{out}");
     }
 }

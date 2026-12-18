@@ -99,7 +99,7 @@ pub fn tray_icon_rgba(state: TrayVisualState) -> Vec<u8> {
                     if dist <= 4.5 {
                         [34, 211, 238] // #22D3EE center auto dot
                     } else if (7.2..=12.4).contains(&dist) {
-                        let t = (angle_deg + 180.0) / 360.0;
+                        let t = (angle_deg.to_radians().cos() + 1.0) * 0.5;
                         lerp_rgb([34, 211, 238], [139, 92, 246], t) // #22D3EE -> #8B5CF6
                     } else {
                         [24, 28, 36]
@@ -215,6 +215,21 @@ mod tests {
             TrayVisualState::Auto,
         ] {
             assert_ne!(standby, tray_icon_rgba(other), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn auto_icon_has_no_9_oclock_seam() {
+        let auto = tray_icon_rgba(TrayVisualState::Auto);
+        // Compare two adjacent ring pixels across the 9-o'clock line (x=5, y=15 vs y=16).
+        let idx_a = ((15 * TRAY_ICON_SIZE + 5) * 4) as usize;
+        let idx_b = ((16 * TRAY_ICON_SIZE + 5) * 4) as usize;
+        for ch in 0..3 {
+            let diff = auto[idx_a + ch].abs_diff(auto[idx_b + ch]);
+            assert!(
+                diff <= 8,
+                "expected smooth gradient across 9-o'clock seam, channel {ch} diff={diff}"
+            );
         }
     }
 

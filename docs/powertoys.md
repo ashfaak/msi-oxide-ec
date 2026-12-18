@@ -9,7 +9,9 @@
    a hidden window. No UAC prompt and no extension needed.
 
 Both talk to the daemon over `\\.\pipe\msi-oxide-ec` with **no admin rights**. They need the
-`msi-oxide-ec` service (or `msi-ec-daemon --console`) to be running.
+`msi-oxide-ec` service (or `msi-ec-daemon --console`) to be running with an **active or
+onboarded board profile** (if the daemon is in read-only Standby Mode on an unrecognized
+laptop, complete [`docs/onboarding.md`](onboarding.md) first).
 
 ---
 

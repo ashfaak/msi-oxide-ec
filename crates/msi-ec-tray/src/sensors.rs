@@ -7,10 +7,17 @@ use crate::rules::SessionContext;
 
 /// Samples the current user session context. Never panics; unavailable sensors
 /// degrade to `None` / `false`.
+#[allow(dead_code)]
 pub fn sample_session_context() -> SessionContext {
+    sample_session_context_with(true)
+}
+
+/// Samples the current user session context, optionally skipping the
+/// CoreAudio/COM microphone check when mic detection is disabled.
+pub fn sample_session_context_with(check_mic: bool) -> SessionContext {
     SessionContext {
         foreground_exe: foreground_exe(),
-        mic_active: is_mic_active(),
+        mic_active: if check_mic { is_mic_active() } else { false },
         local_hour: local_hour(),
     }
 }
@@ -217,6 +224,9 @@ mod tests {
         assert!(hour <= 23);
         let ctx = sample_session_context();
         assert!(ctx.local_hour <= 23);
+        let ctx_no_mic = sample_session_context_with(false);
+        assert!(!ctx_no_mic.mic_active);
+        assert!(ctx_no_mic.local_hour <= 23);
         let _ = list_running_gui_apps();
     }
 

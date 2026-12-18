@@ -6,12 +6,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use msi_ec_core::{BoardProfile, DaemonConfig};
 use msi_ec_protocol::{
-    error_codes, PresenceState, Request, Response, StandbyStatus, StatusSnapshot,
-    WIRE_PROTOCOL_VERSION,
+    error_codes, BoardCapabilities, OnboardingPhase, PresenceState, Request, Response,
+    StandbyStatus, StatusSnapshot, WIRE_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::client::{connect, ClientError, DEFAULT_BUSY_TIMEOUT};
+use crate::client::{connect, DEFAULT_BUSY_TIMEOUT};
 use crate::{EXIT_FAILURE, EXIT_UNREACHABLE};
 
 pub const DAEMON_CONFIG_PATH: &str = r"C:\ProgramData\msi-oxide-ec\config.toml";
@@ -345,7 +345,7 @@ fn check_pipe_sddl(_pipe: &str) -> DoctorCheck {
     }
 }
 
-fn check_config_file() -> DoctorCheck {
+fn check_config_file(caps: Option<&BoardCapabilities>) -> DoctorCheck {
     let path = Path::new(DAEMON_CONFIG_PATH);
     if !path.exists() {
         return DoctorCheck {
@@ -354,13 +354,39 @@ fn check_config_file() -> DoctorCheck {
             detail: format!("{DAEMON_CONFIG_PATH} not found (using built-in defaults)"),
         };
     }
+    let board = match caps {
+        Some(c) => {
+            let mut b = BoardProfile::ms_14c4();
+            b.board_id = c.board_id.clone();
+            b.min_speed = c.min_speed;
+            b.max_speed = c.max_speed;
+            if let Some((min_pct, max_pct)) = c.charge_limit_range {
+                if let Some(cl) = &mut b.charge_limit {
+                    cl.min_pct = min_pct;
+                    cl.max_pct = max_pct;
+                }
+            } else {
+                b.charge_limit = None;
+            }
+            if let Some(max_level) = c.keyboard_backlight_max {
+                if let Some(kb) = &mut b.keyboard_backlight {
+                    kb.max_level = max_level;
+                }
+            } else {
+                b.keyboard_backlight = None;
+            }
+            if !c.has_fn_swap {
+                b.fn_swap = None;
+            }
+            b
+        }
+        None => BoardProfile::ms_14c4(),
+    };
     match std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
         .and_then(|raw| DaemonConfig::from_toml_str(&raw).map_err(|e| e.to_string()))
-        .and_then(|cfg| {
-            cfg.validate(&BoardProfile::ms_14c4())
-                .map_err(|e| e.to_string())
-        }) {
+        .and_then(|cfg| cfg.validate(&board).map_err(|e| e.to_string()))
+    {
         Ok(()) => DoctorCheck {
             name: "config_file".into(),
             status: CheckStatus::Pass,
@@ -420,10 +446,6 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
     let mut client = match connect(pipe, DEFAULT_BUSY_TIMEOUT) {
         Ok(c) => c,
         Err(e) => {
-            let code = match e {
-                ClientError::NotRunning(_) | ClientError::Busy(..) => EXIT_UNREACHABLE,
-                _ => EXIT_FAILURE,
-            };
             if json {
                 let _ = writeln!(
                     stdout,
@@ -431,9 +453,9 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
                     serde_json::json!({ "overall": "fail", "error": e.to_string() })
                 );
             } else {
-                let _ = writeln!(stdout, "doctor: daemon unreachable on {pipe}: {e}");
+                eprintln!("doctor: daemon unreachable on {pipe}: {e}");
             }
-            return code;
+            return EXIT_UNREACHABLE;
         }
     };
 
@@ -608,8 +630,49 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
         }),
     }
 
+    if let Some(st) = &status_snapshot {
+        if let Some(trial) = &st.trial {
+            checks.push(DoctorCheck {
+                name: "onboarding_state".into(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "Trial Mode active ({}s remaining) for {} / {}; run `msi-ec onboard --commit` to keep",
+                    trial.remaining_secs, trial.board_id, trial.firmware
+                ),
+            });
+        } else if let Some(ob) = &st.onboarding {
+            if ob.phase == OnboardingPhase::DraftActive {
+                checks.push(DoctorCheck {
+                    name: "onboarding_state".into(),
+                    status: CheckStatus::Pass,
+                    detail: format!(
+                        "Draft Board probation active ({})",
+                        ob.draft_path.as_deref().unwrap_or("boards/drafts/")
+                    ),
+                });
+            }
+        }
+    } else if let Some(sb) = &standby_status {
+        if let Some(rev) = &sb.last_trial_revert_reason {
+            checks.push(DoctorCheck {
+                name: "onboarding_state".into(),
+                status: CheckStatus::Warn,
+                detail: format!("last trial reverted: {rev}"),
+            });
+        }
+    }
+
+    let caps = if status_snapshot.is_some() {
+        match client.call(&Request::GetCapabilities) {
+            Ok(Response::Capabilities(c)) => Some(c),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
     // 6. Config file
-    checks.push(check_config_file());
+    checks.push(check_config_file(caps.as_ref()));
 
     // 7. Windows service
     checks.push(check_windows_service());
@@ -644,11 +707,16 @@ pub fn run_doctor(stdout: &mut dyn Write, json: bool, pipe: &str, bundle: Option
             let _ = std::fs::create_dir_all(parent);
         }
         if let Err(e) = std::fs::write(bundle_path, content) {
-            let _ = writeln!(
-                stdout,
-                "failed to write bundle {}: {e}",
-                bundle_path.display()
-            );
+            let msg = format!("failed to write bundle {}: {e}", bundle_path.display());
+            if json {
+                let _ = writeln!(
+                    stdout,
+                    "{}",
+                    serde_json::json!({ "overall": "fail", "error": msg })
+                );
+            } else {
+                eprintln!("{msg}");
+            }
             return EXIT_FAILURE;
         }
     }

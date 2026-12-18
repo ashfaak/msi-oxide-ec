@@ -1,6 +1,6 @@
 # Diagnostics, Telemetry Recording & `OsPowerHint`
 
-Phase 10 adds three operational tools to `msi-oxide-ec`:
+`msi-oxide-ec` includes three operational tools for power-plan integration, health auditing, and empirical curve tuning:
 
 ## 1. Opt-in `OsPowerHint` Actuator (`PowrProf`)
 
@@ -16,7 +16,7 @@ When `os_power_hints_enabled = true` in `C:\ProgramData\msi-oxide-ec\config.toml
 
 The per-budget `PERFEPP` (`0..=100%`) and `PERFBOOSTMODE` (`0..=6`) targets can be customized in `config.toml` or **Settings → Advanced → Windows Power Mode Limits** (greyed out when `Sync Windows power mode` is disabled; live values are shown both there and on the Dashboard **CPU** card).
 
-Original AC/DC indices are snapshotted before the first write and restored automatically on daemon shutdown or when `os_power_hints_enabled` is turned off via `msi-ec reload`.
+Original AC/DC indices are snapshotted before the first write and restored automatically on daemon shutdown, when `os_power_hints_enabled` is turned off via `save_config` / `msi-ec reload`, or when onboarding is reverted.
 
 ## 2. `msi-ec doctor`
 
@@ -30,12 +30,13 @@ msi-ec doctor --json --bundle .\diagnostic-report.json
 
 Checks include:
 - `pipe_ping` (IPC round-trip latency and protocol version)
-- `pipe_sddl` (verifies `GENERIC_WRITE` is denied to non-admin callers)
-- `ec_verify` (live EC register read-back against daemon state)
+- `pipe_sddl` (verifies `GENERIC_WRITE` is denied to non-admin callers; emits `WARN` when run from an elevated prompt since admin callers are expected to have write access)
+- `ec_verify` (live EC register read-back against daemon state; emits `WARN` in Standby Mode since no EC writes occur)
 - `hardware_probe` (firmware, board ID, fan count)
 - `thermal_health` (CPU temp, Cooler Boost, Bag Guard state) — or `standby_mode` (`WARN`) when the daemon is running in read-only Standby Mode on an unsupported board
 - `config_file` (`C:\ProgramData\msi-oxide-ec\config.toml` parse & validation)
 - `windows_service` (`msi-oxide-ec` service status)
+- Conditional state checks when present: `daemon_state` (`state\state.json` top-up persistence) and `onboarding_state` (`state\onboarding.json` draft/revert journal)
 
 Diagnostic bundles automatically redact `%USERPROFILE%`, boundary-matched `%USERNAME%` / `%COMPUTERNAME%` / `%USERDOMAIN%` (UTF-8 safe for non-ASCII usernames), `OneDrive - <Org>` folder segments, and Windows SIDs (`S-1-5-21-...`).
 

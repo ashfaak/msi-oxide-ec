@@ -26,10 +26,10 @@
 - **USB Power Share / Sleep Charging (`0xBF`):** Toggle USB port power delivery during sleep/shutdown.
 - **Firmware Windows-Key Lock:** Disable the Windows key at the EC level.
 - **Guided Battery Calibration Workflow:** Clear `0xD7` cap → full charge/discharge cycle → restore conservation cap cleanly.
-- **Battery Health & Wear Telemetry (`MSI_Master_Battery` / `Get_MasterBattery`):** Design vs. full-charge capacity, wear %, voltage, and current draw.
+- [x] **Battery Health & Wear Telemetry:** Design vs. full-charge capacity, wear %, and cycle count *(implemented in Phase 13 via `SetupDi*` + `IOCTL_BATTERY_QUERY_INFORMATION`)*.
 
 ### Multi-Model Gaming / dGPU EC Features
-- **Dual-Fan Independent CPU + dGPU Curves:** Support second fan registers (`0x80..0x97`, `0xCA:0xCB` 2nd RPM tachometer) for gaming/creator chassis.
+- [x] **Dual-Fan Independent CPU + dGPU Curves:** Support second fan registers (`0x80..0x97`, `0xCA:0xCB` 2nd RPM tachometer) for gaming/creator chassis *(implemented in Phase 12)*.
 - **GPU MUX Switch:** MSHybrid vs. Discrete Graphics switching via `MSI_ACPI` (`Get_Device` / `Set_Device`) on supported laptops.
 
 ---
@@ -37,8 +37,8 @@
 ## Phase C — Multi-Model Onboarding & Profile Tuning Module *(Completed)*
 
 - [x] **Multi-Model `BoardRegistry` & Optional Dual-Fan Schema:** Embedded profiles + `C:\ProgramData\msi-oxide-ec\boards\*.toml` overrides, optional `[gpu_fan]`, `[webcam]`, and `[usb_share]`.
-- [x] **Guided Board Onboarding (`msi-ec probe` / `msi-ec-daemon probe`):**
-  - Reads SMBIOS board/model + `MSI_ACPI` `Get_EC` firmware string, detects single- vs. dual-fan and `offset` vs. `absolute` down-thresholds, probes optional registers, and emits a validated draft `boards/<board_id>.toml` + GitHub PR Markdown report.
+- [x] **Guided Board Onboarding (`msi-ec onboard` / `msi-ec probe`):** See [`docs/onboarding.md`](onboarding.md) for the full Standby Mode, Trial Mode, and Draft Probation Watchdog workflow.
+  - Reads SMBIOS board/model + `MSI_ACPI` `Get_EC` firmware string, detects single- vs. dual-fan and `offset` vs. `absolute` down-thresholds, probes optional registers, and emits a validated draft `boards\drafts\draft-<slug>.toml` + redacted GitHub issue bundle.
 - [x] **Interactive Anchor & Fan Calibration (`msi-ec tune --sweep`):**
   - Safely sweeps `25% / 40% / 55% / 70%` via TTL-bounded `preview_curve` (with `85 °C` thermal backstop), measures PWM → RPM and idle baseline, and outputs `config.toml` anchor/RPM recommendations.
 
@@ -71,7 +71,7 @@
 
 ---
 
-## Next Phases (Planned)
+## Completed Phases (11a–14)
 
 ### Phase 11a — Reliability Hardening, Capabilities Protocol & CI / Release Zip
 - [x] **Single-instance tray & Explorer restart recovery:** Named mutex `Local\msi-oxide-ec-tray` so a second launch focuses the existing window instead of spawning a duplicate icon, plus `TaskbarCreated` message handling to re-register the tray icon if Explorer restarts.
@@ -111,5 +111,13 @@
 ### Phase 14 — Onboarding Hardening & Guided Tray Onboarding Wizard *(Completed)*
 - [x] **Standby Mode & SCM Hardening:** Unrecognized MSI boards run in zero-write read-only **Standby Mode** instead of looping in SCM; non-MSI hardware without `MSI_ACPI` stops cleanly (`Win32(0)`). `C:\ProgramData\msi-oxide-ec` DACL locked (`SYSTEM` + `Admins` Full, `Users` Read & Execute) and `config.toml` writes made atomic.
 - [x] **Admin-Gated Onboarding, Trial Mode & Draft Probation Watchdog:** Lock-free `ProbeHardwareEx` (optional bounded 256-byte EC RAM dump), `OnboardVerify` (reversible writes + 4s Cooler Boost `rpm_formula` pulse + non-volatile EC diff), in-memory `Trial Mode` with dead-man's switch + pending EC Auto retry, `boards/drafts/*.toml` fallback-only persistence, `state\onboarding.json` journal, and Draft Probation Watchdog (`*.toml.reverted` quarantine).
-- [x] **CLI & Tray Guided Onboarding Wizard:** `msi-ec onboard` (`--verify-only`, `--start-trial`, `--commit`, `--revert`, `--export-only` to Desktop with UTF-8 safe redaction), `msi-ec tune --sweep --apply`, amber `Standby` tray icon, and resumable `OnboardingSummary`-driven Dashboard wizard launching UAC steps only via sibling `msi-ec.exe`.
+- [x] **CLI & Tray Guided Onboarding Wizard:** `msi-ec onboard` (`--verify-only`, `--start-trial`, `--commit`, `--revert`, `--export-only` to Desktop with UTF-8 safe redaction), `msi-ec tune --sweep --apply`, amber `Standby` tray icon, and resumable `OnboardingSummary`-driven Dashboard wizard launching UAC steps only via sibling `msi-ec.exe` ([`docs/onboarding.md`](onboarding.md)).
 - [x] **Phase 2.5 — Opt-In Optional Feature Verification:** Passive register candidate detection (`0xD7` vs `0xEF` ambiguity guard for Charge Limit, `0xD3` in `0x80..=0x83` for Keyboard Backlight, `0xE8` 7-bit-safe mask for Win/Fn Swap), reversible UAC-gated test (`--test-feature` / `OnboardTestFeature`), interactive CLI (`--extras`) and Tray Settings **Optional Features (Extras)** Yes/No confirmation, atomic `draft-*.toml` update (`--enable-feature` / `OnboardSetFeature`), and live `GetCapabilities` refresh.
+
+---
+
+## Remaining / Queued
+
+- [ ] **`winget-pkgs` & Code Signing (Phase 11b follow-ups):** First `winget-pkgs` submission after the `v0.1.0` tag, SignPath Foundation OSS signing application, and shipping the PowerToys CmdPal MSIX as a separate release asset.
+- [ ] **Hardware-Verified Optional Toggles (Phase 13 queued):** Expose Webcam kill-switch and USB Power Share in Device Controls once verified on real hardware via `BoardCapabilities`.
+- [ ] **Additional EC Features (Phase B queued):** GPU MUX Switch, Mic/Speaker-Mute status LEDs, Firmware Windows-Key Lock, and Guided Battery Calibration Workflow as community board profiles are contributed.

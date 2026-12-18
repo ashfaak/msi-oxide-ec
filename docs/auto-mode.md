@@ -17,7 +17,7 @@ SystemSignals ──► AutoModeEngine::tick ──► PolicyDecision
 ## 1. Inputs (no RAPL, no kernel driver)
 
 The Prestige 14Evo has no usable package-power telemetry without a ring-0 driver (MSR/RAPL),
-and this project is driver-free by design. Load and thermal state come from three cheap
+and this project is driver-free by design. Load and thermal state come from four cheap
 sources that need no privileges beyond the `MSI_ACPI` WMI class:
 
 | Signal | Source | Use |
@@ -248,7 +248,11 @@ per 60 s). A sample is accepted only after `idle_clean_window_secs` (600 s) of u
 `HighPerformance` on its own. The burst gate still requires AC, the absolute thermal ceiling, and
 a load-duration check.
 
-## 10. `os_power_hint`
+## 10. `os_power_hint` (`PowrProf`)
 
-This is a seam for a future phase (EPP / processor boost via power-plan APIs). It is currently
-`Some` only under Bag Guard (`epp 100, boost off`) and a (sustained) emergency (`boost off`).
+When `os_power_hints_enabled = true` in `config.toml` (disabled by default), the daemon applies `OsPowerHint` (`epp_percent`, `boost_mode: 0..=6` taking precedence over `boost_enabled`) to the active Windows power scheme via `PowrProf`:
+
+- **Policy budgets:** uses per-budget targets `os_epp_{quiet,balanced,uncapped}` (defaults `75`, `50`, `15`) and `os_boost_{quiet,balanced,uncapped}` (default `2` — Aggressive, `0..=6`).
+- **Safety overrides:** `BagGuard` forces `epp_percent = 100, boost_mode = 0` (Off); sustained `Emergency` forces `boost_mode = 0` (Off).
+
+Original AC/DC power-scheme indices are snapshotted before the first write and restored automatically on daemon shutdown, `save_config` / `reload` when `os_power_hints_enabled` is turned off, or revert. See [`docs/diagnostics.md`](diagnostics.md) and [`docs/tray-gui.md`](tray-gui.md) for configuration and live UI readouts.

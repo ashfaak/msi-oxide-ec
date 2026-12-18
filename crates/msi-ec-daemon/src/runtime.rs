@@ -1530,18 +1530,23 @@ impl<B: EcBackend> Shared<B> {
         }
         let boards_dir = self.boards_dir.clone().unwrap_or_else(default_boards_dir);
         let drafts_dir = boards_dir.join("drafts");
-        let slug: String = trial
-            .board
-            .board_id
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() {
-                    c.to_ascii_lowercase()
-                } else {
-                    '-'
-                }
-            })
-            .collect();
+        let mut slug = String::new();
+        let mut prev_dash = true;
+        for c in trial.board.board_id.chars() {
+            if c.is_ascii_alphanumeric() {
+                slug.push(c.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash {
+                slug.push('-');
+                prev_dash = true;
+            }
+        }
+        if slug.ends_with('-') {
+            slug.pop();
+        }
+        if slug.is_empty() {
+            slug.push_str("msi-board");
+        }
         let path = drafts_dir.join(format!("draft-{slug}.toml"));
         let toml_body = match trial.board.to_toml_string() {
             Ok(s) => s,
@@ -2134,6 +2139,9 @@ impl<B: EcBackend> Shared<B> {
             warn!("{why}; reverting to EC Auto + Standby Mode");
             let note = self.revert_to_standby_locked(st, why.to_owned());
             return Err(EcError::StandbyMode(format!("{why}; {note}")));
+        }
+        if !Self::should_pause_for_standby(st) && !st.in_standby {
+            st.wake_pending = false;
         }
         let os = st.sensors.sample();
         st.last_os = os;
@@ -3854,7 +3862,36 @@ pub fn reset_ec_with_backend<B: EcBackend>(
     controller_cfg: ControllerConfig,
 ) -> Result<(), EcError> {
     let fw = backend.read_firmware_version()?;
-    let board = resolve_board(boards_dir, &fw)?;
+    let board = match resolve_board(boards_dir, &fw) {
+        Ok(b) => b,
+        Err(e @ EcError::FirmwareMismatch { .. }) => {
+            let has_draft = boards_dir.is_some_and(|dir| {
+                std::fs::read_dir(dir.join("drafts"))
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .any(|entry| {
+                        let p = entry.path();
+                        p.is_file()
+                            && p.extension()
+                                .is_some_and(|x| x.eq_ignore_ascii_case("toml"))
+                    })
+            });
+            let has_top_up = state_path
+                .and_then(|sp| state_store::load(sp).ok().flatten())
+                .is_some_and(|ps| ps.top_up.is_some());
+            if !has_draft && !has_top_up {
+                info!(
+                    firmware = %fw,
+                    "reset-ec: no matching board profile (Standby Mode); nothing to reset"
+                );
+                return Ok(());
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     let controller = EcController::with_config(backend, board.clone(), controller_cfg);
     if let Some(sp) = state_path {
         match state_store::load(sp) {
@@ -4248,9 +4285,24 @@ mod tests {
         (rt, path)
     }
 
-    fn tick(rt: &DaemonRuntime<Arc<MockEcBackend>>) {
+    fn tick<B: EcBackend>(rt: &DaemonRuntime<B>) {
         let mut st = rt.shared.lock_state();
         rt.shared.tick_locked(&mut st).unwrap();
+    }
+
+    fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
+        let deadline = Instant::now() + timeout;
+        while !pred() {
+            assert!(Instant::now() < deadline, "timed out waiting for condition");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn poke_and_notify_hotkey(rt: &DaemonRuntime<Arc<MockEcBackend>>, poke: impl FnOnce()) {
+        let mut st = rt.shared.lock_state();
+        poke();
+        st.hotkey_pending = true;
+        rt.shared.wake.notify_all();
     }
 
     fn status_of(rt: &DaemonRuntime<Arc<MockEcBackend>>) -> StatusSnapshot {
@@ -4934,12 +4986,13 @@ mod tests {
         );
 
         // Hardware key ON + MSI_Event: adopted as a 300 s override, no write.
-        m.poke(
-            b.cooler_boost_reg,
-            m.peek(b.cooler_boost_reg) | b.cooler_boost_mask,
-        );
-        m.clear_write_log();
-        rt.notify_hardware_hotkey_event();
+        poke_and_notify_hotkey(&rt, || {
+            m.poke(
+                b.cooler_boost_reg,
+                m.peek(b.cooler_boost_reg) | b.cooler_boost_mask,
+            );
+            m.clear_write_log();
+        });
         tick(&rt);
         assert!(
             rt.controller().read_cooler_boost().unwrap(),
@@ -4966,11 +5019,12 @@ mod tests {
         assert!(v.verified, "{v:?}");
 
         // Hardware key OFF + MSI_Event: the Cooler Boost override is cleared.
-        m.poke(
-            b.cooler_boost_reg,
-            m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask,
-        );
-        rt.notify_hardware_hotkey_event();
+        poke_and_notify_hotkey(&rt, || {
+            m.poke(
+                b.cooler_boost_reg,
+                m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask,
+            );
+        });
         tick(&rt);
         assert!(!rt.controller().read_cooler_boost().unwrap());
         assert!(rt.shared.lock_state().engine.active_override().is_none());
@@ -4985,11 +5039,12 @@ mod tests {
             enabled: true,
             duration: None,
         }));
-        m.poke(
-            b.cooler_boost_reg,
-            m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask,
-        );
-        rt.notify_hardware_hotkey_event();
+        poke_and_notify_hotkey(&rt, || {
+            m.poke(
+                b.cooler_boost_reg,
+                m.peek(b.cooler_boost_reg) & !b.cooler_boost_mask,
+            );
+        });
         tick(&rt);
         assert!(!rt.controller().read_cooler_boost().unwrap());
         let st = rt.shared.lock_state();
@@ -5041,8 +5096,9 @@ mod tests {
         };
         assert_eq!(v.operations.iter().filter(|o| !o.is_ok()).count(), 2);
 
-        m.clear_write_log();
-        rt.notify_hardware_hotkey_event();
+        poke_and_notify_hotkey(&rt, || {
+            m.clear_write_log();
+        });
         tick(&rt);
         let Response::Verified(v) = rt.handle_request(Request::VerifyState) else {
             panic!()
@@ -5062,8 +5118,10 @@ mod tests {
 
         // Untracked preferences stay untracked.
         let (rt2, _) = start_with_sensors("hotkey-untracked", SharedSensors::default(), None);
-        rt2.controller().backend().poke(0xD3, 0x83);
-        rt2.notify_hardware_hotkey_event();
+        let m2 = Arc::clone(rt2.controller().backend());
+        poke_and_notify_hotkey(&rt2, || {
+            m2.poke(0xD3, 0x83);
+        });
         tick(&rt2);
         assert_eq!(rt2.shared.lock_state().expected.keyboard_backlight, None);
     }
@@ -5187,12 +5245,17 @@ mod tests {
         );
         let rt = DaemonRuntime::start(mock, Box::new(FixedSensors::default()), opts).unwrap();
         // Wait for at least one active tick to set Advanced mode.
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until(Duration::from_secs(2), || {
+            rt.controller().read_fan_mode().ok() == Some(FanMode::Advanced)
+        });
         assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Advanced);
 
         // Display turns off -> daemon hands fan to EC Auto and pauses polling.
         rt.notify(PresenceEvent::DisplayOn(false));
-        std::thread::sleep(Duration::from_millis(50));
+        wait_until(Duration::from_secs(2), || {
+            rt.shared.lock_state().in_standby
+                && rt.controller().read_fan_mode().ok() == Some(FanMode::Auto)
+        });
         assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Auto);
         assert_eq!(
             rt.controller().read_shift_mode().unwrap(),
@@ -5211,7 +5274,10 @@ mod tests {
 
         // Display turns back on -> daemon exits standby and re-applies Advanced curve.
         rt.notify(PresenceEvent::DisplayOn(true));
-        std::thread::sleep(Duration::from_millis(60));
+        wait_until(Duration::from_secs(2), || {
+            !rt.shared.lock_state().in_standby
+                && rt.controller().read_fan_mode().ok() == Some(FanMode::Advanced)
+        });
         assert_eq!(rt.controller().read_fan_mode().unwrap(), FanMode::Advanced);
     }
 
@@ -5251,11 +5317,13 @@ mod tests {
             panic!("expected applied");
         };
         assert!(r.verified);
-        std::thread::sleep(Duration::from_millis(80));
+        tick(&rt);
         assert_eq!(rt.controller().read_fan_curve().unwrap(), preview);
 
         // 3. After TTL expires (1s), ticker restores Auto-Mode curve.
-        std::thread::sleep(Duration::from_millis(1100));
+        wait_until(Duration::from_secs(3), || {
+            rt.controller().read_fan_curve().ok() != Some(preview)
+        });
         assert_ne!(rt.controller().read_fan_curve().unwrap(), preview);
 
         // 4. Thermal safety abort at >= 90 °C restores Auto-Mode immediately.
@@ -5267,7 +5335,9 @@ mod tests {
             panic!("expected applied");
         };
         rt.controller().backend().poke(b.cpu_temp_reg, 91);
-        std::thread::sleep(Duration::from_millis(80));
+        wait_until(Duration::from_secs(2), || {
+            rt.controller().read_fan_curve().ok() != Some(preview)
+        });
         assert_ne!(rt.controller().read_fan_curve().unwrap(), preview);
     }
 

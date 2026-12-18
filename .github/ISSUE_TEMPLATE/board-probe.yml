@@ -1,94 +1,62 @@
-name: Submit msi-ec probe report
-description: Share a hardware probe of an MSI laptop so it can be added to the board catalog (boards/*.toml).
+name: Submit msi-ec board onboarding report
+description: Share a redacted hardware onboarding bundle of an MSI laptop so it can be added to the board catalog (boards/*.toml).
 title: "[board] <Laptop model> (<board id, e.g. MS-14C4>)"
 labels: ["board-profile", "community"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping expand msi-oxide-ec board support!
+        Thanks for helping expand `msi-oxide-ec` board support!
 
-        Generate the report from an **Administrator** PowerShell prompt (read-only by default):
+        Generate your onboarding bundle with the guided workflow:
 
-        ```powershell
-        msi-ec-daemon.exe probe --out-toml my-board.toml --out-md report.md
-        # optional, reversible write + read-back check:
-        msi-ec-daemon.exe probe --verify-writes --out-toml my-board.toml --out-md report.md
-        ```
+        1. From an **Administrator** PowerShell prompt, run `msi-ec onboard` (or use the **Tray Guided Onboarding Wizard → Export Bundle** in `msi-ec-tray`).
+        2. Attach or paste the generated `%USERPROFILE%\Desktop\msi-oxide-ec-onboarding-<board>.md` file below.
 
-        If the daemon is already running on your laptop, `msi-ec probe` works without admin rights.
-        See [docs/onboarding.md](https://github.com/ashfaak/msi-oxide-ec/blob/main/docs/onboarding.md) for details.
+        *(Offline fallback: if the `msi-oxide-ec` service is stopped, you can run `msi-ec-daemon.exe probe --out-toml my-board.toml --out-md report.md` from an elevated prompt instead.)*
 
-        The probe report contains no personal data (only SMBIOS board/model strings and EC register values), but please look it over before posting.
+        See [docs/onboarding.md](https://github.com/Ashfaak/msi-oxide-ec/blob/main/docs/onboarding.md) for details.
 
-  - type: input
-    id: model
-    attributes:
-      label: Laptop model
-      description: Marketing name and SKU as shown on the sticker or in MSI Center.
-      placeholder: "Prestige 14Evo A11M-012"
-    validations:
-      required: true
-
-  - type: input
-    id: firmware
-    attributes:
-      label: EC firmware string
-      description: The `firmware` value from the report (or `msi-ec status` → Firmware).
-      placeholder: "14C4EMS1.116"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: fan_count
-    attributes:
-      label: Fan count
-      description: How many fans does the laptop physically have?
-      options:
-        - "1 (CPU only)"
-        - "2 (CPU + GPU, shared curve)"
-        - "2 (CPU + GPU, separate GPU curve registers)"
-        - "2 (not sure whether the GPU curve is shared)"
-    validations:
-      required: true
+        **Privacy redaction:** `msi-ec onboard` automatically redacts `%USERPROFILE%`, usernames, host/domain names, `OneDrive - <Org>` folder segments, and Windows SIDs before writing the Desktop bundle—please still give it a quick look before posting.
 
   - type: textarea
-    id: report
+    id: onboarding_bundle
     attributes:
-      label: report.md
-      description: Paste the full contents of the generated `report.md`.
+      label: Onboarding bundle (msi-oxide-ec-onboarding-<board>.md)
+      description: Drag and drop `%USERPROFILE%\Desktop\msi-oxide-ec-onboarding-<board>.md` here (GitHub uploads it automatically) or paste its contents.
       render: markdown
     validations:
       required: true
 
-  - type: textarea
-    id: draft_toml
+  - type: input
+    id: model
     attributes:
-      label: Draft boards/<board_id>.toml
-      description: Paste the generated draft board profile (`--out-toml`). Note any edits you made (e.g. `rpm_formula`, removing GPU curve registers on a shared-curve board).
-      render: toml
+      label: Laptop marketing model / SKU (optional)
+      description: Exact marketing name and SKU from the bottom sticker or MSI Center, if not already clear from SMBIOS.
+      placeholder: "Prestige 14Evo A11M-012"
     validations:
-      required: true
+      required: false
 
   - type: dropdown
-    id: write_verification
+    id: fan_topology
     attributes:
-      label: Write verification
-      description: Did you run `probe --verify-writes`, and what was the result?
+      label: Physical fan count / GPU curve topology (optional)
+      description: How many fans does the laptop physically have, and does the GPU fan use a shared or separate curve?
       options:
-        - "Yes — all write + read-back checks passed (original values restored)"
-        - "Yes — some checks failed (details in report.md)"
-        - "No — read-only probe only"
+        - "Not sure / see bundle"
+        - "1 fan (CPU only)"
+        - "2 fans (CPU + GPU, shared curve)"
+        - "2 fans (CPU + GPU, separate GPU curve registers)"
     validations:
-      required: true
+      required: false
 
   - type: textarea
     id: field_testing
     attributes:
-      label: Field testing (optional)
+      label: Trial Mode / --extras field-test notes (optional)
       description: |
-        If you installed the draft profile in `C:\ProgramData\msi-oxide-ec\boards\`, how did it behave?
-        e.g. `msi-ec status` temps/RPM look right, `msi-ec verify` is VERIFIED, fan RPM rises with load, GPU temp shows "asleep" on battery.
+        Notes from Trial Mode, `msi-ec onboard --extras` (Charge Limit / Keyboard Backlight / Win-Fn Swap), or daily use:
+        e.g. RPM formula (`period_divisor` vs `linear_factor`), `msi-ec verify` result, fan ramp under load, or GPU showing "Asleep" on battery.
     validations:
       required: false
 
@@ -97,7 +65,7 @@ body:
     attributes:
       label: Confirmations
       options:
-        - label: I generated this report on my own laptop and reviewed it for anything I don't want to share.
+        - label: I generated this bundle on my own laptop and reviewed it for anything I don't want to share.
           required: true
         - label: I understand this profile will be reviewed before it is added to `boards/`, and may be marked read-only until writes are verified.
           required: true

@@ -1,6 +1,6 @@
 # msi-oxide-ec IPC protocol
 
-Status: **v0.1.0** (Phase 1, extended additively in Phase 6). Source of truth:
+Status: **v0.1.0** (wire protocol **v3**, `WIRE_PROTOCOL_VERSION = 3`). Source of truth:
 `crates/msi-ec-protocol/src/lib.rs`.
 
 ## Transport
@@ -133,8 +133,15 @@ and older clients ignore them:
 |---------------|-------|-----------------------------------------------------------------------------|
 | `gpu_temp_c`  | `u8`  | single-fan board, **or the dGPU is asleep** (EC register reads `0x00` / `0xFF`) |
 | `gpu_fan_pct` | `u8`  | single-fan board                                                            |
+| `gpu_fan_rpm` | `u16` | single-fan board                                                            |
 
-**Battery health fields (Phase 13).** Optional cached Windows battery driver metrics (queried via `SetupDi*` + `IOCTL_BATTERY_QUERY_INFORMATION` every 30 min, omitted when unavailable):
+The GPU temperature comes from the EC only (never NVML), so polling never
+wakes an Optimus dGPU. `gpu_fan_rpm` uses the bank's `rpm_formula`
+(`period_divisor`: `rpm_multiplier / raw`, or `linear_factor`:
+`raw × rpm_multiplier`). A fan present with `gpu_temp_c` missing means
+"dGPU asleep", not "no GPU".
+
+**Battery health & OS power fields (Phase 13 / 10).** Optional cached Windows battery driver metrics (queried via `SetupDi*` + `IOCTL_BATTERY_QUERY_INFORMATION` every 30 min, omitted when unavailable) and live Windows power-scheme readouts:
 
 | Field                        | Type  | Meaning                                                   |
 |------------------------------|-------|-----------------------------------------------------------|
@@ -144,13 +151,6 @@ and older clients ignore them:
 | `battery_cycle_count`        | `u32` | Charge cycle count (omitted when `0` / unsupported)       |
 | `os_epp_percent`             | `u8`  | Active Windows power-scheme `PERFEPP` (`0..=100`)         |
 | `os_boost_mode`              | `u8`  | Active Windows power-scheme `PERFBOOSTMODE` (`0` = Off, `2` = Aggressive, ...) |
-| `gpu_fan_rpm` | `u16` | single-fan board                                                            |
-
-The GPU temperature comes from the EC only (never NVML), so polling never
-wakes an Optimus dGPU. `gpu_fan_rpm` uses the bank's `rpm_formula`
-(`period_divisor`: `rpm_multiplier / raw`, or `linear_factor`:
-`raw × rpm_multiplier`). A fan present with `gpu_temp_c` missing means
-"dGPU asleep", not "no GPU".
 
 ### `StatusSnapshot`
 
@@ -174,6 +174,7 @@ only while a Trial Mode or committed draft board is active; on
 | `cpu_raw_before`, `cpu_raw_during` | `u16?` | raw CPU tach before / during the pulse |
 | `last_revert_reason` | `string?` | persisted in `state\onboarding.json` across restarts |
 | `draft_path` | `string?` | committed draft board file |
+| `optional_candidates` | `OptionalFeatureCandidates?` | passive candidate flags and live enabled status (only while a committed draft board is active) |
 
 ```json
 {
@@ -249,6 +250,8 @@ boards (GPU fan driven by the CPU curve) always report `false`.
 | `invalid_config`       | `reload_config`: file unreadable, unparsable or invalid. The running config is unchanged |
 | `invalid_argument`     | A value is out of range for this board (e.g. charge limit 40 %) |
 | `precondition_failed`  | Valid request that cannot run now (e.g. `start_top_up` on battery) |
+| `admin_required`       | Request requires an elevated local Administrator Named Pipe caller |
+| `standby_mode`         | Request rejected because the daemon is in read-only Standby Mode |
 
 Clients should treat unknown codes as generic errors.
 
@@ -273,6 +276,14 @@ Clients should treat unknown codes as generic errors.
 | `set_keyboard_backlight` | `{"type":"set_keyboard_backlight","level":2}`                       | `applied`        |
 | `set_fn_swap`        | `{"type":"set_fn_swap","swapped":true}`                                 | `applied`        |
 | `probe_hardware`     | `{"type":"probe_hardware"}`                                             | `probe_report`   |
+| `preview_curve`      | `{"type":"preview_curve","curve":{"...":"FanCurveSpec"},"ttl_secs":15,"fan":"cpu"}` (`fan` optional) | `applied` |
+| `probe_hardware_ex`  | `{"type":"probe_hardware_ex","include_ec_dump":false}` (`include_ec_dump: true` requires admin) | `probe_report` |
+| `onboard_verify`     | `{"type":"onboard_verify","probe_id":"...","include_ec_dump":false}` (admin) | `onboard_verified` |
+| `onboard_start_trial`| `{"type":"onboard_start_trial","probe_id":"...","gpu_fan":false,"rpm_formula":"period_divisor","duration_secs":180}` (admin) | `trial_started` |
+| `onboard_commit`     | `{"type":"onboard_commit"}` (admin)                                     | `board_committed`|
+| `onboard_revert`     | `{"type":"onboard_revert"}` (admin)                                     | `board_reverted` |
+| `onboard_test_feature` | `{"type":"onboard_test_feature","feature":"charge_limit"}` (admin, draft board) | `feature_tested` |
+| `onboard_set_feature`  | `{"type":"onboard_set_feature","feature":"charge_limit","enabled":true}` (admin, draft board) | `feature_updated` |
 
 * `set_auto_mode` cancels any active override and hands control back to the
   automatic policy.
@@ -356,9 +367,13 @@ SMBIOS identity (`Win32_BaseBoard` / `Win32_ComputerSystem`). It answers:
 
 `draft_toml` always parses and validates as a board profile. Mode encodings
 (`[shift_modes]`, `[fan_modes]`) are MSI defaults and are marked for review.
-`markdown` is a hardware summary you can paste into a GitHub PR. The
-reversible write test (`--verify-writes`) is only available from the elevated
-`msi-ec-daemon probe` command, never over IPC.
+`markdown` is a hardware summary you can paste into a GitHub PR.
+
+For the guided onboarding workflow, `probe_hardware_ex` adds an optional
+bounded 256-byte EC RAM dump (`include_ec_dump: true`, admin-gated) and
+caches a `probe_id` for `onboard_verify`. Reversible write checks and the 4 s
+Cooler Boost RPM pulse run via `onboard_verify` (admin-gated over IPC) or
+offline via `msi-ec-daemon probe --verify-writes`.
 
 ### `preview_curve`
 
@@ -382,7 +397,7 @@ Any request can return `error` instead.
 
 | Response        | Example                                                      |
 |-----------------|--------------------------------------------------------------|
-| `pong`          | `{"type":"pong","version":"0.1.0","protocol_version":2}` (`protocol_version` defaults to `1` if omitted) |
+| `pong`          | `{"type":"pong","version":"0.1.0","protocol_version":3}` (`protocol_version` defaults to `1` if omitted) |
 | `capabilities`  | `{"type":"capabilities", ...BoardCapabilities fields }`      |
 | `status`        | `{"type":"status", ...StatusSnapshot fields }`               |
 | `applied`       | `{"type":"applied","verified":true,"operations":[...],"note":null}` |
@@ -395,14 +410,16 @@ Any request can return `error` instead.
 | `trial_started` | `{"type":"trial_started","remaining_secs":180,"board_id":"...","firmware":"...","rpm_formula":"period_divisor","gpu_fan":false}` |
 | `board_committed` | `{"type":"board_committed","path":"...","board_id":"...","firmware":"..."}` |
 | `board_reverted` | `{"type":"board_reverted","note":"..."}` |
+| `feature_tested` | `{"type":"feature_tested","feature":"fn_swap","reg":232,"original":5,"test_value":21,"read_back":21,"restored_value":5,"passive_candidate":true,"writable":true,"restored":true,"note":"ok"}` |
+| `feature_updated` | `{"type":"feature_updated","feature":"charge_limit","enabled":true,"path":"...","note":"..."}` |
 | `error`         | `{"type":"error","code":"bad_request","message":"..."}`      |
 
 ### Onboarding & Standby Extensions (Wire Protocol v3)
 
 - `WIRE_PROTOCOL_VERSION = 3` adds `error_codes::ADMIN_REQUIRED` (`"admin_required"`) and `error_codes::STANDBY_MODE` (`"standby_mode"`).
 - `GetStatus` returns `Response::Standby` when the daemon is in read-only Standby Mode.
-- `probe_hardware_ex` (`{"type":"probe_hardware_ex","include_ec_dump":true}`) runs a read-only probe with optional bounded 256-byte EC RAM dump (`0x00..=0xFF`) and returns `probe_report` with a cached `probe_id`.
-- `onboard_verify`, `onboard_start_trial`, `onboard_commit`, and `onboard_revert` require an elevated local Administrator caller, verified on the Named Pipe via `ImpersonateNamedPipeClient` + `TokenElevation` + `CheckTokenMembership(WinBuiltinAdministratorsSid)` (otherwise `admin_required`).
+- `probe_hardware_ex` (`{"type":"probe_hardware_ex","include_ec_dump":true}`) runs a read-only probe with optional bounded 256-byte EC RAM dump (`0x00..=0xFF`, requires an elevated Administrator caller when `include_ec_dump: true`) and returns `probe_report` with a cached `probe_id`.
+- `onboard_verify`, `onboard_start_trial`, `onboard_commit`, `onboard_revert`, `onboard_test_feature`, and `onboard_set_feature` require an elevated local Administrator caller, verified on the Named Pipe via `ImpersonateNamedPipeClient` + `TokenElevation` + `CheckTokenMembership(WinBuiltinAdministratorsSid)` (otherwise `admin_required`).
 - **Phase 2.5 Optional Features (draft boards):** `onboard_test_feature` (`{"type":"onboard_test_feature","feature":"charge_limit"|"keyboard_backlight"|"fn_swap"}` -> `feature_tested`) runs a passive check plus reversible write/read-back/restore without holding the state lock; `onboard_set_feature` (`{"type":"onboard_set_feature","feature":...,"enabled":true|false}` -> `feature_updated`) updates the committed `draft-*.toml` atomically and hot-swaps the controller. `OnboardingSummary.optional_candidates` reports detected candidates and live enabled flags.
 
 The payload's fields sit at the top level, next to `"type"`.
@@ -424,7 +441,7 @@ Every EC write goes through `EcController`, which enforces the following:
 The `applied` receipt is therefore evidence read back from the hardware. It is
 not just an echo of the request.
 
-## Extension seams (reserved, forward-compatible)
+## Implemented extension types
 
 ### `ContextHint`: session agent → daemon
 
@@ -432,9 +449,10 @@ not just an echo of the request.
 {"source":"session-agent","budget_override":"quiet","ttl_secs":900}
 ```
 
-A future unprivileged per-session agent will know things the SYSTEM-level
-daemon cannot see, such as a video call in progress or a full-screen game. It
-uses this type to tell the daemon. Hints are **advisory**:
+The unprivileged per-session tray agent (`msi-ec-tray`) knows things the
+`LocalSystem` daemon cannot see, such as mic-in-use (video calls), foreground
+applications, or Quiet Hours. It uses this type to advise the daemon. Hints are
+**advisory**:
 
 * The daemon may clamp or ignore a hint. Thermal safety rules (`bag_guard`,
   critical temperature) always win.
@@ -442,17 +460,17 @@ uses this type to tell the daemon. Hints are **advisory**:
   `source` replaces the older one.
 * `hint_accepted` means the hint was received, not that it changed behaviour.
 
-### `OsPowerHint`: daemon → OS power plan (future)
+### `OsPowerHint`: daemon → OS power plan
 
 ```json
-{"epp_percent":33,"boost_enabled":false}
+{"epp_percent":50,"boost_enabled":true,"boost_mode":2}
 ```
 
-This type is reserved for a later phase, in which the policy engine also
-steers the Windows power plan: Energy Performance Preference (0 =
-performance … 100 = efficiency) and processor boost. It is defined in the
-protocol crate now, so status payloads and tooling can carry it later without
-a breaking change. Both fields are optional.
+When `os_power_hints_enabled = true` in `config.toml` (or during `BagGuard` /
+sustained emergency), the policy engine also steers the active Windows power
+plan via `PowrProf`: Energy Performance Preference (`0` = performance … `100` =
+efficiency) and processor boost (`boost_mode: Option<u8>` for `PERFBOOSTMODE`
+`0..=6`, which takes precedence over `boost_enabled`). All fields are optional.
 
 ### Compatibility rules
 
@@ -461,4 +479,4 @@ a breaking change. Both fields are optional.
 * Adding a new request or response variant is non-breaking for servers. Older
   servers answer `bad_request`.
 * Renaming or removing a field or variant, or changing its type, is a breaking
-  change and requires a protocol version bump, reported in `pong.version`.
+  change and requires a `pong.protocol_version` bump (`WIRE_PROTOCOL_VERSION`).

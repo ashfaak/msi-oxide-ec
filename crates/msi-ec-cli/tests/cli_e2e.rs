@@ -10,7 +10,8 @@ use msi_ec_core::{BoardProfile, MockEcBackend};
 use msi_ec_daemon::runtime::{seeded_mock_backend, DaemonRuntime, RuntimeOptions};
 use msi_ec_daemon::telemetry::{FixedSensors, OsSample};
 use msi_ec_protocol::{
-    decode_line, NoiseBudget, Response, ShiftMode, StatusSnapshot, PROTOCOL_VERSION,
+    decode_line, error_codes, NoiseBudget, OptionalFeature, Request, Response, RpmFormulaWire,
+    ShiftMode, StatusSnapshot, PROTOCOL_VERSION,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_msi-ec");
@@ -588,4 +589,215 @@ fn doctor_and_record_against_mock_daemon() {
     msi_ec(&pipe, &["charge-limit", "cancel-top-up"]).ok();
 
     rt.shutdown();
+}
+
+fn start_standby_daemon(
+    tag: &str,
+) -> (
+    DaemonRuntime<Arc<MockEcBackend>>,
+    Arc<MockEcBackend>,
+    String,
+    std::path::PathBuf,
+) {
+    let pipe = unique_pipe(tag);
+    let root =
+        std::env::temp_dir().join(format!("msi-oxide-ec-cli-e2e-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let boards_dir = root.join("boards");
+    std::fs::create_dir_all(&boards_dir).unwrap();
+    let cfg_path = root.join("config.toml");
+
+    let mock = Arc::new(seeded_mock_backend());
+    mock.set_firmware("16V5EMS1.107");
+    let sensors = FixedSensors(OsSample {
+        ac_online: true,
+        battery_pct: 90,
+        charge_rate_mw: 1_000,
+        cpu_util_pct: 12.0,
+        battery_health: Default::default(),
+    });
+    let mut opts = RuntimeOptions::hermetic(pipe.clone(), cfg_path, Duration::from_secs(600));
+    opts.boards_dir = Some(boards_dir);
+    if let Some(s) = opts.smbios.as_mut() {
+        s.board_id = "MS-16V5".into();
+        s.model = "Vector GP68HX".into();
+    }
+    let rt =
+        DaemonRuntime::start(Arc::clone(&mock), Box::new(sensors), opts).expect("daemon starts");
+    (rt, mock, pipe, root)
+}
+
+#[test]
+fn standby_mode_cli_e2e() {
+    let (mut rt, mock, pipe, root) = start_standby_daemon("standby");
+
+    // status (human + --json)
+    msi_ec(&pipe, &["status"])
+        .ok()
+        .has("Standby Mode")
+        .has("Known Prefixes ");
+    assert!(matches!(
+        msi_ec(&pipe, &["--json", "status"]).ok().json(),
+        Response::Standby(_)
+    ));
+
+    // doctor returns WARN + exit 0
+    msi_ec(&pipe, &["doctor"]).ok().has("[WARN]");
+
+    // onboard --export-only writes redacted bundle with zero EC writes
+    let bundle_path = root.join("export-bundle.md");
+    mock.clear_write_log();
+    msi_ec(
+        &pipe,
+        &[
+            "onboard",
+            "--export-only",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--non-interactive",
+        ],
+    )
+    .ok();
+    assert!(mock.write_log().is_empty(), "export-only must not write EC");
+    let bundle_text = std::fs::read_to_string(&bundle_path).unwrap();
+    assert!(bundle_text.contains("# msi-oxide-ec Onboarding Bundle"));
+
+    // unelevated onboard --verify-only --non-interactive -> ADMIN_REQUIRED, exit 1
+    let verify_out = msi_ec(
+        &pipe,
+        &["--json", "onboard", "--verify-only", "--non-interactive"],
+    )
+    .failed_with(1);
+    match verify_out.json() {
+        Response::Error(e) => assert_eq!(e.code, error_codes::ADMIN_REQUIRED),
+        other => panic!("expected ADMIN_REQUIRED, got {other:?}"),
+    }
+
+    // Active-only commands all exit 1 cleanly in Standby Mode.
+    msi_ec(&pipe, &["mode", "silent"]).failed_with(1);
+    msi_ec(&pipe, &["verify"]).failed_with(1);
+    msi_ec(&pipe, &["capabilities"]).failed_with(1);
+    msi_ec(&pipe, &["boost", "toggle"]).failed_with(1);
+    msi_ec(&pipe, &["fn-swap", "toggle"]).failed_with(1);
+    msi_ec(&pipe, &["tune", "--dry-run"]).failed_with(1);
+
+    let rec_path = root.join("should-not-exist.csv");
+    msi_ec(
+        &pipe,
+        &[
+            "record",
+            "--out",
+            rec_path.to_str().unwrap(),
+            "--count",
+            "1",
+        ],
+    )
+    .failed_with(1);
+    assert!(
+        !rec_path.exists(),
+        "record must not create output file when daemon is in Standby Mode"
+    );
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn full_onboarding_lifecycle_cli_e2e() {
+    let (mut rt, _mock, pipe, root) = start_standby_daemon("lifecycle");
+
+    // 1. Admin probe -> verify -> start trial
+    let probe_id = match rt.handle_request(Request::ProbeHardwareEx {
+        include_ec_dump: false,
+    }) {
+        Response::ProbeReport {
+            probe_id: Some(id), ..
+        } => id,
+        other => panic!("unexpected probe response: {other:?}"),
+    };
+    match rt.handle_request(Request::OnboardVerify {
+        probe_id: probe_id.clone(),
+        include_ec_dump: false,
+    }) {
+        Response::OnboardVerified(v) => assert!(v.write_checks_ok, "{v:?}"),
+        other => panic!("unexpected verify response: {other:?}"),
+    }
+    match rt.handle_request(Request::OnboardStartTrial {
+        probe_id,
+        gpu_fan: false,
+        rpm_formula: RpmFormulaWire::PeriodDivisor,
+        duration_secs: Some(120),
+    }) {
+        Response::TrialStarted(_) => {}
+        other => panic!("unexpected start_trial response: {other:?}"),
+    }
+
+    // Verify CLI status (Trial Mode) & capabilities
+    msi_ec(&pipe, &["status"]).ok().has("Trial Mode");
+    msi_ec(&pipe, &["capabilities"]).ok();
+
+    // 2. Commit draft board
+    match rt.handle_request(Request::OnboardCommit) {
+        Response::BoardCommitted { .. } => {}
+        other => panic!("unexpected commit response: {other:?}"),
+    }
+    msi_ec(&pipe, &["status"]).ok().has("Draft Board");
+
+    // 3. Test & enable optional features, then exercise real CLI
+    for feat in [
+        OptionalFeature::ChargeLimit,
+        OptionalFeature::KeyboardBacklight,
+        OptionalFeature::FnSwap,
+    ] {
+        match rt.handle_request(Request::OnboardTestFeature { feature: feat }) {
+            Response::FeatureTested(r) => {
+                assert!(
+                    r.writable && r.restored,
+                    "feature {feat:?} test failed: {r:?}"
+                );
+            }
+            other => panic!("unexpected test_feature response: {other:?}"),
+        }
+        match rt.handle_request(Request::OnboardSetFeature {
+            feature: feat,
+            enabled: true,
+        }) {
+            Response::FeatureUpdated { enabled, .. } => assert!(enabled),
+            other => panic!("unexpected set_feature response: {other:?}"),
+        }
+    }
+
+    msi_ec(&pipe, &["capabilities"]).ok();
+    msi_ec(&pipe, &["charge-limit", "80"]).ok();
+    msi_ec(&pipe, &["kbd", "high"]).ok();
+    msi_ec(&pipe, &["fn-swap", "on"]).ok();
+    msi_ec(&pipe, &["verify"]).ok();
+
+    // 4. Disable optional features -> CLI rejects them
+    for feat in [
+        OptionalFeature::ChargeLimit,
+        OptionalFeature::KeyboardBacklight,
+        OptionalFeature::FnSwap,
+    ] {
+        match rt.handle_request(Request::OnboardSetFeature {
+            feature: feat,
+            enabled: false,
+        }) {
+            Response::FeatureUpdated { enabled, .. } => assert!(!enabled),
+            other => panic!("unexpected set_feature response: {other:?}"),
+        }
+    }
+    msi_ec(&pipe, &["charge-limit", "80"]).failed_with(1);
+    msi_ec(&pipe, &["kbd", "high"]).failed_with(1);
+    msi_ec(&pipe, &["fn-swap", "on"]).failed_with(1);
+
+    // 5. Revert -> back in Standby Mode
+    match rt.handle_request(Request::OnboardRevert) {
+        Response::BoardReverted { .. } => {}
+        other => panic!("unexpected revert response: {other:?}"),
+    }
+    msi_ec(&pipe, &["status"]).ok().has("Standby Mode");
+
+    rt.shutdown();
+    let _ = std::fs::remove_dir_all(&root);
 }

@@ -40,6 +40,20 @@ fn fetch_status(
 ) -> Result<StatusSnapshot, u8> {
     match client.call(&Request::GetStatus) {
         Ok(Response::Status(s)) => Ok(s),
+        Ok(Response::Standby(_)) => {
+            let resp = Response::error(
+                msi_ec_protocol::error_codes::STANDBY_MODE,
+                "daemon is in Standby Mode (no active board profile); run `msi-ec onboard`",
+            );
+            Err(report(
+                out,
+                json,
+                &Request::GetStatus,
+                "status",
+                pipe,
+                &resp,
+            ))
+        }
         Ok(other) => Err(report(
             out,
             json,
@@ -142,7 +156,14 @@ pub fn run_tune(out: &mut dyn Write, json: bool, pipe: &str, args: &TuneArgs) ->
                     return EXIT_FAILURE;
                 }
             },
-            Err(_) => DaemonConfig::default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => DaemonConfig::default(),
+            Err(e) => {
+                eprintln!(
+                    "error: failed to read {}: {e}",
+                    crate::doctor::DAEMON_CONFIG_PATH
+                );
+                return EXIT_FAILURE;
+            }
         };
         cfg.quiet_max_rpm = result.recommended_quiet_max_rpm;
         cfg.balanced_max_rpm = result.recommended_balanced_max_rpm;

@@ -6,7 +6,7 @@
 ;
 ; Relative SourceDir / OutputDir paths are resolved against this script's folder.
 ;
-; User data in %ProgramData%\msi-oxide-ec (config.toml, state\, logs\, boards\)
+; User data in %ProgramData%\msi-oxide-ec (config.toml, state\, logs\, boards\, boards\drafts\)
 ; is never written or deleted by this installer, so it survives upgrades and
 ; uninstalls. There is intentionally no [UninstallDelete] entry for it.
 ;
@@ -74,11 +74,12 @@ Filename: "{app}\msi-ec-tray.exe"; Parameters: "--enable-startup"; Tasks: startu
 Filename: "{app}\msi-ec-tray.exe"; Parameters: "--minimized"; Description: "Start Oxide EC tray"; Flags: runasoriginaluser nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{app}\msi-ec-tray.exe"; Parameters: "--quit"; RunOnceId: "QuitTray"; Flags: runhidden waituntilterminated
+Filename: "{app}\msi-ec-tray.exe"; Parameters: "--quit"; RunOnceId: "QuitTray"; Flags: runasoriginaluser runhidden waituntilterminated
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM msi-ec-tray.exe"; RunOnceId: "KillTray"; Flags: runhidden waituntilterminated
 Filename: "{app}\msi-ec-daemon.exe"; Parameters: "uninstall"; RunOnceId: "UninstallService"; Flags: runhidden waituntilterminated
 ; Runs after the service is gone so nothing races it: reverts any active
-; top-up, removes state.json and hands the fan back to firmware Auto.
+; top-up, removes state.json and hands the fan back to firmware Auto (safe
+; no-op when the daemon was running in Standby Mode).
 Filename: "{app}\msi-ec-daemon.exe"; Parameters: "reset-ec"; RunOnceId: "ResetEc"; Flags: runhidden waituntilterminated
 
 [Code]

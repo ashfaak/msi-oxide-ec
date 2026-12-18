@@ -219,6 +219,19 @@ pub fn assemble_onboarding_bundle(
     redact_sensitive(&md)
 }
 
+fn write_bundle_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, content).map_err(|e| {
+        format!(
+            "failed to write onboarding bundle to {}: {e}",
+            path.display()
+        )
+    })
+}
+
 fn write_bundle_and_print_next_steps(
     out: &mut dyn Write,
     bundle_path: &PathBuf,
@@ -635,7 +648,12 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
         Ok(c) => c,
         Err(e) => {
             let code = report_client_error(out, json, &e);
-            if args.verify_only || args.start_trial {
+            if args.verify_only
+                || args.start_trial
+                || args.test_feature.is_some()
+                || args.enable_feature.is_some()
+                || args.disable_feature.is_some()
+            {
                 pause_on_error(args.non_interactive || json);
             }
             return code;
@@ -778,6 +796,10 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
             log_tail.as_deref(),
         );
         if json {
+            if let Err(e) = write_bundle_file(&bundle_path, &bundle) {
+                eprintln!("error: {e}");
+                return EXIT_FAILURE;
+            }
             let _ = serde_json::to_writer(
                 &mut *out,
                 &serde_json::json!({
@@ -790,7 +812,6 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
                 }),
             );
             emit_to(out, "\n");
-            let _ = std::fs::write(&bundle_path, bundle);
             return 0;
         }
         return write_bundle_and_print_next_steps(out, &bundle_path, &board_id, &firmware, &bundle);
@@ -830,7 +851,10 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
                 log_tail.as_deref(),
             );
             if json {
-                let _ = std::fs::write(&bundle_path, &bundle);
+                if let Err(e) = write_bundle_file(&bundle_path, &bundle) {
+                    eprintln!("error: {e}");
+                    return EXIT_FAILURE;
+                }
                 emit_to(
                     out,
                     &format!(
@@ -969,7 +993,10 @@ pub fn run_onboard(out: &mut dyn Write, json: bool, pipe: &str, args: &OnboardAr
     );
 
     if json {
-        let _ = std::fs::write(&bundle_path, &bundle);
+        if let Err(e) = write_bundle_file(&bundle_path, &bundle) {
+            eprintln!("error: {e}");
+            return EXIT_FAILURE;
+        }
         emit_to(
             out,
             &format!(

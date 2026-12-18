@@ -8,7 +8,7 @@ Every tagged release on the [GitHub Releases page](https://github.com/Ashfaak/ms
 | `msi-oxide-ec-v<version>-x86_64-pc-windows-msvc.zip` | Portable zip: `msi-ec-daemon.exe`, `msi-ec.exe`, `msi-ec-tray.exe`, `boards/`, README, licenses |
 | `SHA256SUMS.txt` | SHA-256 checksums for the installer and the zip |
 
-Requirements: 64-bit Windows 10 1809+ / Windows 11 on a supported MSI laptop with `MSI_ACPI` present in `root\WMI` (see the main [README](../README.md#verified-hardware)).
+Requirements: 64-bit Windows 10 1809+ / Windows 11 on an MSI laptop with `MSI_ACPI` present in `root\WMI` (see the main [README](../README.md#verified-hardware)). If your laptop's EC firmware is not yet in `boards\`, the service starts safely in read-only **Standby Mode** so you can run the guided onboarding workflow ([`docs/onboarding.md`](onboarding.md)).
 
 ## Option A — Installer (recommended)
 
@@ -17,7 +17,7 @@ Run `msi-oxide-ec-<version>-x64-setup.exe` and accept the UAC prompt (the instal
 The installer:
 
 1. Copies the three executables, `boards\*.toml`, README and licenses to `C:\Program Files\msi-oxide-ec`.
-2. Runs `msi-ec-daemon.exe install` (registers the `msi-oxide-ec` `LocalSystem` service with auto-start and SCM failure recovery) and starts it.
+2. Runs `msi-ec-daemon.exe install` (registers the `msi-oxide-ec` `LocalSystem` service with auto-start and SCM failure recovery, and hardens `%ProgramData%\msi-oxide-ec`, `boards\`, and `boards\drafts\` with a protected DACL while restricting `state\` — `state.json`, `onboarding.json` — to `SYSTEM` and `Administrators` only) and starts it.
 3. Optional tasks:
    - **Start Oxide EC tray minimized when Windows starts** — runs `msi-ec-tray.exe --enable-startup` *as the user who launched Setup* (not the elevated admin account), writing `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OxideEC`. This is the same entry the tray's **Settings → Start with Windows** toggle manages.
    - **Add msi-ec CLI to the system PATH** — appends the install folder to the machine `Path` (no duplicates, `REG_EXPAND_SZ` type preserved). Open a new terminal afterwards.
@@ -48,7 +48,7 @@ Run the newer installer over the existing one (the same `AppId`, so it upgrades 
 2. Stops the service (`sc stop msi-oxide-ec`) and waits up to 15 s for `STOPPED`. If it hangs, SCM recovery is cleared and `msi-ec-daemon.exe` is force-killed so the old binary cannot be restarted mid-copy.
 3. After copying, re-runs `msi-ec-daemon.exe install` (updates binary path, recovery actions and dependencies in place) and starts the service again.
 
-Your settings are **not touched**: `%ProgramData%\msi-oxide-ec\config.toml`, `state\`, `logs\` and user `boards\`, plus the tray's `%LOCALAPPDATA%\msi-oxide-ec\tray-rules.toml`.
+Your settings are **not touched**: `%ProgramData%\msi-oxide-ec\config.toml`, `state\` (`state.json`, `onboarding.json`), `logs\`, user `boards\`, and `boards\drafts\`, plus the tray's `%LOCALAPPDATA%\msi-oxide-ec\tray-rules.toml`.
 
 ## Uninstall
 

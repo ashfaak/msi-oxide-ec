@@ -5,7 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use msi_ec_protocol::{Request, Response, StatusSnapshot};
+use msi_ec_protocol::{error_codes, Request, Response, StatusSnapshot};
 use serde::Serialize;
 
 use crate::client::{connect, DEFAULT_BUSY_TIMEOUT};
@@ -170,33 +170,100 @@ impl RecordStats {
     }
 }
 
+fn record_error(stdout: &mut dyn Write, json: bool, code: &str, msg: &str, exit_code: u8) -> u8 {
+    if json {
+        if let Ok(line) = msi_ec_protocol::encode_line(&Response::error(code, msg)) {
+            let _ = stdout.write_all(line.as_bytes());
+        }
+    } else {
+        eprintln!("error: {msg}");
+    }
+    exit_code
+}
+
 pub fn run_record(stdout: &mut dyn Write, json: bool, pipe: &str, args: &RecordArgs) -> u8 {
     let format = RecordFormat::from_path_or_explicit(&args.out, args.format);
+
+    let mut client = match connect(pipe, DEFAULT_BUSY_TIMEOUT) {
+        Ok(c) => c,
+        Err(e) => {
+            return record_error(
+                stdout,
+                json,
+                e.code(),
+                &format!("record: failed to connect to {pipe}: {e}"),
+                EXIT_UNREACHABLE,
+            );
+        }
+    };
+
+    let mut first_status = match client.call(&Request::GetStatus) {
+        Ok(Response::Status(st)) => Some(st),
+        Ok(Response::Standby(_)) => {
+            return record_error(
+                stdout,
+                json,
+                error_codes::STANDBY_MODE,
+                "daemon is in Standby Mode (no active board profile); run `msi-ec onboard`",
+                EXIT_FAILURE,
+            );
+        }
+        Ok(Response::Error(e)) => {
+            return record_error(stdout, json, &e.code, &e.message, EXIT_FAILURE);
+        }
+        Ok(other) => {
+            return record_error(
+                stdout,
+                json,
+                error_codes::INTERNAL,
+                &format!("record: unexpected status response: {other:?}"),
+                EXIT_FAILURE,
+            );
+        }
+        Err(e) => {
+            return record_error(
+                stdout,
+                json,
+                e.code(),
+                &format!("record: pipe error: {e}"),
+                EXIT_UNREACHABLE,
+            );
+        }
+    };
+
     if let Some(parent) = args.out.parent().filter(|p| !p.as_os_str().is_empty()) {
         if let Err(e) = std::fs::create_dir_all(parent) {
-            let _ = writeln!(stdout, "failed to create {}: {e}", parent.display());
-            return EXIT_FAILURE;
+            return record_error(
+                stdout,
+                json,
+                error_codes::INTERNAL,
+                &format!("failed to create {}: {e}", parent.display()),
+                EXIT_FAILURE,
+            );
         }
     }
     let file = match File::create(&args.out) {
         Ok(f) => f,
         Err(e) => {
-            let _ = writeln!(stdout, "failed to create {}: {e}", args.out.display());
-            return EXIT_FAILURE;
+            return record_error(
+                stdout,
+                json,
+                error_codes::INTERNAL,
+                &format!("failed to create {}: {e}", args.out.display()),
+                EXIT_FAILURE,
+            );
         }
     };
     let mut writer = BufWriter::new(file);
     if format == RecordFormat::Csv && writeln!(writer, "{}", TelemetryRow::CSV_HEADER).is_err() {
-        return EXIT_FAILURE;
+        return record_error(
+            stdout,
+            json,
+            error_codes::INTERNAL,
+            &format!("record: write error on {}", args.out.display()),
+            EXIT_FAILURE,
+        );
     }
-
-    let mut client = match connect(pipe, DEFAULT_BUSY_TIMEOUT) {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = writeln!(stdout, "record: failed to connect to {pipe}: {e}");
-            return EXIT_UNREACHABLE;
-        }
-    };
 
     let started = Instant::now();
     let mut stats = RecordStats::default();
@@ -212,7 +279,11 @@ pub fn run_record(stdout: &mut dyn Write, json: bool, pipe: &str, args: &RecordA
             }
         }
 
-        match client.call(&Request::GetStatus) {
+        let resp = match first_status.take() {
+            Some(st) => Ok(Response::Status(st)),
+            None => client.call(&Request::GetStatus),
+        };
+        match resp {
             Ok(Response::Status(st)) => {
                 let ts = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -224,18 +295,45 @@ pub fn run_record(stdout: &mut dyn Write, json: bool, pipe: &str, args: &RecordA
                     RecordFormat::Jsonl => serde_json::to_string(&row).unwrap_or_default(),
                 };
                 if writeln!(writer, "{line}").is_err() || writer.flush().is_err() {
-                    let _ = writeln!(stdout, "record: write error on {}", args.out.display());
-                    return EXIT_FAILURE;
+                    return record_error(
+                        stdout,
+                        json,
+                        error_codes::INTERNAL,
+                        &format!("record: write error on {}", args.out.display()),
+                        EXIT_FAILURE,
+                    );
                 }
                 stats.push(&row);
             }
+            Ok(Response::Standby(_)) => {
+                return record_error(
+                    stdout,
+                    json,
+                    error_codes::STANDBY_MODE,
+                    "daemon entered Standby Mode",
+                    EXIT_FAILURE,
+                );
+            }
+            Ok(Response::Error(e)) => {
+                return record_error(stdout, json, &e.code, &e.message, EXIT_FAILURE);
+            }
             Ok(other) => {
-                let _ = writeln!(stdout, "record: unexpected status response: {other:?}");
-                return EXIT_FAILURE;
+                return record_error(
+                    stdout,
+                    json,
+                    error_codes::INTERNAL,
+                    &format!("record: unexpected status response: {other:?}"),
+                    EXIT_FAILURE,
+                );
             }
             Err(e) => {
-                let _ = writeln!(stdout, "record: pipe error: {e}");
-                return EXIT_UNREACHABLE;
+                return record_error(
+                    stdout,
+                    json,
+                    e.code(),
+                    &format!("record: pipe error: {e}"),
+                    EXIT_UNREACHABLE,
+                );
             }
         }
 

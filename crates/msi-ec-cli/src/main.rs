@@ -995,6 +995,13 @@ fn toggle(
     };
     let cur = match c.call(&Request::GetStatus) {
         Ok(Response::Status(s)) => current(&s),
+        Ok(Response::Standby(_)) => {
+            let resp = Response::error(
+                msi_ec_protocol::error_codes::STANDBY_MODE,
+                "daemon is in Standby Mode (no active board profile); run `msi-ec onboard`",
+            );
+            return report(out, json, &Request::GetStatus, "status", pipe, &resp);
+        }
         Ok(other) => return report(out, json, &Request::GetStatus, "status", pipe, &other),
         Err(e) => return report_client_error(out, json, &e),
     };
@@ -1064,6 +1071,7 @@ fn watch(cli: &Cli, interval: Duration) -> u8 {
                 } else {
                     match resp {
                         Response::Status(s) => format::render_status(&s),
+                        Response::Standby(s) => format::render_standby(&s),
                         Response::Error(e) => format!("error: {} [{}]\n", e.message, e.code),
                         other => format!("error: unexpected response from daemon: {other:?}\n"),
                     }

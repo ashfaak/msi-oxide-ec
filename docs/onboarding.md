@@ -16,13 +16,33 @@ msi-ec onboard
 
 The guided workflow runs through the daemon (preventing dual EC writers):
 
-1. **Read-only hardware probe (`probe_hardware_ex`):** inspects CPU and optional GPU fan banks, down-threshold encoding (`offset` vs `absolute`), standard control registers (`0xD2`, `0xD4`, `0x98`, `0xD7`, `0xD3`, `0xE8`), and a bounded 256-byte EC RAM dump (`0x00..=0xFF`, 3-pass volatile detection; pass `--no-ec-dump` to skip). Any register read errors or anomalies are recorded in a `Failures & Anomalies` table.
-2. **Admin-gated write & RPM-formula check (`onboard_verify`):** runs reversible write/read-back checks (and validates known MSI register defaults) plus a 4-second Cooler Boost pulse to detect `rpm_formula` (`period_divisor` vs `linear_factor`) and capture a non-volatile before/after EC diff. If run without admin rights, `msi-ec onboard` still exports the read-only Markdown bundle and prints instructions to re-run elevated.
+1. **Read-only hardware probe (`probe_hardware_ex`):** inspects CPU and optional GPU fan banks, down-threshold encoding (`offset` vs `absolute`), standard control registers (`0xD2`, `0xD4`, `0x98`, `0xD7`, `0xD3`, `0xE8`), and an optional bounded 256-byte EC RAM dump (`0x00..=0xFF`, 3-pass volatile detection; `include_ec_dump: true` is **admin-gated**, so non-admin callers fall back to `include_ec_dump: false`, or pass `--no-ec-dump` to skip). Any register read errors or anomalies are recorded in a `Failures & Anomalies` table.
+2. **Admin-gated write & RPM-formula check (`onboard_verify`):** runs reversible write/read-back checks (and validates known MSI register defaults) plus a 4-second Cooler Boost pulse to detect `rpm_formula` (`period_divisor` vs `linear_factor`) and capture a non-volatile before/after EC diff. If run without admin rights, `msi-ec onboard` still exports the read-only Markdown bundle (without the EC RAM dump or pulse diff) and prints instructions to re-run elevated.
 3. **In-memory Trial Mode (`onboard_start_trial`):** requires a verified probe with recognized register defaults, and applies a conservative draft profile (pinned to exact EC firmware, using your `config.toml` when valid, telemetry-only shared GPU curve if 2 fans, optional toggles off by default) for `--duration` seconds (`30..=300`, default `180`) with a **dead-man's switch**:
    - Auto-reverts to EC Auto + Standby (with automatic retry on Standby ticks if the initial Auto restore fails) if the timer expires without `--commit`, CPU/GPU hits critical temperature, telemetry reads fail 3 times, fan reads `0 RPM` at `>= 80 °C` for 3 ticks, or 3 write-readback mismatches occur.
-   - Commit with `msi-ec onboard --commit` (writes to `C:\ProgramData\msi-oxide-ec\boards\drafts\<board>.toml`), or revert immediately with `msi-ec onboard --revert` (or offline `msi-ec-daemon.exe onboard --revert`, which resets the EC to Auto before removing draft files).
+   - Commit with `msi-ec onboard --commit` (writes to `C:\ProgramData\msi-oxide-ec\boards\drafts\draft-<slug>.toml`), or revert immediately with `msi-ec onboard --revert` (or offline `msi-ec-daemon.exe onboard --revert`, which resets the EC to Auto before removing draft files).
    - **Draft Probation Watchdog:** committed draft boards stay under probation — 3 consecutive critical-temperature ticks, 3 stalled-fan ticks (`0 RPM` at `>= 80 °C`), or 3 write-readback mismatches auto-revert EC to Auto, quarantine the draft as `*.toml.reverted`, and fall back to Standby Mode (including on startup validation failure).
 4. **Redacted bundle export:** writes `%USERPROFILE%\Desktop\msi-oxide-ec-onboarding-<board>.md` (or current directory if Desktop is absent) containing a privacy notice, probe/failures/EC-dump/pulse-diff report, `doctor` summary, and the last 300 lines of the daemon log (redacted UTF-8 safely for `%USERPROFILE%`, usernames, host/domain names, `OneDrive - <Org>`, and Windows SIDs), plus a short pre-filled GitHub Issue URL.
+   - **Interactive `msi-ec onboard` vs `--export-only`:** an interactive elevated `msi-ec onboard` session includes the full EC RAM dump and Cooler Boost pulse diff; `--export-only` (used by the tray wizard or non-admin runs) exports the current cached probe/doctor/log snapshot without running a new pulse, and omits the EC RAM dump if run unprivileged.
+
+### `msi-ec onboard` flag quick-reference
+
+| Flag | Elevation | Purpose |
+|---|---|---|
+| *(none)* | Admin (fallback export if non-admin) | Interactive guided workflow: probe → verify → Trial Mode → commit → export bundle |
+| `--no-ec-dump` | Admin / User | Skip the 256-byte EC RAM dump during probing |
+| `--duration <SECS>` | Admin | Trial Mode window in seconds (`30..=300`, default `180`) |
+| `--verify-only` | Admin | Run `onboard_verify` only and print JSON summary |
+| `--start-trial --formula <F>` | Admin | Start Trial Mode (`period_divisor` or `linear_factor`, optional `--gpu-fan`) |
+| `--commit` | Admin | Commit active Trial Mode board to `boards\drafts\draft-<slug>.toml` |
+| `--revert` | Admin | Revert Trial Mode or committed draft board back to EC Auto + Standby |
+| `--export-only` | User (Admin for EC dump) | Export redacted Desktop bundle + Issue URL from current daemon state |
+| `--extras` | Admin | Interactive test & opt-in enablement for Charge Limit, Backlight, Win/Fn Swap |
+| `--test-feature <F>` | Admin | Reversibly write-test one optional feature (`charge_limit`, `keyboard_backlight`, `fn_swap`) |
+| `--enable-feature <F>` / `--disable-feature <F>` | Admin | Enable (after passing test) or disable an optional feature in `draft-*.toml` |
+
+> [!CAUTION]
+> **Emergency recovery:** If a Trial Mode or committed draft board misbehaves, run `msi-ec onboard --revert` from an **Administrator** PowerShell prompt to restore EC `Auto` and return to Standby Mode. If the `msi-oxide-ec` service is stopped or unreachable, run `msi-ec-daemon.exe onboard --revert` offline from an elevated prompt—it resets the EC to `Auto` before deleting/quarantining draft files.
 
 You can also run the **Guided Onboarding Wizard** directly from the `msi-ec-tray` Dashboard in Standby Mode: it runs read-only probes unprivileged, hands off UAC steps to sibling `msi-ec.exe` (`--verify-only`, `--start-trial --formula ...`, `--commit`, `--revert`) so the tray itself stays unprivileged, previews live RPM under both formulas, and exports the Desktop bundle (`--export-only`).
 

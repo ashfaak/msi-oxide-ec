@@ -65,7 +65,7 @@ impl fmt::Display for ClientError {
             ClientError::NotRunning(p) => write!(
                 f,
                 "the msi-oxide-ec daemon is not running (nothing is listening on {p}).\n\
-                 Start it with `msi-ec-daemon --console` (or start the installed `msi-ec-daemon` \
+                 Start it with `msi-ec-daemon --console` (or start the installed `msi-oxide-ec` \
                  Windows service), then try again."
             ),
             ClientError::AccessDenied(p) => write!(

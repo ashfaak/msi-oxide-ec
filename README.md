@@ -11,19 +11,35 @@ Dual-licensed under MIT or Apache-2.0.
 - **Read-back verification:** Every register write reads before, writes, settles, and reads back (retrying once on mismatch), using read-modify-write for bitfields (`0x98`, `0xE8`).
 - **Small footprint:** About 6.5 MB private RAM and near-zero idle CPU.
 
+```mermaid
+flowchart LR
+  subgraph UserSession["User Session (No UAC)"]
+    CLI["msi-ec CLI"]
+    Tray["msi-ec-tray (egui + ContextHint)"]
+    CmdPal["PowerToys CmdPal"]
+  end
+  Pipe["Named Pipe \\\\.\\pipe\\msi-oxide-ec<br/>(v3 JSON, SDDL + Admin token gate)"]
+  subgraph LocalSystem["LocalSystem Service (Session 0)"]
+    Daemon["msi-ec-daemon"]
+    WMI["root\\WMI -> MSI_ACPI / PowrProf"]
+    Daemon --> WMI
+  end
+  CLI & Tray & CmdPal <--> Pipe <--> Daemon
+```
+
 ## Verified hardware
 
-Tested on an **MSI Prestige 14Evo A11M** (`MS-14C4`, EC firmware `14C4EMS1.116`) using [`boards/ms-14c4.toml`](boards/ms-14c4.toml). Other MSI models can be onboarded with `msi-ec probe` and calibrated with `msi-ec tune` — see [`docs/onboarding.md`](docs/onboarding.md).
+Tested on an **MSI Prestige 14Evo A11M** (`MS-14C4`, EC firmware `14C4EMS1.116`) using [`boards/ms-14c4.toml`](boards/ms-14c4.toml). Unrecognized MSI models enter read-only **Standby Mode** and can be onboarded safely via `msi-ec onboard` or the tray's Guided Onboarding Wizard, then calibrated with `msi-ec tune --sweep --apply` — see [`docs/onboarding.md`](docs/onboarding.md).
 
 ## Workspace layout
 
 | Crate | Role |
 |---|---|
-| [`msi-ec-protocol`](crates/msi-ec-protocol) | Newline-delimited JSON IPC types (`Request`, `Response`, `VerificationReceipt`, `ContextHint`, `OsPowerHint`) |
-| [`msi-ec-core`](crates/msi-ec-core) | `EcBackend` trait, COM/WMI `MsiAcpiBackend`, `MockEcBackend`, `EcController`, `DaemonConfig`, and `AutoModeEngine` |
-| [`msi-ec-daemon`](crates/msi-ec-daemon) | `LocalSystem` Windows service, Named Pipe server, Session-0 telemetry, S0ix standby/presence tracking, and opt-in `PowrProf` actuator |
-| [`msi-ec-cli`](crates/msi-ec-cli) | `msi-ec` CLI for live control, calibration, `doctor` diagnostics, and `record` telemetry logging ([`docs/diagnostics.md`](docs/diagnostics.md)) |
-| [`msi-ec-tray`](crates/msi-ec-tray) | Windows system tray, 3-tab `egui` dashboard & curve editor, and user-session `ContextHint` automation ([`docs/tray-gui.md`](docs/tray-gui.md)) |
+| [`msi-ec-protocol`](crates/msi-ec-protocol) | Wire protocol **v3** newline-delimited JSON IPC types (`Request`, `Response`, `BoardCapabilities`, `OnboardingSummary`, `OptionalFeature`, `ContextHint`, `OsPowerHint`) |
+| [`msi-ec-core`](crates/msi-ec-core) | `EcBackend` trait, COM/WMI `MsiAcpiBackend`, `MockEcBackend`, `EcController`, `BoardRegistry` (embedded + `boards/drafts/`), `DaemonConfig`, and `AutoModeEngine` |
+| [`msi-ec-daemon`](crates/msi-ec-daemon) | `LocalSystem` Windows service, Named Pipe server (with admin-token gating), Standby Mode & Trial Mode watchdog, Session-0 telemetry/battery health, S0ix standby/presence tracking, and opt-in `PowrProf` actuator |
+| [`msi-ec-cli`](crates/msi-ec-cli) | `msi-ec` CLI for live control, `onboard` / `--extras` guided onboarding, `tune --sweep --apply` calibration, `doctor` diagnostics, and `record` telemetry logging ([`docs/diagnostics.md`](docs/diagnostics.md)) |
+| [`msi-ec-tray`](crates/msi-ec-tray) | Windows system tray, 3-tab `egui` dashboard & curve editor (with Standby Mode Guided Onboarding Wizard), and user-session `ContextHint` automation ([`docs/tray-gui.md`](docs/tray-gui.md)) |
 
 ## How Auto-Mode works
 
@@ -76,25 +92,48 @@ Then, from a normal (non-elevated) terminal, optionally add `C:\Program Files\ms
 
 ## CLI usage
 
+### Everyday control
+
 ```powershell
 msi-ec status                          # Live telemetry, Auto-Mode state, and last receipt
 msi-ec status --json                   # Machine-readable JSON output
+msi-ec watch                           # Live refreshing terminal view
 msi-ec mode silent --for 30m           # Temporary Shift override
 msi-ec budget uncapped --until-idle    # Allow max cooling until load drops
 msi-ec boost toggle                    # Toggle Cooler Boost
 msi-ec mode auto                       # Return to Auto-Mode immediately
+```
+
+### Hardware preferences
+
+```powershell
 msi-ec charge-limit [50..100]          # Set battery charge cap (50-100%)
 msi-ec charge-limit top-up [50..100]   # Top up to target (default 100%) once, then auto-revert
 msi-ec kbd low                         # Keyboard backlight (off | low | med | high | 0..3)
 msi-ec fn-swap toggle                  # Swap Win and Fn keys
-msi-ec reload                          # Hot-reload config.toml without restarting service
+```
+
+### Onboarding & calibration
+
+```powershell
+msi-ec onboard                         # Guided Standby -> Verify -> Trial -> Commit + Desktop bundle (admin)
+msi-ec onboard --extras                # Test & opt into Charge Limit / Backlight / Win-Fn on draft boards (admin)
 msi-ec probe                           # Print draft board profile TOML for this laptop
-msi-ec tune --sweep                    # Calibrate PWM -> RPM and anchor recommendations
+msi-ec tune --sweep --apply            # Calibrate PWM -> RPM, update config.toml, and hot-reload
+msi-ec capabilities                    # Print active board capabilities JSON
+```
+
+### Diagnostics & telemetry
+
+```powershell
 msi-ec verify                          # Audit all live EC registers against daemon state
 msi-ec doctor                          # 7-point health audit & redacted diagnostic bundle
+msi-ec reload                          # Hot-reload config.toml without restarting service
 msi-ec record --out log.csv --count 10 # Record CSV/JSONL telemetry for curve tuning
-msi-ec watch                           # Live refreshing terminal view
 ```
+
+> [!TIP]
+> **Quickstart / Troubleshooting:** If the tray icon is **amber (Standby)**, your laptop's EC firmware isn't in `boards/` yet—run `msi-ec onboard` from an elevated PowerShell or click **Start Guided Onboarding** in the tray Dashboard. If `msi-ec` reports the daemon isn't running, check `Get-Service msi-oxide-ec` and run `msi-ec doctor`.
 
 ## PowerToys
 
@@ -107,7 +146,7 @@ A **Command Palette** extension (`Win + Alt + Space` → `Oxide`, exposing `Oxid
 
 ## Roadmap
 
-See [`docs/roadmap.md`](docs/roadmap.md) for the full plan. Next up:
+See [`docs/roadmap.md`](docs/roadmap.md) for the full plan.
 
-- `winget` community manifest submission and SignPath Foundation code signing
-- Dual-fan / GPU laptop support with capability-driven, auto-adapting UI (Phase 12)
+- **Completed (Phases 11a–14 & 2.5):** Inno Setup installer & `winget` manifests, dual-fan / GPU laptop support with capability-driven adaptive UI, battery health telemetry & scheduled one-shot top-up, keyboard backlight auto-dim, Standby Mode + admin-gated Trial Mode & Draft Probation Watchdog, Tray Guided Onboarding Wizard, and opt-in optional-feature verification (`--extras`).
+- **Next up:** `winget-pkgs` community manifest submission, SignPath Foundation OSS code signing, and shipping the PowerToys CmdPal MSIX as a separate release asset.

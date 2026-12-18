@@ -183,6 +183,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
         let mut last_hint_eval = Instant::now() - Duration::from_secs(60);
         let mut caps_resolved = false;
         let mut last_caps_key: Option<(bool, bool, bool)> = None;
+        let mut consecutive_errors: u8 = 0;
         loop {
             let (pipe, rules, quitting) = {
                 let g = shared.lock().unwrap();
@@ -194,6 +195,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
 
             let egui_ctx = match pipe_client::call_ok(&pipe, &Request::GetStatus) {
                 Ok(Response::Status(st)) => {
+                    consecutive_errors = 0;
                     let caps_key = st
                         .onboarding
                         .as_ref()
@@ -226,6 +228,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                     g.egui_ctx.clone()
                 }
                 Ok(Response::Standby(sb)) => {
+                    consecutive_errors = 0;
                     caps_resolved = false;
                     last_caps_key = None;
                     let mut g = shared.lock().unwrap();
@@ -237,9 +240,13 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                 }
                 Ok(_) => shared.lock().unwrap().egui_ctx.clone(),
                 Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
                     caps_resolved = false;
                     last_caps_key = None;
                     let mut g = shared.lock().unwrap();
+                    if consecutive_errors >= 2 {
+                        g.latest_status = None;
+                    }
                     g.last_error = Some(e);
                     g.last_standby = None;
                     g.capabilities = None;
@@ -249,7 +256,8 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
             };
 
             if last_hint_eval.elapsed() >= Duration::from_secs(5) {
-                let ctx = sensors::sample_session_context();
+                let ctx =
+                    sensors::sample_session_context_with(rules.enabled && rules.mic_active_quiet);
                 let hint = evaluate_rules(&rules, &ctx);
                 let mut g = shared.lock().unwrap();
                 g.last_session = ctx;
@@ -314,7 +322,8 @@ fn spawn_tray_host_poller(shared: Arc<Mutex<SharedState>>, ui_tid: u32) {
                     shared.lock().unwrap().rules = rules.clone();
                     last_rules_mtime = cur_mtime;
                 }
-                let ctx = sensors::sample_session_context();
+                let ctx =
+                    sensors::sample_session_context_with(rules.enabled && rules.mic_active_quiet);
                 let hint = evaluate_rules(&rules, &ctx);
                 if let Some(h) = hint {
                     let _ = pipe_client::call_ok(&pipe, &Request::PushContextHint(h));
@@ -479,17 +488,18 @@ pub(crate) fn spawn_export_bundle(shared: Arc<Mutex<SharedState>>, pipe: String)
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let msg = match cmd.output() {
+        let (msg, is_err) = match cmd.output() {
             Ok(out) if out.status.success() => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let path = stdout
                     .lines()
                     .find_map(|l| l.trim().strip_prefix("Onboarding bundle written to:"))
                     .map(|p| p.trim().to_owned());
-                match path {
+                let text = match path {
                     Some(p) => format!("Export: bundle written to {p}"),
                     None => "Export: onboarding bundle written to the Desktop".to_owned(),
-                }
+                };
+                (text, false)
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
@@ -500,13 +510,13 @@ pub(crate) fn spawn_export_bundle(shared: Arc<Mutex<SharedState>>, pipe: String)
                     .unwrap_or("unknown error")
                     .trim()
                     .to_owned();
-                format!("Export failed: {detail}")
+                (format!("Export failed: {detail}"), true)
             }
-            Err(e) => format!("Export failed: cannot run msi-ec.exe ({e})"),
+            Err(e) => (format!("Export failed: cannot run msi-ec.exe ({e})"), true),
         };
         let ctx = {
             let mut g = shared.lock().unwrap();
-            g.last_action_msg = Some(msg);
+            g.last_action_msg = Some((msg, is_err));
             g.egui_ctx.clone()
         };
         if let Some(ctx) = ctx {
@@ -650,17 +660,21 @@ fn build_tray_handles() -> Result<TrayHandles, String> {
         .build()
         .map_err(|e| format!("failed to create tray icon: {e}"))?;
 
+    let id_cooler_boost = cb.id().clone();
     Ok(TrayHandles {
         tray_icon,
         status_item,
+        cooler_boost_item: cb,
+        last_tooltip: "Oxide EC: connecting...".to_owned(),
         last_menu_status: "Oxide EC: connecting...".to_owned(),
+        last_cooler_boost_on: false,
         ids: TrayMenuIds {
             id_open: open.id().clone(),
             id_auto: auto.id().clone(),
             id_quiet: quiet.id().clone(),
             id_balanced: balanced.id().clone(),
             id_uncapped: uncapped.id().clone(),
-            id_cooler_boost: cb.id().clone(),
+            id_cooler_boost,
             id_quit: quit.id().clone(),
         },
         last_visual_state: TrayVisualState::Disconnected,
