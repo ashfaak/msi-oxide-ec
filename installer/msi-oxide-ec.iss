@@ -74,7 +74,7 @@ Filename: "{app}\msi-ec-tray.exe"; Parameters: "--enable-startup"; Tasks: startu
 Filename: "{app}\msi-ec-tray.exe"; Parameters: "--minimized"; Description: "Start Oxide EC tray"; Flags: runasoriginaluser nowait postinstall skipifsilent
 
 [UninstallRun]
-Filename: "{app}\msi-ec-tray.exe"; Parameters: "--quit"; RunOnceId: "QuitTray"; Flags: runasoriginaluser runhidden waituntilterminated
+Filename: "{app}\msi-ec-tray.exe"; Parameters: "--quit"; RunOnceId: "QuitTray"; Flags: runhidden waituntilterminated
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM msi-ec-tray.exe"; RunOnceId: "KillTray"; Flags: runhidden waituntilterminated
 Filename: "{app}\msi-ec-daemon.exe"; Parameters: "uninstall"; RunOnceId: "UninstallService"; Flags: runhidden waituntilterminated
 ; Runs after the service is gone so nothing races it: reverts any active
