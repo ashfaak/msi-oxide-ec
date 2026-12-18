@@ -56,10 +56,6 @@ struct Cli {
     /// Internal: run only the on-demand egui dashboard window (spawned by the tray host).
     #[arg(long, hide = true)]
     dashboard_window: bool,
-
-    /// Internal: anchor the dashboard window relative to the tray pointer.
-    #[arg(long, hide = true)]
-    from_tray: bool,
 }
 
 #[cfg(windows)]
@@ -556,28 +552,6 @@ pub fn compute_dashboard_size(work_w_logical: f32, work_h_logical: f32) -> (f32,
     (w, h)
 }
 
-/// Computes the physical top-left `(x, y)` for the dashboard window when opened from the tray.
-/// `mon` and `work` are `(left, top, right, bottom)` in physical pixels.
-pub fn compute_dashboard_anchor_pos(
-    cursor_x: i32,
-    cursor_y: i32,
-    mon: (i32, i32, i32, i32),
-    work: (i32, i32, i32, i32),
-    win_w_px: i32,
-    win_h_px: i32,
-) -> (i32, i32) {
-    let x = (cursor_x - win_w_px / 2).clamp(work.0 + 8, (work.2 - win_w_px - 8).max(work.0 + 8));
-    let mon_mid_y = (mon.1 + mon.3) / 2;
-    let y = if cursor_y < mon_mid_y {
-        // Top taskbar: open cleanly below the taskbar/pointer.
-        work.1 + 8
-    } else {
-        // Bottom taskbar: open cleanly above the taskbar.
-        (work.3 - win_h_px - 8).max(work.1 + 8)
-    };
-    (x, y)
-}
-
 /// Computes `(x, y, align_top, align_right)` for `TrackPopupMenuEx` so the tray menu opens
 /// directly below the pointer on a top taskbar and directly above on a bottom taskbar.
 pub fn compute_tray_menu_anchor(
@@ -842,7 +816,7 @@ fn show_native_tray_menu(
 }
 
 #[cfg(windows)]
-fn open_or_focus_dashboard(pipe: &str, from_tray: bool) {
+fn open_or_focus_dashboard(pipe: &str) {
     if single_instance::signal_dashboard_show() {
         return;
     }
@@ -850,17 +824,15 @@ fn open_or_focus_dashboard(pipe: &str, from_tray: bool) {
         tracing::warn!("failed to resolve current_exe for dashboard launch");
         return;
     };
-    let mut cmd = std::process::Command::new(exe);
-    cmd.args(["--dashboard-window", "--pipe", pipe]);
-    if from_tray {
-        cmd.arg("--from-tray");
-    }
-    if let Err(e) = cmd.spawn() {
+    if let Err(e) = std::process::Command::new(exe)
+        .args(["--dashboard-window", "--pipe", pipe])
+        .spawn()
+    {
         tracing::warn!("failed to launch dashboard window: {e}");
     }
 }
 
-fn run_dashboard_window(pipe: String, from_tray: bool) -> ExitCode {
+fn run_dashboard_window(pipe: String) -> ExitCode {
     let mut instance = match single_instance::acquire_dashboard(true) {
         single_instance::InstanceGuard::Primary(g) => g,
         single_instance::InstanceGuard::Secondary => return ExitCode::SUCCESS,
@@ -898,42 +870,22 @@ fn run_dashboard_window(pipe: String, from_tray: bool) -> ExitCode {
     spawn_dashboard_poller(Arc::clone(&shared));
 
     #[cfg(windows)]
-    let (win_w, win_h, win_pos) = match win32_cursor_and_monitor() {
-        Some((cx, cy, mon, work, scale)) => {
+    let (win_w, win_h) = match win32_cursor_and_monitor() {
+        Some((_cx, _cy, _mon, work, scale)) => {
             let work_w_log = (work.2 - work.0) as f32 / scale;
             let work_h_log = (work.3 - work.1) as f32 / scale;
-            let (w, h) = compute_dashboard_size(work_w_log, work_h_log);
-            let pos = if from_tray {
-                let (px, py) = compute_dashboard_anchor_pos(
-                    cx,
-                    cy,
-                    mon,
-                    work,
-                    (w * scale).round() as i32,
-                    (h * scale).round() as i32,
-                );
-                Some([px as f32 / scale, py as f32 / scale])
-            } else {
-                None
-            };
-            (w, h, pos)
+            compute_dashboard_size(work_w_log, work_h_log)
         }
-        None => (820.0, 740.0, None),
+        None => (820.0, 740.0),
     };
     #[cfg(not(windows))]
-    let (win_w, win_h, win_pos): (f32, f32, Option<[f32; 2]>) = {
-        let _ = from_tray;
-        (820.0, 740.0, None)
-    };
+    let (win_w, win_h): (f32, f32) = (820.0, 740.0);
 
-    let mut viewport = eframe::egui::ViewportBuilder::default()
+    let viewport = eframe::egui::ViewportBuilder::default()
         .with_title("Oxide EC")
         .with_icon(Arc::new(icon::build_window_icon()))
         .with_inner_size([win_w, win_h])
         .with_min_inner_size([700.0, 520.0]);
-    if let Some(pos) = win_pos {
-        viewport = viewport.with_position(pos);
-    }
 
     let native_options = eframe::NativeOptions {
         viewport,
@@ -981,7 +933,7 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
         Err(e) => {
             tracing::warn!("tray icon unavailable ({e}); falling back to dashboard window");
             instance.signal_exit();
-            return run_dashboard_window(pipe, false);
+            return run_dashboard_window(pipe);
         }
     };
     let menu_hwnd = create_menu_host_window();
@@ -1003,7 +955,7 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
     );
 
     if !start_minimized {
-        open_or_focus_dashboard(&pipe, false);
+        open_or_focus_dashboard(&pipe);
     }
 
     // SAFETY: standard blocking Win32 message pump on the tray owner thread.
@@ -1019,12 +971,12 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
             };
             ui::sync_tray_handles(&mut tray, status.as_ref(), standby.as_ref(), vs);
         } else if msg.message == WM_APP_OPEN_DASHBOARD {
-            open_or_focus_dashboard(&pipe, true);
+            open_or_focus_dashboard(&pipe);
         } else if msg.message == WM_APP_SHOW_MENU {
             if let Some(hwnd) = menu_hwnd {
                 if let Some(cmd) = show_native_tray_menu(hwnd, &tray) {
                     match cmd {
-                        MENU_CMD_OPEN => open_or_focus_dashboard(&pipe, true),
+                        MENU_CMD_OPEN => open_or_focus_dashboard(&pipe),
                         MENU_CMD_QUIT => {
                             shared.lock().unwrap().quitting = true;
                             let _ = single_instance::request_dashboard_quit();
@@ -1116,7 +1068,7 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
 
 #[cfg(not(windows))]
 fn run_tray_host(pipe: String, _start_minimized: bool) -> ExitCode {
-    run_dashboard_window(pipe, false)
+    run_dashboard_window(pipe)
 }
 
 fn main() -> ExitCode {
@@ -1153,7 +1105,7 @@ fn main() -> ExitCode {
     }
 
     if cli.dashboard_window {
-        return run_dashboard_window(cli.pipe, cli.from_tray);
+        return run_dashboard_window(cli.pipe);
     }
 
     let start_minimized = cli.minimized && !cli.show;
@@ -1177,31 +1129,12 @@ mod tests {
     fn cli_parses_dashboard_window() {
         let cli = Cli::try_parse_from(["msi-ec-tray", "--dashboard-window"]).unwrap();
         assert!(cli.dashboard_window);
-        assert!(!cli.from_tray);
-
-        let cli_tray =
-            Cli::try_parse_from(["msi-ec-tray", "--dashboard-window", "--from-tray"]).unwrap();
-        assert!(cli_tray.dashboard_window);
-        assert!(cli_tray.from_tray);
     }
 
     #[test]
-    fn dashboard_size_and_anchor_respect_top_and_bottom_taskbar() {
+    fn dashboard_size_respects_work_area() {
         assert_eq!(compute_dashboard_size(1920.0, 1080.0), (820.0, 740.0));
         assert_eq!(compute_dashboard_size(800.0, 600.0), (768.0, 560.0));
-
-        let mon = (0, 0, 1920, 1080);
-        // Top taskbar (48px): work starts at y=48
-        let top_work = (0, 48, 1920, 1080);
-        let (x_top, y_top) = compute_dashboard_anchor_pos(1650, 24, mon, top_work, 820, 740);
-        assert_eq!(y_top, 56);
-        assert_eq!(x_top, 1920 - 820 - 8);
-
-        // Bottom taskbar (48px): work ends at y=1032
-        let bot_work = (0, 0, 1920, 1032);
-        let (x_bot, y_bot) = compute_dashboard_anchor_pos(960, 1055, mon, bot_work, 820, 740);
-        assert_eq!(y_bot, 1032 - 740 - 8);
-        assert_eq!(x_bot, 960 - 410);
     }
 
     #[test]
