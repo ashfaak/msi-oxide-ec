@@ -297,6 +297,15 @@ The tray's **Boost Mode** dropdown adapts to this: with Autonomous CPPC enabled 
 
 ![Windows 11 Power Mode set to Balanced](assets/windows-power-mode-balanced.png)
 
-> **Windows 11 Energy Saver:** keeping *Always use energy saver* **Off** and letting it activate automatically at a low battery threshold (for example, `30%`) works cleanly alongside Oxide EC. While Energy Saver is active, Windows layers an OS efficiency cap on top (pushing `PERFEPP` toward `100%`, throttling background apps, and dimming the display), while Oxide EC's fan curves and EC Shift modes continue working normally. Leaving *Always use energy saver* **On** while plugged in would fight Oxide EC's `Balanced` / `Uncapped` EPP targets.
+### Automatic Balanced overlay (`os_power_auto_balanced_overlay`)
+
+Set `os_power_auto_balanced_overlay = true` (default `false`; only takes effect while `os_power_hints_enabled = true`) to let the daemon switch the Power mode overlay to **Balanced** for you. On each tick it reads the effective overlay and, if it isn't `balanced`, calls `PowerSetActiveOverlayScheme` (resolved dynamically from `powrprof.dll`) with the all-zero Balanced overlay GUID. The overlay in effect before the first switch is snapshotted separately for AC and battery. The previous Power mode is restored automatically when the option is unchecked, when `os_power_hints_enabled` is turned off (`save_config` / `reload`), on revert, and on daemon shutdown. On Windows builds without the overlay exports the option is silently ignored. The tray exposes it as **Auto-switch Windows Power mode overlay to Balanced (reverts when disabled)** under **Settings → Advanced → Behaviour**.
+
+```toml
+os_power_hints_enabled = true
+os_power_auto_balanced_overlay = true
+```
+
+> **Windows 11 Energy Saver:** keeping *Always use energy saver* **Off** and letting it activate automatically at a low battery threshold (for example, `30%`) works cleanly alongside Oxide EC. While Energy Saver is active, Windows layers an OS efficiency cap on top (pushing `PERFEPP` toward `100%`, throttling background apps, and dimming the display), while Oxide EC's fan curves and EC Shift modes continue working normally. Leaving *Always use energy saver* **On** while plugged in would fight Oxide EC's `Balanced` / `Uncapped` EPP targets, so **disable Settings → Power & battery → *Always use energy saver*** whenever Windows Power Mode sync (`os_power_hints_enabled`) is on. `os_power_auto_balanced_overlay` does not touch Energy Saver.
 
 Original AC/DC power-scheme indices are snapshotted before the first write and restored automatically on daemon shutdown, `save_config` / `reload` when `os_power_hints_enabled` is turned off, or revert. See [`docs/diagnostics.md`](diagnostics.md) and [`docs/tray-gui.md`](tray-gui.md) for configuration and live UI readouts.

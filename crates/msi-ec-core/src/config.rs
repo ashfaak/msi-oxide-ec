@@ -36,6 +36,12 @@ pub struct DaemonConfig {
     /// according to the active noise budget and safety overrides.
     #[serde(default)]
     pub os_power_hints_enabled: bool,
+    /// Opt-in (requires `os_power_hints_enabled`): switch the Windows 11
+    /// Settings "Power mode" overlay to Balanced while sync is active so the
+    /// overlay doesn't override EPP/Boost/Max CPU; the previous Power mode is
+    /// restored when disabled or on daemon shutdown.
+    #[serde(default)]
+    pub os_power_auto_balanced_overlay: bool,
     /// `PERFEPP` (0 = max performance ..= 100 = max efficiency) for Quiet budget.
     pub os_epp_quiet: u8,
     /// `PERFEPP` (0..=100) for Balanced budget.
@@ -303,6 +309,7 @@ impl Default for DaemonConfig {
             default_noise_budget: NoiseBudget::Balanced,
             away_boost_enabled: false,
             os_power_hints_enabled: false,
+            os_power_auto_balanced_overlay: false,
             os_epp_quiet: 75,
             os_epp_balanced: 50,
             os_epp_uncapped: 15,
@@ -1326,6 +1333,35 @@ mod tests {
             bad_boost.validate(&b),
             Err(EcError::InvalidConfig(m)) if m.contains("os_boost_uncapped")
         ));
+    }
+
+    #[test]
+    fn os_power_auto_balanced_overlay_default_omitted_and_roundtrip() {
+        assert!(!DaemonConfig::default().os_power_auto_balanced_overlay);
+
+        let old = DaemonConfig::default()
+            .to_toml_string()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("os_power_auto_balanced_overlay"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!old.contains("os_power_auto_balanced_overlay"));
+        let c = DaemonConfig::from_toml_str(&old).unwrap();
+        assert!(!c.os_power_auto_balanced_overlay);
+        assert_eq!(c, DaemonConfig::default());
+
+        let on = DaemonConfig {
+            os_power_hints_enabled: true,
+            os_power_auto_balanced_overlay: true,
+            ..Default::default()
+        };
+        on.validate(&board()).unwrap();
+        let s = on.to_toml_string().unwrap();
+        assert!(s.contains("os_power_auto_balanced_overlay = true"), "{s}");
+        let back = DaemonConfig::from_toml_str(&s).unwrap();
+        assert!(back.os_power_auto_balanced_overlay);
+        assert_eq!(back, on);
     }
 
     #[test]

@@ -73,6 +73,17 @@ pub trait OsPowerActuator: Send {
     fn read_power_overlay(&self) -> Option<String> {
         None
     }
+    /// Switches the Windows Settings "Power mode" overlay to Balanced,
+    /// snapshotting the previous overlay for `ac_online` so
+    /// [`OsPowerActuator::restore_overlay`] can put it back.
+    fn set_balanced_overlay(&mut self, _ac_online: bool) -> Result<(), String> {
+        Ok(())
+    }
+    /// Restores the "Power mode" overlay snapshotted by
+    /// [`OsPowerActuator::set_balanced_overlay`] (no-op when nothing was changed).
+    fn restore_overlay(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// No-op actuator for unit tests and non-Windows platforms.
@@ -81,6 +92,10 @@ pub struct NoopOsPowerActuator {
     pub last_applied: Option<(OsPowerHint, bool)>,
     pub apply_count: usize,
     pub restore_count: usize,
+    pub overlay_set_count: usize,
+    pub overlay_restore_count: usize,
+    pub overlay_active: bool,
+    last_overlay_ac: Option<bool>,
 }
 
 impl OsPowerActuator for NoopOsPowerActuator {
@@ -94,8 +109,27 @@ impl OsPowerActuator for NoopOsPowerActuator {
     }
 
     fn restore(&mut self) -> Result<(), String> {
+        let _ = self.restore_overlay();
         if self.last_applied.take().is_some() {
             self.restore_count += 1;
+        }
+        Ok(())
+    }
+
+    fn set_balanced_overlay(&mut self, ac_online: bool) -> Result<(), String> {
+        if !self.overlay_active || self.last_overlay_ac != Some(ac_online) {
+            self.overlay_active = true;
+            self.last_overlay_ac = Some(ac_online);
+            self.overlay_set_count += 1;
+        }
+        Ok(())
+    }
+
+    fn restore_overlay(&mut self) -> Result<(), String> {
+        if self.overlay_active {
+            self.overlay_active = false;
+            self.last_overlay_ac = None;
+            self.overlay_restore_count += 1;
         }
         Ok(())
     }
@@ -126,6 +160,12 @@ pub struct WindowsOsPowerActuator {
     last_applied: Option<(OsPowerHint, bool)>,
     saved_ac: Option<SavedIndices>,
     saved_dc: Option<SavedIndices>,
+    /// "Power mode" overlay in effect before the first Balanced switch on AC.
+    saved_overlay_ac: Option<windows::core::GUID>,
+    /// "Power mode" overlay in effect before the first Balanced switch on battery.
+    saved_overlay_dc: Option<windows::core::GUID>,
+    /// Power source of the most recent [`OsPowerActuator::set_balanced_overlay`].
+    last_overlay_ac: Option<bool>,
 }
 
 #[cfg(windows)]
@@ -143,6 +183,67 @@ struct SavedIndices {
 impl WindowsOsPowerActuator {
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+/// Reads the raw effective Windows Settings "Power mode" overlay GUID via the
+/// undocumented `PowerGetEffectiveOverlayScheme` / `PowerGetActualOverlayScheme`
+/// `powrprof.dll` exports (`None` when unavailable).
+#[cfg(windows)]
+fn read_raw_power_overlay() -> Option<windows::core::GUID> {
+    use windows::core::{s, w, GUID};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+
+    /// `DWORD PowerGetEffectiveOverlayScheme(GUID *EffectiveOverlayGuid)` and
+    /// `DWORD PowerGetActualOverlayScheme(GUID *ActualOverlayGuid)` (undocumented
+    /// `powrprof.dll` exports, probed at runtime).
+    type OverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
+
+    // SAFETY: `powrprof.dll` is a system DLL; the probed exports take a single
+    // out-pointer to a caller-owned GUID and return a Win32 error code. The
+    // module handle is intentionally never freed (it stays loaded for the
+    // process lifetime anyway because the PowrProf imports use it).
+    unsafe {
+        let module = GetModuleHandleW(w!("powrprof.dll"))
+            .ok()
+            .or_else(|| LoadLibraryW(w!("powrprof.dll")).ok())?;
+        let proc = GetProcAddress(module, s!("PowerGetEffectiveOverlayScheme"))
+            .or_else(|| GetProcAddress(module, s!("PowerGetActualOverlayScheme")))?;
+        let f: OverlayFn = std::mem::transmute::<_, OverlayFn>(proc);
+        let mut guid = GUID::from_u128(0);
+        if f(&mut guid) != 0 {
+            return None;
+        }
+        Some(guid)
+    }
+}
+
+/// Sets the Windows Settings "Power mode" overlay via the undocumented
+/// `PowerSetActiveOverlayScheme` `powrprof.dll` export (resolved at runtime).
+#[cfg(windows)]
+fn write_power_overlay(guid: &windows::core::GUID) -> Result<(), String> {
+    use windows::core::{s, w, GUID};
+    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+
+    /// `DWORD PowerSetActiveOverlayScheme(const GUID *OverlaySchemeGuid)`.
+    type SetOverlayFn = unsafe extern "system" fn(*const GUID) -> u32;
+
+    // SAFETY: `powrprof.dll` is a system DLL; the export takes a pointer to a
+    // caller-owned GUID that outlives the call and returns a Win32 error code.
+    unsafe {
+        let module = GetModuleHandleW(w!("powrprof.dll"))
+            .ok()
+            .or_else(|| LoadLibraryW(w!("powrprof.dll")).ok())
+            .ok_or_else(|| "powrprof.dll not available".to_owned())?;
+        let proc = GetProcAddress(module, s!("PowerSetActiveOverlayScheme"))
+            .ok_or_else(|| "PowerSetActiveOverlayScheme not exported".to_owned())?;
+        let f: SetOverlayFn = std::mem::transmute::<_, SetOverlayFn>(proc);
+        let err = f(guid as *const GUID);
+        if err == 0 {
+            Ok(())
+        } else {
+            Err(format!("PowerSetActiveOverlayScheme failed: {err}"))
+        }
     }
 }
 
@@ -411,6 +512,8 @@ impl OsPowerActuator for WindowsOsPowerActuator {
             PowerSetActiveScheme, PowerWriteACValueIndex, PowerWriteDCValueIndex,
         };
 
+        let _ = self.restore_overlay();
+
         let subgroup = GUID::from_u128(SUBGROUP_PROCESSOR_U128);
         let setting_epp = GUID::from_u128(SETTING_PERFEPP_U128);
         let setting_epp1 = GUID::from_u128(SETTING_PERFEPP1_U128);
@@ -653,33 +756,43 @@ impl OsPowerActuator for WindowsOsPowerActuator {
     }
 
     fn read_power_overlay(&self) -> Option<String> {
-        use windows::core::{s, w, GUID};
-        use windows::Win32::System::LibraryLoader::{
-            GetModuleHandleW, GetProcAddress, LoadLibraryW,
+        read_raw_power_overlay().map(|g| classify_power_overlay(g.to_u128()).to_owned())
+    }
+
+    fn set_balanced_overlay(&mut self, ac_online: bool) -> Result<(), String> {
+        use windows::core::GUID;
+
+        let Some(cur) = read_raw_power_overlay() else {
+            // Overlay API unavailable (older Windows build): nothing to do.
+            return Ok(());
         };
-
-        /// `DWORD PowerGetEffectiveOverlayScheme(GUID *EffectiveOverlayGuid)` and
-        /// `DWORD PowerGetActualOverlayScheme(GUID *ActualOverlayGuid)` (undocumented
-        /// `powrprof.dll` exports, probed at runtime).
-        type OverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
-
-        // SAFETY: `powrprof.dll` is a system DLL; the probed exports take a single
-        // out-pointer to a caller-owned GUID and return a Win32 error code. The
-        // module handle is intentionally never freed (it stays loaded for the
-        // process lifetime anyway because the PowrProf imports above use it).
-        unsafe {
-            let module = GetModuleHandleW(w!("powrprof.dll"))
-                .ok()
-                .or_else(|| LoadLibraryW(w!("powrprof.dll")).ok())?;
-            let proc = GetProcAddress(module, s!("PowerGetEffectiveOverlayScheme"))
-                .or_else(|| GetProcAddress(module, s!("PowerGetActualOverlayScheme")))?;
-            let f: OverlayFn = std::mem::transmute::<_, OverlayFn>(proc);
-            let mut guid = GUID::from_u128(0);
-            if f(&mut guid) != 0 {
-                return None;
-            }
-            Some(classify_power_overlay(guid.to_u128()).to_owned())
+        if ac_online {
+            self.saved_overlay_ac.get_or_insert(cur);
+        } else {
+            self.saved_overlay_dc.get_or_insert(cur);
         }
+        self.last_overlay_ac = Some(ac_online);
+        if classify_power_overlay(cur.to_u128()) != "balanced" {
+            write_power_overlay(&GUID::from_u128(OVERLAY_BALANCED_U128))?;
+        }
+        Ok(())
+    }
+
+    fn restore_overlay(&mut self) -> Result<(), String> {
+        let saved_ac = self.saved_overlay_ac.take();
+        let saved_dc = self.saved_overlay_dc.take();
+        let last_ac = self.last_overlay_ac.take();
+        let chosen = match last_ac {
+            Some(true) => saved_ac.or(saved_dc),
+            Some(false) => saved_dc.or(saved_ac),
+            None => saved_ac.or(saved_dc),
+        };
+        if let Some(g) = chosen {
+            if classify_power_overlay(g.to_u128()) != "balanced" {
+                write_power_overlay(&g)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -828,5 +941,60 @@ mod tests {
         .unwrap();
         assert_eq!(act.read_max_cpu_pct(false), Some(5));
         assert_eq!(act.read_power_overlay(), None);
+    }
+
+    #[test]
+    fn noop_actuator_balanced_overlay_set_and_restore() {
+        let mut act = NoopOsPowerActuator::default();
+        assert!(!act.overlay_active);
+
+        // Restoring with nothing set is a no-op.
+        act.restore_overlay().unwrap();
+        assert_eq!(act.overlay_restore_count, 0);
+
+        act.set_balanced_overlay(true).unwrap();
+        act.set_balanced_overlay(true).unwrap();
+        assert!(act.overlay_active);
+        assert_eq!(act.overlay_set_count, 1);
+
+        // A power-source change re-applies.
+        act.set_balanced_overlay(false).unwrap();
+        assert_eq!(act.overlay_set_count, 2);
+
+        act.restore_overlay().unwrap();
+        act.restore_overlay().unwrap();
+        assert!(!act.overlay_active);
+        assert_eq!(act.overlay_restore_count, 1);
+
+        // After a restore, the same power source applies again.
+        act.set_balanced_overlay(false).unwrap();
+        assert_eq!(act.overlay_set_count, 3);
+    }
+
+    #[test]
+    fn noop_actuator_restore_also_restores_overlay() {
+        let mut act = NoopOsPowerActuator::default();
+        act.set_balanced_overlay(true).unwrap();
+        act.apply(
+            &OsPowerHint {
+                epp_percent: Some(50),
+                boost_enabled: None,
+                boost_mode: Some(1),
+                max_cpu_pct: None,
+            },
+            true,
+        )
+        .unwrap();
+
+        act.restore().unwrap();
+        assert!(!act.overlay_active);
+        assert_eq!(act.overlay_restore_count, 1);
+        assert_eq!(act.restore_count, 1);
+
+        // Overlay-only state is also restored by restore().
+        act.set_balanced_overlay(true).unwrap();
+        act.restore().unwrap();
+        assert_eq!(act.overlay_restore_count, 2);
+        assert_eq!(act.restore_count, 1);
     }
 }

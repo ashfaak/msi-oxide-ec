@@ -2270,6 +2270,11 @@ impl<B: EcBackend> Shared<B> {
         st.expected.fan_curve = Some(target_curve);
         st.last_decision = Some(d.clone());
         if st.engine.config().os_power_hints_enabled {
+            if st.engine.config().os_power_auto_balanced_overlay {
+                if let Err(e) = st.os_power.set_balanced_overlay(os.ac_online) {
+                    warn!("os_power set_balanced_overlay failed: {e}");
+                }
+            }
             if let Some(hint) = &d.os_power_hint {
                 if let Err(e) = st.os_power.apply(hint, os.ac_online) {
                     warn!("os_power apply failed: {e}");
@@ -2430,11 +2435,17 @@ impl<B: EcBackend> Shared<B> {
         let mut st = self.lock_state();
         let was_os_power = st.engine.config().os_power_hints_enabled;
         let now_os_power = new_cfg.os_power_hints_enabled;
+        let was_overlay = was_os_power && st.engine.config().os_power_auto_balanced_overlay;
+        let now_overlay = now_os_power && new_cfg.os_power_auto_balanced_overlay;
         let changed = st.engine.config() != &new_cfg;
         st.engine.update_config(new_cfg);
         if was_os_power && !now_os_power {
             if let Err(e) = st.os_power.restore() {
                 warn!("{verb}: os_power restore failed: {e}");
+            }
+        } else if was_overlay && !now_overlay {
+            if let Err(e) = st.os_power.restore_overlay() {
+                warn!("{verb}: os_power restore_overlay failed: {e}");
             }
         }
         let mut note = format!(

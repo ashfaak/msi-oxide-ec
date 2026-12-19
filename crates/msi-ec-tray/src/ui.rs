@@ -3420,8 +3420,23 @@ impl TrayApp {
                         if let Some(warn) = os_power_overlay_warning(overlay_live.as_deref()) {
                             ui.label(egui::RichText::new(warn).size(11.5).color(COL_UNCAPPED));
                         }
+                        ui.label(
+                            egui::RichText::new(
+                                "Note: disable Windows Settings → Power & battery → 'Always use energy saver' when using Windows Power Mode sync.",
+                            )
+                            .size(11.0)
+                            .color(p.text_muted),
+                        );
                         ui.add_space(4.0);
                         ui.add_enabled_ui(self.daemon_cfg.os_power_hints_enabled, |ui| {
+                            ui.checkbox(
+                                &mut self.daemon_cfg.os_power_auto_balanced_overlay,
+                                "Auto-switch Windows Power mode overlay to Balanced (reverts when disabled)",
+                            )
+                            .on_hover_text(
+                                "config.toml: os_power_auto_balanced_overlay — automatically switches Windows 11 Power mode to Balanced while sync is enabled so overlays don't override EPP/Boost/Max CPU, and restores your previous Power mode when unchecked, disabled, or when the service stops.",
+                            );
+                            ui.add_space(4.0);
                             ui.label(
                                 egui::RichText::new("Windows Power Mode Limits")
                                     .size(12.0)
