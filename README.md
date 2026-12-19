@@ -4,6 +4,14 @@ A Rust Windows service, CLI, and system tray app for MSI laptop fan curves, Shif
 
 Dual-licensed under MIT or Apache-2.0.
 
+## Screenshots
+
+![Oxide EC Dashboard](docs/assets/tray-dashboard.png)
+
+| Curves | Settings |
+|---|---|
+| ![Oxide EC Curves](docs/assets/tray-curves.png) | ![Oxide EC Settings](docs/assets/tray-settings.png) |
+
 ## Why it exists
 
 - **No WinRing0:** Uses Windows' built-in `root\WMI` → `MSI_ACPI` (`Package_32`) bridge over COM, so there is no vulnerable kernel driver to trigger Defender.
