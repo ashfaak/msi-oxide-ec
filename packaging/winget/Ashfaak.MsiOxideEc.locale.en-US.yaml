@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 
 PackageIdentifier: Ashfaak.MsiOxideEc
-PackageVersion: 0.1.1
+PackageVersion: 0.1.2
 PackageLocale: en-US
 Publisher: Ashfaak
 PublisherUrl: https://github.com/ashfaak
@@ -25,7 +25,7 @@ Tags:
   - battery
   - cooler-boost
   - embedded-controller
-ReleaseNotesUrl: https://github.com/ashfaak/msi-oxide-ec/releases/tag/v0.1.1
+ReleaseNotesUrl: https://github.com/ashfaak/msi-oxide-ec/releases/tag/v0.1.2
 Documentations:
   - DocumentLabel: Installation
     DocumentUrl: https://github.com/ashfaak/msi-oxide-ec/blob/main/docs/installation.md
