@@ -45,11 +45,19 @@ use crate::state_store::{
     self, LocalWallClock, PersistedOnboardingState, PersistedState, PersistedTopUp,
     DEFAULT_TOP_UP_UNPLUG_DEBOUNCE, STATE_SCHEMA_VERSION,
 };
-use crate::telemetry::{BatteryHealth, OsSample, OsSensors};
+use crate::telemetry::{is_cpu_hw_throttled, BatteryHealth, OsSample, OsSensors};
 use crate::wmi_events::MsiEventWatcher;
 
 /// Default policy tick interval.
 pub const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(2);
+/// Default [`RuntimeOptions::status_cache_ttl`]: a little over one tick, so
+/// `get_status` polls rarely contend with slow EC reads for the state lock.
+pub const DEFAULT_STATUS_CACHE_TTL: Duration = Duration::from_secs(3);
+/// Consecutive hardware-throttled ticks before `cpu_throttled` is reported.
+pub const CPU_THROTTLE_TICKS: u8 = 2;
+/// Minimum spacing between throttled samples that count toward the streak,
+/// so bursts of immediate ticks (`apply_now`) cannot fake "consecutive".
+const CPU_THROTTLE_MIN_SAMPLE_GAP: Duration = Duration::from_secs(1);
 /// Default duration for `set_shift_mode` / `set_noise_budget` without one.
 pub const DEFAULT_OVERRIDE_DURATION: OverrideDuration = OverrideDuration::Indefinite;
 /// Default duration for `set_cooler_boost` without one: Cooler Boost is loud,
@@ -270,6 +278,10 @@ pub struct RuntimeOptions {
     pub state_path: Option<PathBuf>,
     /// How long AC must stay offline before an active top-up is ended.
     pub top_up_unplug_debounce: Duration,
+    /// How long `get_status` may serve the EC telemetry cached by the last
+    /// policy tick instead of re-reading the EC under the state lock
+    /// (`Duration::ZERO` always reads the EC). Any EC write invalidates it.
+    pub status_cache_ttl: Duration,
 }
 
 impl Default for RuntimeOptions {
@@ -284,6 +296,7 @@ impl Default for RuntimeOptions {
             smbios: None,
             state_path: Some(default_state_path()),
             top_up_unplug_debounce: DEFAULT_TOP_UP_UNPLUG_DEBOUNCE,
+            status_cache_ttl: DEFAULT_STATUS_CACHE_TTL,
         }
     }
 }
@@ -311,6 +324,7 @@ impl RuntimeOptions {
             }),
             state_path: None,
             top_up_unplug_debounce: Duration::ZERO,
+            status_cache_ttl: Duration::ZERO,
         }
     }
 }
@@ -350,6 +364,28 @@ fn apply_battery_health(t: &mut msi_ec_protocol::TelemetrySnapshot, h: BatteryHe
     t.battery_full_capacity_mwh = h.full_capacity_mwh;
     t.battery_health_pct = h.health_pct;
     t.battery_cycle_count = h.cycle_count;
+}
+
+/// Copies every OS-side field of `os` (and the filtered throttle flag) into
+/// a telemetry snapshot, so a cached EC snapshot is served with fresh OS data.
+fn apply_os_sample(t: &mut msi_ec_protocol::TelemetrySnapshot, os: &OsSample, throttled: bool) {
+    t.ac_online = os.ac_online;
+    t.battery_pct = os.battery_pct;
+    t.charge_rate_mw = os.charge_rate_mw;
+    t.cpu_util_pct = os.cpu_util_pct;
+    t.cpu_freq_mhz = os.cpu_freq_mhz;
+    t.cpu_perf_pct = os.cpu_perf_pct;
+    t.cpu_throttled = throttled;
+    apply_battery_health(t, os.battery_health);
+}
+
+/// Next consecutive-throttled-tick count (saturating; reset on a normal tick).
+fn next_throttle_streak(streak: u8, throttled_now: bool) -> u8 {
+    if throttled_now {
+        streak.saturating_add(1)
+    } else {
+        0
+    }
 }
 
 /// The last `probe_hardware` result, gating `OnboardVerify` / `OnboardStartTrial`.
@@ -490,8 +526,24 @@ struct State<B: EcBackend> {
     /// seen, so the first observation never counts as a transition).
     last_ac_for_kbd: Option<bool>,
     last_lid_for_kbd: Option<bool>,
+    /// EC telemetry read by the last write-free policy tick, served by
+    /// `get_status` within `status_cache_ttl`. Cleared by every EC write.
+    cached_telemetry: Option<(msi_ec_protocol::TelemetrySnapshot, Instant)>,
+    /// Consecutive ticks the CPU looked hardware-throttled
+    /// (see [`is_cpu_hw_throttled`]); reported at [`CPU_THROTTLE_TICKS`].
+    cpu_throttle_streak: u8,
+    /// When the last throttle sample was counted (see
+    /// [`CPU_THROTTLE_MIN_SAMPLE_GAP`]).
+    last_throttle_sample: Option<Instant>,
     wake_pending: bool,
     shutdown: bool,
+}
+
+impl<B: EcBackend> State<B> {
+    /// Hardware throttling seen for [`CPU_THROTTLE_TICKS`] ticks in a row.
+    fn cpu_throttled(&self) -> bool {
+        self.cpu_throttle_streak >= CPU_THROTTLE_TICKS
+    }
 }
 
 struct Shared<B: EcBackend> {
@@ -513,6 +565,8 @@ struct Shared<B: EcBackend> {
     onboarding_busy: AtomicBool,
     /// Cooler Boost hold for the RPM-formula pulse (zero in hermetic tests).
     rpm_pulse_duration: Duration,
+    /// See [`RuntimeOptions::status_cache_ttl`].
+    status_cache_ttl: Duration,
     state: Mutex<State<B>>,
     wake: Condvar,
     epoch: Instant,
@@ -653,6 +707,9 @@ impl<B: EcBackend> Shared<B> {
     }
 
     fn wake(&self, st: &mut State<B>) {
+        // Something changed (presence, power, hotkey, hint): the next status
+        // must not be served from the pre-event snapshot.
+        st.cached_telemetry = None;
         st.wake_pending = true;
         self.wake.notify_all();
     }
@@ -1881,6 +1938,9 @@ impl<B: EcBackend> Shared<B> {
     /// returning the EC hand-back outcome (`"EC Auto restored"` or a
     /// `WARNING: ...`), which is also appended to `last_trial_revert_reason`.
     fn revert_to_standby_locked(&self, st: &mut State<B>, reason: String) -> String {
+        st.cached_telemetry = None;
+        st.cpu_throttle_streak = 0;
+        st.last_throttle_sample = None;
         let note = match st.controller.take() {
             Some(ctrl) => match Self::restore_ec_auto(&ctrl) {
                 Ok(()) => {
@@ -2123,6 +2183,8 @@ impl<B: EcBackend> Shared<B> {
         &self,
         st: &mut State<B>,
     ) -> Result<(VerificationReceipt, PolicyDecision), EcError> {
+        // Re-populated below only by a tick that read the EC and wrote nothing.
+        st.cached_telemetry = None;
         let ctrl = st
             .controller
             .as_ref()
@@ -2145,6 +2207,24 @@ impl<B: EcBackend> Shared<B> {
         }
         let os = st.sensors.sample();
         st.last_os = os;
+        let os_max_cpu_pct = st.os_power.read_max_cpu_pct(os.ac_online);
+        let throttled_now = is_cpu_hw_throttled(
+            os.cpu_freq_mhz,
+            os.cpu_perf_pct,
+            os_max_cpu_pct,
+            os.cpu_util_pct,
+        );
+        // A normal reading always resets; a throttled one only counts when
+        // spaced from the previous sample (rapid `apply_now` ticks don't).
+        let now = Instant::now();
+        let throttle_counted = !throttled_now
+            || st
+                .last_throttle_sample
+                .is_none_or(|t| now.duration_since(t) >= CPU_THROTTLE_MIN_SAMPLE_GAP);
+        if throttle_counted {
+            st.cpu_throttle_streak = next_throttle_streak(st.cpu_throttle_streak, throttled_now);
+            st.last_throttle_sample = Some(now);
+        }
         self.check_top_up_locked(st, os);
         self.maybe_trigger_scheduled_top_up_locked(st, os);
         self.adopt_hardware_hotkeys_locked(st);
@@ -2178,7 +2258,18 @@ impl<B: EcBackend> Shared<B> {
                 return Err(e);
             }
         };
-        apply_battery_health(&mut telem, os.battery_health);
+        // Logged once on entry (the streak saturates past the threshold).
+        if throttle_counted && st.cpu_throttle_streak == CPU_THROTTLE_TICKS {
+            warn!(
+                freq_mhz = ?os.cpu_freq_mhz,
+                perf_pct = ?os.cpu_perf_pct,
+                os_max_cpu_pct = ?os_max_cpu_pct,
+                cpu_temp_c = telem.cpu_temp_c,
+                "CPU clock hardware-throttled far below the OS request \
+                 (lid-closed DPTF / EC BD PROCHOT?)"
+            );
+        }
+        apply_os_sample(&mut telem, &os, st.cpu_throttled());
         let signals = SystemSignals {
             cpu_temp_c: telem.cpu_temp_c,
             fan_rpm: telem.fan_rpm,
@@ -2312,7 +2403,10 @@ impl<B: EcBackend> Shared<B> {
             return Err(e);
         }
         let receipt = VerificationReceipt::from_operations(ops);
-        if !receipt.operations.is_empty() {
+        if receipt.operations.is_empty() {
+            // Nothing written after the read: `telem` is still what the EC holds.
+            st.cached_telemetry = Some((telem, Instant::now()));
+        } else {
             debug!(writes = receipt.operations.len(), reason = %d.reason, "policy applied");
             st.last_receipt = Some(receipt.clone());
         }
@@ -2374,13 +2468,25 @@ impl<B: EcBackend> Shared<B> {
             return Ok(Response::Standby(sb));
         };
         let os = st.last_os;
-        let mut telemetry = ctrl.read_telemetry_ec(
-            os.ac_online,
-            os.battery_pct,
-            os.charge_rate_mw,
-            os.cpu_util_pct,
-        )?;
-        apply_battery_health(&mut telemetry, os.battery_health);
+        // A fresh write-free tick snapshot avoids a slow EC round trip under
+        // the state lock (tray / CLI polls would otherwise queue behind it).
+        let cached = st
+            .cached_telemetry
+            .as_ref()
+            .filter(|(_, at)| {
+                !self.status_cache_ttl.is_zero() && at.elapsed() < self.status_cache_ttl
+            })
+            .map(|(t, _)| t.clone());
+        let mut telemetry = match cached {
+            Some(t) => t,
+            None => ctrl.read_telemetry_ec(
+                os.ac_online,
+                os.battery_pct,
+                os.charge_rate_mw,
+                os.cpu_util_pct,
+            )?,
+        };
+        apply_os_sample(&mut telemetry, &os, st.cpu_throttled());
         let (epp, boost) = st.os_power.read_current(os.ac_online);
         telemetry.os_epp_percent = epp;
         telemetry.os_boost_mode = boost;
@@ -2427,6 +2533,7 @@ impl<B: EcBackend> Shared<B> {
     ) -> Response {
         let r = VerificationReceipt::from_operations(vec![v]).with_note(note);
         st.last_receipt = Some(r.clone());
+        st.cached_telemetry = None;
         Response::Applied(r)
     }
 
@@ -2953,7 +3060,32 @@ impl<B: EcBackend> Shared<B> {
         }
     }
 
+    /// Requests that never write the EC (nor change what it should hold).
+    fn is_read_only(req: &Request) -> bool {
+        matches!(
+            req,
+            Request::Ping
+                | Request::GetStatus
+                | Request::VerifyState
+                | Request::GetCapabilities
+                | Request::ProbeHardware
+                | Request::ProbeHardwareEx { .. }
+        )
+    }
+
     fn handle(&self, req: Request, peer: PeerIdentity) -> Response {
+        let read_only = Self::is_read_only(&req);
+        let resp = self.dispatch(req, peer);
+        if !read_only {
+            // Belt and braces for every mutating path (shift / mode / budget /
+            // override / auto, cooler boost, preferences, top-up, config,
+            // onboarding, preview): the next status re-reads the EC.
+            self.lock_state().cached_telemetry = None;
+        }
+        resp
+    }
+
+    fn dispatch(&self, req: Request, peer: PeerIdentity) -> Response {
         let applied =
             |r: Result<(VerificationReceipt, PolicyDecision), EcError>,
              check: &dyn Fn(&PolicyDecision) -> Option<String>| match r {
@@ -3218,6 +3350,7 @@ impl<B: EcBackend> Shared<B> {
             FanTarget::Cpu => ctrl.apply_fan_curve(&fan_curve),
             FanTarget::Gpu => ctrl.apply_gpu_fan_curve(&fan_curve),
         };
+        st.cached_telemetry = None;
         match applied {
             Ok(r) => {
                 // Previewing the other fan ends its preview: restore it.
@@ -3291,6 +3424,9 @@ impl<B: EcBackend> Shared<B> {
                     .0;
             }
             st.wake_pending = false;
+            // Standby handover / power updates below may write the EC;
+            // an active tick re-populates the cache itself.
+            st.cached_telemetry = None;
             if st.controller.is_none() {
                 self.retry_pending_auto_restore_locked(&mut st);
                 drop(st);
@@ -3652,6 +3788,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             } else {
                 RPM_PULSE_DURATION
             },
+            status_cache_ttl: opts.status_cache_ttl,
             state: Mutex::new(State {
                 controller,
                 standby,
@@ -3696,6 +3833,9 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 kbd_auto_dim: None,
                 last_ac_for_kbd: None,
                 last_lid_for_kbd: None,
+                cached_telemetry: None,
+                cpu_throttle_streak: 0,
+                last_throttle_sample: None,
                 wake_pending: false,
                 shutdown: false,
             }),
@@ -4338,6 +4478,145 @@ mod tests {
             Response::Error(e) => e.code,
             other => panic!("expected error, got {other:?}"),
         }
+    }
+
+    /// Ticks until a write-free tick has cached the EC telemetry.
+    fn tick_until_cached<B: EcBackend>(rt: &DaemonRuntime<B>) {
+        for _ in 0..10 {
+            tick(rt);
+            if rt.shared.lock_state().cached_telemetry.is_some() {
+                return;
+            }
+        }
+        panic!("no write-free tick populated the status cache");
+    }
+
+    #[test]
+    fn status_cache_serves_within_ttl_refreshes_after_and_invalidates_on_write() {
+        let ttl = Duration::from_secs(5);
+        let path = temp_config("statcache");
+        let _ = std::fs::remove_file(&path);
+        let mut opts = RuntimeOptions::hermetic(
+            format!(
+                r"\\.\pipe\msi-oxide-ec-unit-statcache-{}",
+                std::process::id()
+            ),
+            path,
+            Duration::from_secs(3600),
+        );
+        opts.status_cache_ttl = ttl;
+        let rt = DaemonRuntime::start(
+            Arc::new(seeded_mock_backend()),
+            Box::new(FixedSensors::default()),
+            opts,
+        )
+        .unwrap();
+        let m = Arc::clone(rt.controller().backend());
+        assert_eq!(status_of(&rt).telemetry.charge_limit_pct, Some(60));
+
+        // Within the TTL the cached EC snapshot is served: a change made
+        // behind the daemon's back is not seen yet.
+        tick_until_cached(&rt);
+        m.poke(0xD7, 0xD0); // 80%
+        assert_eq!(status_of(&rt).telemetry.charge_limit_pct, Some(60));
+
+        // Once the entry is older than the TTL, status re-reads the EC.
+        {
+            let mut st = rt.shared.lock_state();
+            let (_, at) = st.cached_telemetry.as_mut().unwrap();
+            *at = Instant::now()
+                .checked_sub(ttl + Duration::from_secs(1))
+                .unwrap();
+        }
+        assert_eq!(status_of(&rt).telemetry.charge_limit_pct, Some(80));
+
+        // A daemon write invalidates the cache immediately.
+        tick_until_cached(&rt);
+        applied(rt.handle_request(Request::SetChargeLimit { percent: 70 }));
+        assert!(rt.shared.lock_state().cached_telemetry.is_none());
+        assert_eq!(status_of(&rt).telemetry.charge_limit_pct, Some(70));
+
+        tick_until_cached(&rt);
+        applied(rt.handle_request(Request::SetShiftMode {
+            mode: ShiftMode::Silent,
+            duration: None,
+        }));
+        assert_eq!(status_of(&rt).telemetry.shift_mode, ShiftMode::Silent);
+
+        // Hermetic options never cache.
+        assert_eq!(
+            RuntimeOptions::hermetic("p", PathBuf::new(), Duration::from_secs(1)).status_cache_ttl,
+            Duration::ZERO
+        );
+        assert_eq!(
+            RuntimeOptions::default().status_cache_ttl,
+            DEFAULT_STATUS_CACHE_TTL
+        );
+    }
+
+    #[test]
+    fn cpu_throttled_needs_two_consecutive_ticks() {
+        let sensors = SharedSensors::default();
+        let (rt, _) = start_with_sensors("throttle", sensors.clone(), None);
+        let set_clock = |mhz: u32, perf: f32, busy: f32| {
+            sensors.set(|o| {
+                o.cpu_freq_mhz = Some(mhz);
+                o.cpu_perf_pct = Some(perf);
+                o.cpu_util_pct = busy;
+            })
+        };
+        // Simulates a scheduled tick at least CPU_THROTTLE_MIN_SAMPLE_GAP
+        // after the previous one.
+        let spaced_tick = |rt: &DaemonRuntime<Arc<MockEcBackend>>| {
+            rt.shared.lock_state().last_throttle_sample = None;
+            tick(rt);
+        };
+
+        set_clock(2_800, 100.0, 100.0);
+        spaced_tick(&rt);
+        let s = status_of(&rt);
+        assert!(!s.telemetry.cpu_throttled);
+        assert_eq!(s.telemetry.cpu_freq_mhz, Some(2_800));
+        assert_eq!(s.telemetry.cpu_perf_pct, Some(100.0));
+
+        // Idle at 450 MHz is not throttling, however long it lasts.
+        set_clock(450, 15.0, 5.0);
+        for _ in 0..3 {
+            spaced_tick(&rt);
+        }
+        assert!(!status_of(&rt).telemetry.cpu_throttled);
+
+        // One throttled tick is filtered out; the second one is reported.
+        set_clock(200, 7.0, 100.0);
+        spaced_tick(&rt);
+        assert!(!status_of(&rt).telemetry.cpu_throttled);
+        // Back-to-back ticks (e.g. `apply_now`) don't count as consecutive.
+        tick(&rt);
+        tick(&rt);
+        assert!(!status_of(&rt).telemetry.cpu_throttled);
+        spaced_tick(&rt);
+        let s = status_of(&rt);
+        assert!(s.telemetry.cpu_throttled);
+        assert_eq!(s.telemetry.cpu_freq_mhz, Some(200));
+
+        // A single normal tick clears it, even an immediate one.
+        set_clock(1_470, 49.0, 100.0);
+        tick(&rt);
+        assert!(!status_of(&rt).telemetry.cpu_throttled);
+
+        // Alternating readings never report.
+        for i in 0..6 {
+            if i % 2 == 0 {
+                set_clock(200, 7.0, 100.0);
+            } else {
+                set_clock(1_470, 49.0, 100.0);
+            }
+            spaced_tick(&rt);
+            assert!(!status_of(&rt).telemetry.cpu_throttled, "tick {i}");
+        }
+
+        assert_eq!(next_throttle_streak(u8::MAX, true), u8::MAX);
+        assert_eq!(next_throttle_streak(5, false), 0);
     }
 
     #[test]

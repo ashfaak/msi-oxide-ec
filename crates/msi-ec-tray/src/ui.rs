@@ -267,10 +267,16 @@ pub fn sparkline_hover_index(pointer_x: f32, left: f32, width: f32, len: usize) 
     Some((frac * (len - 1) as f32).round() as usize)
 }
 
-/// Formats the footer connection status line.
+/// Shown instead of "not connected" while the daemon is alive but its pipe
+/// stayed busy (e.g. a slow EC read): the pollers keep retrying.
+pub const SERVICE_BUSY_TEXT: &str = "Service busy — retrying...";
+
+/// Formats the footer connection status line. `busy`: the last poll failed
+/// only because the pipe stayed busy.
 pub fn footer_connection_text(
     status: Option<&StatusSnapshot>,
     standby: Option<&StandbyStatus>,
+    busy: bool,
 ) -> String {
     match (status, standby) {
         (Some(st), _) => format!(
@@ -278,14 +284,71 @@ pub fn footer_connection_text(
             perf_mode_label(st.telemetry.shift_mode),
         ),
         (None, Some(_)) => "Connected to Oxide EC service • Standby Mode (read-only)".to_owned(),
+        (None, None) if busy => SERVICE_BUSY_TEXT.to_owned(),
         (None, None) => "Service not connected".to_owned(),
     }
 }
 
-/// Formats `(tooltip, status_menu_text)` for the system tray icon.
+/// `(title, detail)` for the Dashboard card shown without any daemon status.
+pub fn disconnected_banner_text(last_error: Option<&str>, busy: bool) -> (String, String) {
+    if busy {
+        return (
+            SERVICE_BUSY_TEXT.to_owned(),
+            "The Oxide EC service is running but did not answer in time; \
+             the dashboard refreshes automatically."
+                .to_owned(),
+        );
+    }
+    (
+        "Service not running".to_owned(),
+        last_error.map_or_else(
+            || "Start the msi-oxide-ec Windows service, or click Retry below.".to_owned(),
+            str::to_owned,
+        ),
+    )
+}
+
+/// `1.47 GHz`: live CPU clock from `cpu_freq_mhz`.
+pub fn format_cpu_clock(mhz: u32) -> String {
+    format!("{:.2} GHz", f64::from(mhz) / 1000.0)
+}
+
+/// CPU card footer: `Load 23% • 1.47 GHz • Mode: Balanced` (clock only when known).
+pub fn cpu_load_line(t: &msi_ec_protocol::TelemetrySnapshot) -> String {
+    let clock = t
+        .cpu_freq_mhz
+        .map(|mhz| format!(" • {}", format_cpu_clock(mhz)))
+        .unwrap_or_default();
+    format!(
+        "Load {:.0}%{clock} • Mode: {}",
+        t.cpu_util_pct,
+        perf_mode_label(t.shift_mode)
+    )
+}
+
+/// Dashboard banner text while the CPU is hardware-throttled below Windows
+/// (`None` when it is not).
+pub fn cpu_throttle_banner(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
+    if !t.cpu_throttled {
+        return None;
+    }
+    let clock = t
+        .cpu_freq_mhz
+        .map(|mhz| format!(" ({})", format_cpu_clock(mhz)))
+        .unwrap_or_default();
+    Some(format!(
+        "CPU hardware-throttled{clock}: the clock is far below what Windows requests \
+         (lid-closed DPTF or EC BD PROCHOT). Open the lid, switch Performance Mode, \
+         or unplug and replug AC."
+    ))
+}
+
+/// Formats `(tooltip, status_menu_text)` for the system tray icon. `busy`:
+/// the last poll failed only because the pipe stayed busy.
 pub fn tray_status_strings(
     status: Option<&StatusSnapshot>,
     standby: Option<&StandbyStatus>,
+    busy: bool,
 ) -> (String, String) {
     match (status, standby) {
         (Some(st), _) => {
@@ -315,6 +378,10 @@ pub fn tray_status_strings(
         (None, Some(sb)) => (
             "Oxide EC: Standby — Click to open Guided Onboarding".to_owned(),
             format!("Standby ({}) • Click to open Onboarding", sb.firmware),
+        ),
+        (None, None) if busy => (
+            format!("Oxide EC: {SERVICE_BUSY_TEXT}"),
+            format!("Oxide EC: {SERVICE_BUSY_TEXT}"),
         ),
         (None, None) => (
             "Oxide EC: disconnected".to_owned(),
@@ -553,6 +620,9 @@ pub struct SharedState {
     pub latest_status: Option<StatusSnapshot>,
     pub last_standby: Option<StandbyStatus>,
     pub last_error: Option<String>,
+    /// `last_error` came from a busy pipe (daemon alive but slow), not a
+    /// stopped service: show "busy — retrying" instead of "disconnected".
+    pub last_error_is_busy: bool,
     pub last_action_msg: Option<(String, bool)>,
     pub rules: TrayRulesConfig,
     pub last_session: SessionContext,
@@ -574,6 +644,7 @@ impl SharedState {
             latest_status: None,
             last_standby: None,
             last_error: None,
+            last_error_is_busy: false,
             last_action_msg: None,
             rules: TrayRulesConfig::load_or_default(),
             last_session: SessionContext::default(),
@@ -584,6 +655,11 @@ impl SharedState {
             capabilities: None,
             daemon_protocol_version: None,
         }
+    }
+
+    /// The last poll failed only because the daemon's pipe stayed busy.
+    pub fn connection_busy(&self) -> bool {
+        self.last_error.is_some() && self.last_error_is_busy
     }
 
     pub fn visual_state(&self) -> TrayVisualState {
@@ -1053,6 +1129,7 @@ impl TrayApp {
                 }
             }
 
+            let busy = self.shared.lock().unwrap().connection_busy();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (pill_text, pill_col) = match (status, standby) {
                     (Some(st), _) => {
@@ -1068,6 +1145,7 @@ impl TrayApp {
                         let fw = sb.firmware.chars().take(7).collect::<String>();
                         (format!("Standby • {fw}"), COL_UNCAPPED)
                     }
+                    (None, None) if busy => ("Busy • retrying".to_owned(), COL_UNCAPPED),
                     (None, None) => ("Disconnected".to_owned(), p.text_muted),
                 };
                 egui::Frame::new()
@@ -1098,8 +1176,11 @@ impl TrayApp {
         status: Option<&StatusSnapshot>,
         standby: Option<&StandbyStatus>,
     ) {
-        let pipe = self.shared.lock().unwrap().pipe_name.clone();
-        let conn = footer_connection_text(status, standby);
+        let (pipe, busy) = {
+            let g = self.shared.lock().unwrap();
+            (g.pipe_name.clone(), g.connection_busy())
+        };
+        let conn = footer_connection_text(status, standby, busy);
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new(conn).size(11.5).color(p.text_muted))
                 .on_hover_text(format!("IPC pipe: {pipe}"));
@@ -1167,12 +1248,13 @@ impl TrayApp {
     }
 
     fn draw_dashboard(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let (status, standby, last_err, active_hint, caps, daemon_proto) = {
+        let (status, standby, last_err, busy, active_hint, caps, daemon_proto) = {
             let g = self.shared.lock().unwrap();
             (
                 g.latest_status.clone(),
                 g.last_standby.clone(),
                 g.last_error.clone(),
+                g.connection_busy(),
                 g.last_hint.clone(),
                 g.capabilities.clone(),
                 g.daemon_protocol_version,
@@ -1291,19 +1373,10 @@ impl TrayApp {
             }
             card_frame(p).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(
-                    egui::RichText::new("Service not running")
-                        .size(15.0)
-                        .strong(),
-                );
+                let (title, detail) = disconnected_banner_text(last_err.as_deref(), busy);
+                ui.label(egui::RichText::new(title).size(15.0).strong());
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(last_err.unwrap_or_else(|| {
-                        "Start the msi-oxide-ec Windows service, or click Retry below.".to_owned()
-                    }))
-                    .size(12.0)
-                    .color(p.text_muted),
-                );
+                ui.label(egui::RichText::new(detail).size(12.0).color(p.text_muted));
                 ui.add_space(8.0);
                 if ui.button("Retry Now").clicked() {
                     self.send_command(Request::GetStatus, "GetStatus");
@@ -1371,11 +1444,16 @@ impl TrayApp {
                 ui.add_space(8.0);
             }
 
-            // 0. Daemon warnings (degraded state, Trial Mode when wizard hidden, protocol mismatch).
-            let banners: Vec<(String, egui::Color32)> = st
-                .state_warning
-                .iter()
-                .map(|w| (format!("[!] {w}"), COL_UNCAPPED))
+            // 0. Daemon warnings (hardware CPU throttle, degraded state, Trial
+            //    Mode when wizard hidden, protocol mismatch).
+            let banners: Vec<(String, egui::Color32)> = cpu_throttle_banner(&st.telemetry)
+                .map(|b| (format!("[!] {b}"), COL_BOOST))
+                .into_iter()
+                .chain(
+                    st.state_warning
+                        .iter()
+                        .map(|w| (format!("[!] {w}"), COL_UNCAPPED)),
+                )
                 .chain(
                     st.trial
                         .iter()
@@ -4059,8 +4137,9 @@ pub fn sync_tray_handles(
     status: Option<&StatusSnapshot>,
     standby: Option<&StandbyStatus>,
     visual_state: TrayVisualState,
+    busy: bool,
 ) {
-    let (tooltip, menu_status) = tray_status_strings(status, standby);
+    let (tooltip, menu_status) = tray_status_strings(status, standby, busy);
 
     if tray.last_tooltip != tooltip {
         let _ = tray.tray_icon.set_tooltip(Some(&tooltip));
@@ -4193,13 +4272,13 @@ fn draw_cpu_card(
         hovered_idx = draw_sparkline(ui, p, &cpu_hist, 25.0, 100.0, col, synced_hover);
         ui.add_space(4.0);
         ui.label(
-            egui::RichText::new(format!(
-                "Load {:.0}% • Mode: {}",
-                st.telemetry.cpu_util_pct,
-                perf_mode_label(st.telemetry.shift_mode)
-            ))
-            .size(11.5)
-            .color(p.text_muted),
+            egui::RichText::new(cpu_load_line(&st.telemetry))
+                .size(11.5)
+                .color(if st.telemetry.cpu_throttled {
+                    COL_UNCAPPED
+                } else {
+                    p.text_muted
+                }),
         );
         if let Some(os_pwr) = format_os_power(&st.telemetry) {
             ui.label(
@@ -4941,6 +5020,9 @@ mod tests {
                 os_autonomous_mode: None,
                 os_max_cpu_pct: None,
                 os_power_overlay: None,
+                cpu_freq_mhz: None,
+                cpu_perf_pct: None,
+                cpu_throttled: false,
             },
             auto_mode_enabled,
             noise_budget,
@@ -5053,6 +5135,7 @@ mod tests {
             latest_status: None,
             last_standby: None,
             last_error: None,
+            last_error_is_busy: false,
             last_action_msg: None,
             rules: TrayRulesConfig::default(),
             last_session: SessionContext::default(),
@@ -5447,17 +5530,107 @@ mod tests {
             last_trial_revert_reason: None,
             onboarding: None,
         };
-        assert_eq!(footer_connection_text(None, None), "Service not connected");
         assert_eq!(
-            footer_connection_text(None, Some(&sb)),
+            footer_connection_text(None, None, false),
+            "Service not connected"
+        );
+        assert_eq!(
+            footer_connection_text(None, Some(&sb), false),
             "Connected to Oxide EC service • Standby Mode (read-only)"
         );
         let st = sample_status(true, NoiseBudget::Balanced);
-        assert!(footer_connection_text(Some(&st), None).contains("Balanced"));
+        assert!(footer_connection_text(Some(&st), None, false).contains("Balanced"));
 
-        let (tip, menu) = tray_status_strings(None, Some(&sb));
+        let (tip, menu) = tray_status_strings(None, Some(&sb), false);
         assert_eq!(tip, "Oxide EC: Standby — Click to open Guided Onboarding");
         assert!(menu.contains("16V5EMS1.107"));
+    }
+
+    #[test]
+    fn busy_and_disconnected_strings_differ() {
+        // Busy pipe: alive but slow, never "not connected" / "disconnected".
+        assert_eq!(
+            footer_connection_text(None, None, true),
+            "Service busy — retrying..."
+        );
+        let (tip, menu) = tray_status_strings(None, None, true);
+        assert_eq!(tip, "Oxide EC: Service busy — retrying...");
+        assert_eq!(menu, tip);
+        let (title, detail) = disconnected_banner_text(Some("pipe stayed busy"), true);
+        assert_eq!(title, SERVICE_BUSY_TEXT);
+        assert!(!detail.contains("Start the"), "{detail}");
+
+        // Really down.
+        let (tip, menu) = tray_status_strings(None, None, false);
+        assert_eq!(tip, "Oxide EC: disconnected");
+        assert_eq!(menu, tip);
+        let (title, detail) = disconnected_banner_text(Some("daemon is not running"), false);
+        assert_eq!(title, "Service not running");
+        assert_eq!(detail, "daemon is not running");
+        let (_, detail) = disconnected_banner_text(None, false);
+        assert!(detail.starts_with("Start the msi-oxide-ec Windows service"));
+
+        // A live status always wins over a stale busy flag.
+        let st = sample_status(true, NoiseBudget::Balanced);
+        assert!(footer_connection_text(Some(&st), None, true).starts_with("Connected"));
+        assert!(tray_status_strings(Some(&st), None, true)
+            .0
+            .starts_with("Oxide EC: Auto"));
+
+        // `connection_busy` needs both an error and the busy flag.
+        let mut s = SharedState {
+            pipe_name: "x".into(),
+            latest_status: None,
+            last_standby: None,
+            last_error: None,
+            last_error_is_busy: true,
+            last_action_msg: None,
+            rules: TrayRulesConfig::default(),
+            last_session: SessionContext::default(),
+            last_hint: None,
+            quitting: false,
+            hwnd: None,
+            egui_ctx: None,
+            capabilities: None,
+            daemon_protocol_version: None,
+        };
+        assert!(!s.connection_busy());
+        s.last_error = Some("busy".into());
+        assert!(s.connection_busy());
+        s.last_error_is_busy = false;
+        assert!(!s.connection_busy());
+    }
+
+    #[test]
+    fn cpu_clock_and_throttle_helpers() {
+        let mut st = sample_status(true, NoiseBudget::Balanced);
+        st.telemetry.cpu_util_pct = 23.4;
+        assert!(!cpu_load_line(&st.telemetry).contains("GHz"));
+        assert!(cpu_throttle_banner(&st.telemetry).is_none());
+
+        assert_eq!(format_cpu_clock(1_470), "1.47 GHz");
+        assert_eq!(format_cpu_clock(200), "0.20 GHz");
+        st.telemetry.cpu_freq_mhz = Some(1_470);
+        let line = cpu_load_line(&st.telemetry);
+        assert!(line.starts_with("Load 23% • 1.47 GHz • Mode: "), "{line}");
+
+        st.telemetry.cpu_freq_mhz = Some(200);
+        st.telemetry.cpu_throttled = true;
+        let banner = cpu_throttle_banner(&st.telemetry).unwrap();
+        assert!(banner.contains("(0.20 GHz)"), "{banner}");
+        for needle in [
+            "DPTF",
+            "BD PROCHOT",
+            "Open the lid",
+            "Performance Mode",
+            "replug AC",
+        ] {
+            assert!(banner.contains(needle), "missing {needle:?}: {banner}");
+        }
+        st.telemetry.cpu_freq_mhz = None;
+        assert!(cpu_throttle_banner(&st.telemetry)
+            .unwrap()
+            .starts_with("CPU hardware-throttled:"));
     }
 
     #[test]

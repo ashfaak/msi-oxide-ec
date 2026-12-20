@@ -172,6 +172,26 @@ fn os_power_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
     }
 }
 
+/// `1.47 GHz (49%)`: live clock plus `% Processor Performance` of nominal.
+fn cpu_clock_line(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
+    let mhz = t.cpu_freq_mhz?;
+    let ghz = f64::from(mhz) / 1000.0;
+    Some(match t.cpu_perf_pct {
+        Some(p) => format!("{ghz:.2} GHz ({p:.0}%)"),
+        None => format!("{ghz:.2} GHz"),
+    })
+}
+
+/// One-line hardware-throttle warning with recovery steps.
+fn cpu_throttle_warning(t: &msi_ec_protocol::TelemetrySnapshot) -> String {
+    let clock = cpu_clock_line(t).map_or_else(String::new, |c| format!(" at {c}"));
+    format!(
+        "CPU clock{clock} is hardware-throttled far below what Windows requests \
+         (lid-closed DPTF or EC BD PROCHOT); recover: open the lid, switch Shift / \
+         Performance Mode, or unplug and replug AC"
+    )
+}
+
 fn power_line(s: &StatusSnapshot) -> String {
     let t = &s.telemetry;
     let source = if t.ac_online { "AC" } else { "Battery" };
@@ -230,6 +250,9 @@ pub fn render_status(s: &StatusSnapshot) -> String {
     let _ = writeln!(out, "msi-oxide-ec status");
     if let Some(w) = &s.state_warning {
         row(&mut out, "WARNING", w);
+    }
+    if t.cpu_throttled {
+        row(&mut out, "THROTTLED", cpu_throttle_warning(t));
     }
     if let Some(t) = &s.trial {
         let formula = match t.rpm_formula {
@@ -322,6 +345,9 @@ pub fn render_status(s: &StatusSnapshot) -> String {
         row(&mut out, "OS Power", os_pwr);
     }
     row(&mut out, "CPU Util", format!("{:.1}%", t.cpu_util_pct));
+    if let Some(clock) = cpu_clock_line(t) {
+        row(&mut out, "CPU Clock", clock);
+    }
     row(&mut out, "Presence", presence_name(s.presence));
     row(&mut out, "Budget", budget_name(s.noise_budget));
     row(
@@ -541,6 +567,9 @@ mod tests {
                 os_autonomous_mode: None,
                 os_max_cpu_pct: None,
                 os_power_overlay: None,
+                cpu_freq_mhz: None,
+                cpu_perf_pct: None,
+                cpu_throttled: false,
             },
             auto_mode_enabled: false,
             noise_budget: NoiseBudget::Quiet,
@@ -615,6 +644,34 @@ mod tests {
 
         s.auto_mode_enabled = false;
         assert!(render_status(&s).contains("no timer"));
+    }
+
+    #[test]
+    fn status_cpu_clock_and_throttle_rows() {
+        let mut s = status();
+        let out = render_status(&s);
+        assert!(!out.contains("CPU Clock"), "{out}");
+        assert!(!out.contains("THROTTLED"), "{out}");
+
+        s.telemetry.cpu_freq_mhz = Some(1_470);
+        s.telemetry.cpu_perf_pct = Some(49.0);
+        let out = render_status(&s);
+        assert!(out.contains("CPU Clock     1.47 GHz (49%)"), "{out}");
+        s.telemetry.cpu_perf_pct = None;
+        assert!(render_status(&s).contains("CPU Clock     1.47 GHz\n"));
+
+        s.telemetry.cpu_freq_mhz = Some(200);
+        s.telemetry.cpu_perf_pct = Some(7.0);
+        s.telemetry.cpu_throttled = true;
+        let out = render_status(&s);
+        let second = out.lines().nth(1).unwrap();
+        assert!(
+            second.starts_with("  THROTTLED     CPU clock at 0.20 GHz (7%)"),
+            "{out}"
+        );
+        for needle in ["DPTF", "BD PROCHOT", "open the lid", "replug AC"] {
+            assert!(second.contains(needle), "missing {needle:?}: {second}");
+        }
     }
 
     #[test]

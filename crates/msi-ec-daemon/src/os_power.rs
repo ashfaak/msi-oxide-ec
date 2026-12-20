@@ -186,27 +186,42 @@ impl WindowsOsPowerActuator {
     }
 }
 
+/// Loads `powrprof.dll` strictly from `%SystemRoot%\System32`
+/// (`LOAD_LIBRARY_SEARCH_SYSTEM32`), so the application directory, current
+/// directory and `PATH` are never searched (no DLL-planting/hijacking).
+#[cfg(windows)]
+fn load_powrprof_system32() -> windows::core::Result<windows::Win32::Foundation::HMODULE> {
+    use windows::core::w;
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+
+    // SAFETY: the file name is a static, NUL-terminated wide string and no
+    // file handle is passed. `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the
+    // search strictly to `%SystemRoot%\System32`. Each successful call adds a
+    // reference to the module; it is deliberately never `FreeLibrary`'d so
+    // function pointers resolved from it stay valid for the process lifetime.
+    unsafe { LoadLibraryExW(w!("powrprof.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) }
+}
+
 /// Reads the raw effective Windows Settings "Power mode" overlay GUID via the
 /// undocumented `PowerGetEffectiveOverlayScheme` / `PowerGetActualOverlayScheme`
 /// `powrprof.dll` exports (`None` when unavailable).
 #[cfg(windows)]
 fn read_raw_power_overlay() -> Option<windows::core::GUID> {
-    use windows::core::{s, w, GUID};
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::core::{s, GUID};
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
 
     /// `DWORD PowerGetEffectiveOverlayScheme(GUID *EffectiveOverlayGuid)` and
     /// `DWORD PowerGetActualOverlayScheme(GUID *ActualOverlayGuid)` (undocumented
     /// `powrprof.dll` exports, probed at runtime).
     type OverlayFn = unsafe extern "system" fn(*mut GUID) -> u32;
 
-    // SAFETY: `powrprof.dll` is a system DLL; the probed exports take a single
-    // out-pointer to a caller-owned GUID and return a Win32 error code. The
-    // module handle is intentionally never freed (it stays loaded for the
-    // process lifetime anyway because the PowrProf imports use it).
+    let module = load_powrprof_system32().ok()?;
+
+    // SAFETY: `module` is `powrprof.dll` loaded only from System32 and is
+    // never unloaded (see `load_powrprof_system32`), so the resolved pointer
+    // stays valid. The probed exports take a single out-pointer to a
+    // caller-owned GUID and return a Win32 error code.
     unsafe {
-        let module = GetModuleHandleW(w!("powrprof.dll"))
-            .ok()
-            .or_else(|| LoadLibraryW(w!("powrprof.dll")).ok())?;
         let proc = GetProcAddress(module, s!("PowerGetEffectiveOverlayScheme"))
             .or_else(|| GetProcAddress(module, s!("PowerGetActualOverlayScheme")))?;
         let f: OverlayFn = std::mem::transmute::<_, OverlayFn>(proc);
@@ -222,19 +237,20 @@ fn read_raw_power_overlay() -> Option<windows::core::GUID> {
 /// `PowerSetActiveOverlayScheme` `powrprof.dll` export (resolved at runtime).
 #[cfg(windows)]
 fn write_power_overlay(guid: &windows::core::GUID) -> Result<(), String> {
-    use windows::core::{s, w, GUID};
-    use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows::core::{s, GUID};
+    use windows::Win32::System::LibraryLoader::GetProcAddress;
 
     /// `DWORD PowerSetActiveOverlayScheme(const GUID *OverlaySchemeGuid)`.
     type SetOverlayFn = unsafe extern "system" fn(*const GUID) -> u32;
 
-    // SAFETY: `powrprof.dll` is a system DLL; the export takes a pointer to a
-    // caller-owned GUID that outlives the call and returns a Win32 error code.
+    let module = load_powrprof_system32()
+        .map_err(|e| format!("powrprof.dll not available from System32: {e}"))?;
+
+    // SAFETY: `module` is `powrprof.dll` loaded only from System32 and is
+    // never unloaded (see `load_powrprof_system32`), so the resolved pointer
+    // stays valid. The export takes a pointer to a caller-owned GUID that
+    // outlives the call and returns a Win32 error code.
     unsafe {
-        let module = GetModuleHandleW(w!("powrprof.dll"))
-            .ok()
-            .or_else(|| LoadLibraryW(w!("powrprof.dll")).ok())
-            .ok_or_else(|| "powrprof.dll not available".to_owned())?;
         let proc = GetProcAddress(module, s!("PowerSetActiveOverlayScheme"))
             .ok_or_else(|| "PowerSetActiveOverlayScheme not exported".to_owned())?;
         let f: SetOverlayFn = std::mem::transmute::<_, SetOverlayFn>(proc);

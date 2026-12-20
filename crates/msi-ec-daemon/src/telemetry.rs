@@ -1,7 +1,11 @@
 //! Session-0 safe OS sensors: no driver, no user session required.
 //!
+//! * [`PdhCpuSampler`]: frequency-scaled CPU utilisation (`% Processor
+//!   Utility`, as Task Manager shows it), `% Processor Performance` and the
+//!   live CPU clock from the Windows PDH `Processor Information` counters.
 //! * [`CpuLoadSampler`]: system-wide CPU utilisation from `GetSystemTimes`
 //!   deltas (`1 - Δidle / (Δkernel + Δuser)`; kernel time includes idle).
+//!   Fallback whenever PDH is unavailable or not yet primed.
 //! * [`PowerSampler`]: `ac_online` / `battery_pct` from `GetSystemPowerStatus`
 //!   (instant), plus `charge_rate_mw` from `root\WMI` → `BatteryStatus`,
 //!   polled on a dedicated COM worker thread so a slow WMI provider never
@@ -33,6 +37,10 @@ pub struct OsSample {
     pub cpu_util_pct: f32,
     /// Cached battery wear data (all `None` when unknown).
     pub battery_health: BatteryHealth,
+    /// Actual live CPU clock (MHz); `None` when unknown.
+    pub cpu_freq_mhz: Option<u32>,
+    /// `% Processor Performance` (actual clock as % of nominal); `None` when unknown.
+    pub cpu_perf_pct: Option<f32>,
 }
 
 impl Default for OsSample {
@@ -43,8 +51,38 @@ impl Default for OsSample {
             charge_rate_mw: 0,
             cpu_util_pct: 0.0,
             battery_health: BatteryHealth::default(),
+            cpu_freq_mhz: None,
+            cpu_perf_pct: None,
         }
     }
+}
+
+/// Clock below which the CPU counts as hardware-throttled (MHz).
+const THROTTLED_FREQ_MHZ: u32 = 600;
+/// `% Processor Performance` below which the CPU counts as hardware-throttled.
+const THROTTLED_PERF_PCT: f32 = 25.0;
+/// An OS max-processor-state cap below this (%) explains a low clock by itself.
+const OS_CAP_EXPLAINS_THROTTLE_PCT: u8 = 35;
+/// Busy time (`GetSystemTimes`, %) required before a slow clock counts:
+/// modern laptops legitimately idle at 400–550 MHz.
+const THROTTLED_MIN_BUSY_PCT: f32 = 50.0;
+
+/// `true` when the live CPU clock is far below anything Windows asked for:
+/// under 25% of nominal (or under 600 MHz) while the CPU is at least 50%
+/// busy and the OS maximum processor state is unknown or at least 35%.
+/// That points at a firmware / EC clamp (lid-closed DPTF, BD PROCHOT)
+/// rather than the power plan or plain idling.
+/// Zero / unknown readings never count as throttled.
+pub fn is_cpu_hw_throttled(
+    cpu_freq_mhz: Option<u32>,
+    cpu_perf_pct: Option<f32>,
+    os_max_cpu_pct: Option<u8>,
+    cpu_busy_pct: f32,
+) -> bool {
+    let slow = cpu_perf_pct.is_some_and(|p| p > 0.0 && p < THROTTLED_PERF_PCT)
+        || cpu_freq_mhz.is_some_and(|f| f > 0 && f < THROTTLED_FREQ_MHZ);
+    slow && cpu_busy_pct >= THROTTLED_MIN_BUSY_PCT
+        && os_max_cpu_pct.is_none_or(|m| m >= OS_CAP_EXPLAINS_THROTTLE_PCT)
 }
 
 /// Aggregated battery wear data across every battery in the system.
@@ -459,6 +497,299 @@ fn read_cpu_times() -> std::io::Result<CpuTimes> {
         std::io::ErrorKind::Unsupported,
         "GetSystemTimes is Windows-only",
     ))
+}
+
+// ---------------------------------------------------------------------------
+// PDH: frequency-aware utilisation + live clock
+// ---------------------------------------------------------------------------
+
+/// One [`PdhCpuSampler`] reading; each field is `None` while its counter is
+/// missing on this Windows build or not yet primed.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PdhCpuReading {
+    /// `% Processor Utility`, clamped to `0.0..=100.0`.
+    pub util_pct: Option<f32>,
+    /// `% Processor Performance` (may exceed 100 while boosting).
+    pub perf_pct: Option<f32>,
+    /// Live CPU clock (MHz).
+    pub freq_mhz: Option<u32>,
+}
+
+/// Live clock (MHz): `Actual Frequency` when present, else nominal
+/// `Processor Frequency` scaled by `% Processor Performance`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn derive_freq_mhz(
+    actual: Option<f64>,
+    nominal: Option<f64>,
+    perf_pct: Option<f64>,
+) -> Option<u32> {
+    let mhz = actual
+        .filter(|v| *v > 0.0)
+        .or_else(|| Some(nominal? * perf_pct? / 100.0))?;
+    (mhz.is_finite() && mhz > 0.0).then(|| mhz.round().min(f64::from(u32::MAX)) as u32)
+}
+
+#[cfg(windows)]
+mod pdh {
+    //! Minimal `pdh.dll` binding resolved at runtime (no extra crates).
+
+    use std::ffi::c_void;
+
+    use windows::core::{s, w};
+    use windows::Win32::System::LibraryLoader::{
+        GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+
+    /// `PDH_HQUERY` / `PDH_HCOUNTER`.
+    pub(super) type Handle = *mut c_void;
+
+    /// `PDH_FMT_DOUBLE`.
+    pub(super) const FMT_DOUBLE: u32 = 0x0000_0200;
+    /// `PDH_FMT_NOCAP100`: `% Processor Performance` / `Utility` may exceed 100.
+    pub(super) const FMT_NOCAP100: u32 = 0x0000_8000;
+    /// `PDH_CSTATUS_VALID_DATA` / `PDH_CSTATUS_NEW_DATA`.
+    const CSTATUS_VALID_DATA: u32 = 0;
+    const CSTATUS_NEW_DATA: u32 = 1;
+
+    /// `PDH_FMT_COUNTERVALUE` with the union read as its `doubleValue` arm
+    /// (the `f64` member gives the struct the union's size and alignment).
+    #[repr(C)]
+    #[derive(Debug, Default)]
+    pub(super) struct FmtCounterValue {
+        pub c_status: u32,
+        pub double_value: f64,
+    }
+
+    impl FmtCounterValue {
+        pub(super) fn valid(&self) -> Option<f64> {
+            (matches!(self.c_status, CSTATUS_VALID_DATA | CSTATUS_NEW_DATA)
+                && self.double_value.is_finite()
+                && self.double_value >= 0.0)
+                .then_some(self.double_value)
+        }
+    }
+
+    /// `FARPROC` payload returned by `GetProcAddress`.
+    type RawProc = unsafe extern "system" fn() -> isize;
+    type OpenQueryFn = unsafe extern "system" fn(*const u16, usize, *mut Handle) -> u32;
+    type AddCounterFn = unsafe extern "system" fn(Handle, *const u16, usize, *mut Handle) -> u32;
+    type CollectFn = unsafe extern "system" fn(Handle) -> u32;
+    type FormattedValueFn =
+        unsafe extern "system" fn(Handle, u32, *mut u32, *mut FmtCounterValue) -> u32;
+    type CloseQueryFn = unsafe extern "system" fn(Handle) -> u32;
+
+    /// Resolved `pdh.dll` entry points.
+    #[derive(Debug, Clone, Copy)]
+    pub(super) struct Api {
+        pub open_query: OpenQueryFn,
+        pub add_english_counter: AddCounterFn,
+        pub collect: CollectFn,
+        pub formatted_value: FormattedValueFn,
+        pub close_query: CloseQueryFn,
+    }
+
+    impl Api {
+        pub(super) fn load() -> Option<Self> {
+            // SAFETY: `LOAD_LIBRARY_SEARCH_SYSTEM32` restricts the search to
+            // `%SystemRoot%\System32` only, so a planted `pdh.dll` next to the
+            // (SYSTEM) service binary or on PATH can never be picked up. Each
+            // successful `LoadLibraryExW` increments the module's reference
+            // count, which is intentionally never released: the resolved
+            // function pointers stored in `Api` must stay valid for as long
+            // as any sampler (or its `Drop`) can call them. Each pointer is
+            // transmuted to its documented `pdh.h` signature.
+            unsafe {
+                let module =
+                    LoadLibraryExW(w!("pdh.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+                let open = GetProcAddress(module, s!("PdhOpenQueryW"))?;
+                let add = GetProcAddress(module, s!("PdhAddEnglishCounterW"))?;
+                let collect = GetProcAddress(module, s!("PdhCollectQueryData"))?;
+                let formatted = GetProcAddress(module, s!("PdhGetFormattedCounterValue"))?;
+                let close = GetProcAddress(module, s!("PdhCloseQuery"))?;
+                Some(Self {
+                    open_query: std::mem::transmute::<RawProc, OpenQueryFn>(open),
+                    add_english_counter: std::mem::transmute::<RawProc, AddCounterFn>(add),
+                    collect: std::mem::transmute::<RawProc, CollectFn>(collect),
+                    formatted_value: std::mem::transmute::<RawProc, FormattedValueFn>(formatted),
+                    close_query: std::mem::transmute::<RawProc, CloseQueryFn>(close),
+                })
+            }
+        }
+    }
+}
+
+/// English (locale-independent) counter paths.
+#[cfg(windows)]
+const PDH_UTILITY: &str = r"\Processor Information(_Total)\% Processor Utility";
+#[cfg(windows)]
+const PDH_PERFORMANCE: &str = r"\Processor Information(_Total)\% Processor Performance";
+#[cfg(windows)]
+const PDH_ACTUAL_FREQ: &str = r"\Processor Information(_Total)\Actual Frequency";
+#[cfg(windows)]
+const PDH_NOMINAL_FREQ: &str = r"\Processor Information(_Total)\Processor Frequency";
+
+/// Windows PDH sampler for frequency-scaled utilisation and the live clock.
+///
+/// Owns one persistent `PDH_HQUERY` (closed on drop). Rate counters need two
+/// collections: [`new`](Self::new) primes the query, so the first
+/// [`sample`](Self::sample) taken a few hundred ms (or one tick) later is
+/// valid. Until then fields read `None` (PDH reports `PDH_INVALID_DATA`).
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct PdhCpuSampler {
+    api: pdh::Api,
+    query: pdh::Handle,
+    utility: Option<pdh::Handle>,
+    performance: Option<pdh::Handle>,
+    actual_freq: Option<pdh::Handle>,
+    nominal_freq: Option<pdh::Handle>,
+    collect_warned: bool,
+}
+
+// SAFETY: the PDH query / counter handles are plain process-wide handles
+// (not thread-affine), exclusively owned by this sampler and only ever used
+// through `&mut self` (or `Drop`), so moving the sampler to another thread
+// cannot introduce concurrent access. `Sync` is deliberately not implemented.
+#[cfg(windows)]
+unsafe impl Send for PdhCpuSampler {}
+
+#[cfg(windows)]
+impl PdhCpuSampler {
+    /// Opens the query, adds every available counter and primes it.
+    /// `None` when `pdh.dll` or every counter is unavailable.
+    pub fn new() -> Option<Self> {
+        let Some(api) = pdh::Api::load() else {
+            debug!("pdh.dll unavailable; CPU utility / clock counters disabled");
+            return None;
+        };
+        let mut query: pdh::Handle = std::ptr::null_mut();
+        // SAFETY: null data source (live data), valid out-pointer.
+        let status = unsafe { (api.open_query)(std::ptr::null(), 0, &mut query) };
+        if status != 0 || query.is_null() {
+            debug!("PdhOpenQueryW failed: {status:#010x}");
+            return None;
+        }
+        let mut sampler = Self {
+            api,
+            query,
+            utility: None,
+            performance: None,
+            actual_freq: None,
+            nominal_freq: None,
+            collect_warned: false,
+        };
+        sampler.utility = sampler.add_counter(PDH_UTILITY);
+        sampler.performance = sampler.add_counter(PDH_PERFORMANCE);
+        sampler.actual_freq = sampler.add_counter(PDH_ACTUAL_FREQ);
+        sampler.nominal_freq = sampler.add_counter(PDH_NOMINAL_FREQ);
+        if sampler.utility.is_none()
+            && sampler.performance.is_none()
+            && sampler.actual_freq.is_none()
+            && sampler.nominal_freq.is_none()
+        {
+            debug!("no PDH Processor Information counters; falling back to GetSystemTimes");
+            return None; // Drop closes the query.
+        }
+        // Priming collection: rate counters only become valid after a second one.
+        // SAFETY: live query owned by `sampler`.
+        let _ = unsafe { (sampler.api.collect)(sampler.query) };
+        info!(
+            utility = sampler.utility.is_some(),
+            performance = sampler.performance.is_some(),
+            actual_frequency = sampler.actual_freq.is_some(),
+            nominal_frequency = sampler.nominal_freq.is_some(),
+            "PDH CPU counters"
+        );
+        Some(sampler)
+    }
+
+    fn add_counter(&self, path: &str) -> Option<pdh::Handle> {
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut counter: pdh::Handle = std::ptr::null_mut();
+        // SAFETY: live query, NUL-terminated path outliving the call, valid
+        // out-pointer. The counter handle is owned by (and closed with) the query.
+        let status =
+            unsafe { (self.api.add_english_counter)(self.query, wide.as_ptr(), 0, &mut counter) };
+        if status != 0 || counter.is_null() {
+            debug!("PDH counter {path} unavailable: {status:#010x}");
+            return None;
+        }
+        Some(counter)
+    }
+
+    fn value(&self, counter: Option<pdh::Handle>) -> Option<f64> {
+        let counter = counter?;
+        let mut value = pdh::FmtCounterValue::default();
+        // SAFETY: counter belongs to the live query; valid out-struct of the
+        // documented `PDH_FMT_COUNTERVALUE` size/alignment; null type pointer
+        // is allowed. Not-yet-primed counters return `PDH_INVALID_DATA`.
+        let status = unsafe {
+            (self.api.formatted_value)(
+                counter,
+                pdh::FMT_DOUBLE | pdh::FMT_NOCAP100,
+                std::ptr::null_mut(),
+                &mut value,
+            )
+        };
+        if status != 0 {
+            return None;
+        }
+        value.valid()
+    }
+
+    /// Collects and formats every counter. Missing or unprimed counters read
+    /// `None`; never panics.
+    pub fn sample(&mut self) -> PdhCpuReading {
+        // SAFETY: live query owned by `self`.
+        let status = unsafe { (self.api.collect)(self.query) };
+        if status != 0 {
+            if !self.collect_warned {
+                warn!("PdhCollectQueryData failed: {status:#010x}; using GetSystemTimes");
+                self.collect_warned = true;
+            }
+            return PdhCpuReading::default();
+        }
+        let perf = self.value(self.performance);
+        PdhCpuReading {
+            util_pct: self.value(self.utility).map(|v| v.clamp(0.0, 100.0) as f32),
+            perf_pct: perf.map(|v| v as f32),
+            freq_mhz: derive_freq_mhz(
+                self.value(self.actual_freq),
+                self.value(self.nominal_freq),
+                perf,
+            ),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for PdhCpuSampler {
+    fn drop(&mut self) {
+        // SAFETY: the query is owned exclusively by `self` and closed exactly
+        // once here (this also frees its counters). `pdh.dll` is never
+        // unloaded, so `close_query` is still a valid function pointer.
+        let _ = unsafe { (self.api.close_query)(self.query) };
+    }
+}
+
+/// PDH is Windows-only: this stub never constructs.
+#[cfg(not(windows))]
+#[derive(Debug)]
+pub struct PdhCpuSampler {
+    _private: (),
+}
+
+#[cfg(not(windows))]
+impl PdhCpuSampler {
+    /// Always `None` off Windows.
+    pub fn new() -> Option<Self> {
+        None
+    }
+
+    /// Always empty off Windows.
+    pub fn sample(&mut self) -> PdhCpuReading {
+        PdhCpuReading::default()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -890,9 +1221,11 @@ mod battery_wmi {
 // Composite native sensors
 // ---------------------------------------------------------------------------
 
-/// Real OS sensors: [`CpuLoadSampler`] + [`PowerSampler`].
+/// Real OS sensors: [`PdhCpuSampler`] (with [`CpuLoadSampler`] fallback) +
+/// [`PowerSampler`].
 #[derive(Debug)]
 pub struct NativeSensors {
+    pdh: Option<PdhCpuSampler>,
     cpu: CpuLoadSampler,
     power: PowerSampler,
 }
@@ -901,6 +1234,7 @@ impl NativeSensors {
     /// `use_wmi = false` keeps CPU/AC/battery real but pins the charge rate to 0.
     pub fn new(use_wmi: bool) -> Self {
         Self {
+            pdh: PdhCpuSampler::new(),
             cpu: CpuLoadSampler::new(),
             power: PowerSampler::new(use_wmi),
         }
@@ -910,12 +1244,24 @@ impl NativeSensors {
 impl OsSensors for NativeSensors {
     fn sample(&mut self) -> OsSample {
         let p = self.power.power_status();
+        let pdh = self
+            .pdh
+            .as_mut()
+            .map(PdhCpuSampler::sample)
+            .unwrap_or_default();
+        let fallback_util = self.cpu.sample();
         OsSample {
             ac_online: p.ac_online,
             battery_pct: p.battery_pct,
             charge_rate_mw: self.power.charge_rate_mw(),
-            cpu_util_pct: self.cpu.sample(),
+            // Always GetSystemTimes busy time, never PDH `% Processor
+            // Utility`: Utility scales with clock speed, so a CPU pinned at
+            // 200 MHz under 100% load reads ~7% (looks idle to auto mode)
+            // and it saturates at 100% from ~60% busy under Turbo Boost.
+            cpu_util_pct: fallback_util,
             battery_health: self.power.battery_health(),
+            cpu_freq_mhz: pdh.freq_mhz,
+            cpu_perf_pct: pdh.perf_pct,
         }
     }
 }
@@ -1068,5 +1414,90 @@ mod tests {
         let mut n = NativeSensors::new(false);
         let s = n.sample();
         assert_eq!(s.charge_rate_mw, 0);
+        assert!((0.0..=100.0).contains(&s.cpu_util_pct), "{s:?}");
+    }
+
+    #[test]
+    fn hw_throttle_detection() {
+        // Normal clocks: never throttled, whatever the OS cap.
+        assert!(!is_cpu_hw_throttled(
+            Some(2_800),
+            Some(98.0),
+            Some(100),
+            100.0
+        ));
+        assert!(!is_cpu_hw_throttled(Some(1_470), Some(49.0), None, 100.0));
+        // Unknown / zero readings never count.
+        assert!(!is_cpu_hw_throttled(None, None, None, 100.0));
+        assert!(!is_cpu_hw_throttled(Some(0), Some(0.0), Some(100), 100.0));
+        // Low perf % alone (incident: ~200 MHz of a 2.8 GHz base).
+        assert!(is_cpu_hw_throttled(None, Some(7.0), Some(100), 100.0));
+        assert!(is_cpu_hw_throttled(None, Some(24.9), None, 100.0));
+        assert!(!is_cpu_hw_throttled(None, Some(25.0), None, 100.0));
+        // Low MHz alone.
+        assert!(is_cpu_hw_throttled(Some(200), None, Some(100), 100.0));
+        assert!(is_cpu_hw_throttled(Some(599), Some(60.0), None, 100.0));
+        assert!(!is_cpu_hw_throttled(Some(600), None, None, 100.0));
+        // An OS max-processor-state cap below 35% explains the low clock.
+        assert!(!is_cpu_hw_throttled(Some(200), Some(7.0), Some(30), 100.0));
+        assert!(!is_cpu_hw_throttled(Some(200), Some(7.0), Some(34), 100.0));
+        assert!(is_cpu_hw_throttled(Some(200), Some(7.0), Some(35), 100.0));
+    }
+
+    #[test]
+    fn hw_throttle_requires_busy_load() {
+        // Idle laptop parked at 450 MHz: a slow clock alone is not a clamp.
+        assert!(!is_cpu_hw_throttled(Some(450), Some(15.0), Some(100), 5.0));
+        assert!(!is_cpu_hw_throttled(Some(450), Some(15.0), None, 49.9));
+        // Stuck laptop: 200 MHz while fully busy.
+        assert!(is_cpu_hw_throttled(Some(200), Some(6.7), Some(100), 100.0));
+        assert!(is_cpu_hw_throttled(Some(200), Some(6.7), None, 50.0));
+        // OS-capped at 20% max processor state: explained, even fully busy.
+        assert!(!is_cpu_hw_throttled(Some(200), Some(6.7), Some(20), 100.0));
+    }
+
+    #[test]
+    fn freq_derivation() {
+        // Actual Frequency wins when present.
+        assert_eq!(
+            derive_freq_mhz(Some(1_470.4), Some(3_000.0), Some(10.0)),
+            Some(1_470)
+        );
+        // Fallback: nominal * perf%.
+        assert_eq!(
+            derive_freq_mhz(None, Some(3_000.0), Some(49.0)),
+            Some(1_470)
+        );
+        assert_eq!(
+            derive_freq_mhz(Some(0.0), Some(2_800.0), Some(7.0)),
+            Some(196)
+        );
+        // Missing pieces / zero results are unknown.
+        assert_eq!(derive_freq_mhz(None, Some(3_000.0), None), None);
+        assert_eq!(derive_freq_mhz(None, None, Some(50.0)), None);
+        assert_eq!(derive_freq_mhz(None, Some(3_000.0), Some(0.0)), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pdh_sampler_live_smoke() {
+        let Some(mut pdh) = PdhCpuSampler::new() else {
+            return; // PDH / Processor Information counters absent on this host.
+        };
+        std::thread::sleep(Duration::from_millis(250));
+        let r = pdh.sample();
+        if let Some(u) = r.util_pct {
+            assert!((0.0..=100.0).contains(&u), "{r:?}");
+        }
+        if let Some(p) = r.perf_pct {
+            assert!((0.0..1_000.0).contains(&p), "{r:?}");
+        }
+        if let Some(f) = r.freq_mhz {
+            assert!((50..=10_000).contains(&f), "{r:?}");
+        }
+        // Repeated samples keep working and drop cleanly.
+        std::thread::sleep(Duration::from_millis(250));
+        let _ = pdh.sample();
+        drop(pdh);
     }
 }

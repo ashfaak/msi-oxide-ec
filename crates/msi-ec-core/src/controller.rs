@@ -387,6 +387,9 @@ impl<B: EcBackend> EcController<B> {
             os_autonomous_mode: None,
             os_max_cpu_pct: None,
             os_power_overlay: None,
+            cpu_freq_mhz: None,
+            cpu_perf_pct: None,
+            cpu_throttled: false,
         })
     }
 
@@ -859,6 +862,9 @@ mod tests {
                 os_autonomous_mode: None,
                 os_max_cpu_pct: None,
                 os_power_overlay: None,
+                cpu_freq_mhz: None,
+                cpu_perf_pct: None,
+                cpu_throttled: false,
             }
         );
         // Undecodable preference bytes read as None without failing telemetry.

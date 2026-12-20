@@ -121,6 +121,8 @@ fn start_daemon(
         charge_rate_mw: 1_000,
         cpu_util_pct: 12.0,
         battery_health: Default::default(),
+        cpu_freq_mhz: None,
+        cpu_perf_pct: None,
     });
     // Long tick: nothing but our own requests touches the EC, so the
     // register-poking assertions below are race-free.
@@ -615,6 +617,8 @@ fn start_standby_daemon(
         charge_rate_mw: 1_000,
         cpu_util_pct: 12.0,
         battery_health: Default::default(),
+        cpu_freq_mhz: None,
+        cpu_perf_pct: None,
     });
     let mut opts = RuntimeOptions::hermetic(pipe.clone(), cfg_path, Duration::from_secs(600));
     opts.boards_dir = Some(boards_dir);

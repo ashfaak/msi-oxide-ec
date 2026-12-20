@@ -286,6 +286,17 @@ pub struct TelemetrySnapshot {
     /// `"best_power_efficiency"`, `"best_performance"` or `"custom"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub os_power_overlay: Option<String>,
+    /// Actual live CPU clock (MHz); `None` when the OS counter is unavailable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_freq_mhz: Option<u32>,
+    /// `% Processor Performance`: actual clock as a percentage of the nominal
+    /// base clock (may exceed 100 while turbo boosting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_perf_pct: Option<f32>,
+    /// `true` when the CPU clock is severely throttled below what Windows asks
+    /// for (e.g. lid-closed DPTF or EC BD PROCHOT).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cpu_throttled: bool,
 }
 
 /// Full daemon status: telemetry plus policy state.
@@ -825,6 +836,9 @@ mod tests {
             os_autonomous_mode: None,
             os_max_cpu_pct: None,
             os_power_overlay: None,
+            cpu_freq_mhz: None,
+            cpu_perf_pct: None,
+            cpu_throttled: false,
         }
     }
 
@@ -1124,6 +1138,32 @@ mod tests {
         assert_eq!(back.os_max_cpu_pct, None);
         assert_eq!(back.os_power_overlay, None);
         assert_eq!(back, without);
+    }
+
+    #[test]
+    fn cpu_clock_and_throttle_roundtrip_and_backward_compatible() {
+        let with = TelemetrySnapshot {
+            cpu_freq_mhz: Some(1470),
+            cpu_perf_pct: Some(49.0),
+            cpu_throttled: true,
+            ..sample_telemetry()
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["cpu_freq_mhz"], 1470);
+        assert_eq!(v["cpu_perf_pct"], 49.0);
+        assert_eq!(v["cpu_throttled"], true);
+        roundtrip(&with);
+
+        // Omitted when unknown / not throttled; an older daemon payload
+        // without the keys parses with the defaults.
+        let without = sample_telemetry();
+        let v = serde_json::to_value(&without).unwrap();
+        for k in ["cpu_freq_mhz", "cpu_perf_pct", "cpu_throttled"] {
+            assert!(v.get(k).is_none(), "{k}");
+        }
+        let back: TelemetrySnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(back, without);
+        assert!(!back.cpu_throttled);
     }
 
     #[test]

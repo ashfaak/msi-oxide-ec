@@ -11,7 +11,9 @@ use std::time::Duration;
 use msi_ec_protocol::{decode_line, encode_line, Request, Response, MAX_LINE_BYTES};
 
 pub const PIPE_PREFIX: &str = r"\\.\pipe\";
-pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long to wait for a free pipe instance before reporting
+/// [`PipeError::Busy`]; generous because a busy daemon is alive, just slow.
+pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug)]
 pub enum PipeError {
@@ -51,6 +53,60 @@ impl fmt::Display for PipeError {
 }
 
 impl std::error::Error for PipeError {}
+
+impl PipeError {
+    /// The daemon is running but every pipe instance stayed busy: retry
+    /// rather than reporting the service as down.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, PipeError::Busy(..))
+    }
+}
+
+/// A failed [`call_ok_typed`], keeping "busy" distinguishable from every
+/// other failure (not running, access denied, I/O, daemon error reply).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClientError {
+    /// The daemon's pipe stayed busy (see [`PipeError::is_busy`]).
+    Busy(String),
+    /// Any other failure, as a human-readable message.
+    Failed(String),
+}
+
+impl ClientError {
+    pub fn is_busy(&self) -> bool {
+        matches!(self, ClientError::Busy(_))
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            ClientError::Busy(m) | ClientError::Failed(m) => m,
+        }
+    }
+
+    pub fn into_message(self) -> String {
+        match self {
+            ClientError::Busy(m) | ClientError::Failed(m) => m,
+        }
+    }
+}
+
+impl fmt::Display for ClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+impl From<PipeError> for ClientError {
+    fn from(e: PipeError) -> Self {
+        if e.is_busy() {
+            ClientError::Busy(e.to_string())
+        } else {
+            ClientError::Failed(e.to_string())
+        }
+    }
+}
 
 impl From<io::Error> for PipeError {
     fn from(e: io::Error) -> Self {
@@ -183,18 +239,38 @@ pub fn connect_and_call(
     Err(PipeError::NotRunning(pipe.to_owned()))
 }
 
-/// Sends a request and surfaces `Response::Error` as `Err(String)`.
-pub fn call_ok(pipe: &str, req: &Request) -> Result<Response, String> {
-    let resp = connect_and_call(pipe, DEFAULT_BUSY_TIMEOUT, req).map_err(|e| e.to_string())?;
-    match resp {
-        Response::Error(err) => Err(err.to_string()),
+/// Sends a request and surfaces `Response::Error` as `Err`, keeping a busy
+/// pipe distinguishable via [`ClientError::is_busy`].
+pub fn call_ok_typed(pipe: &str, req: &Request) -> Result<Response, ClientError> {
+    match connect_and_call(pipe, DEFAULT_BUSY_TIMEOUT, req)? {
+        Response::Error(err) => Err(ClientError::Failed(err.to_string())),
         other => Ok(other),
     }
+}
+
+/// Sends a request and surfaces `Response::Error` as `Err(String)`.
+pub fn call_ok(pipe: &str, req: &Request) -> Result<Response, String> {
+    call_ok_typed(pipe, req).map_err(ClientError::into_message)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_is_distinguishable_from_not_running() {
+        let busy = PipeError::Busy(r"\\.\pipe\x".into(), DEFAULT_BUSY_TIMEOUT);
+        assert!(busy.is_busy());
+        let e = ClientError::from(busy);
+        assert!(e.is_busy());
+        assert!(e.message().contains("busy"), "{e}");
+
+        let down = ClientError::from(PipeError::NotRunning(r"\\.\pipe\x".into()));
+        assert!(!down.is_busy());
+        assert!(down.to_string().contains("not running"), "{down}");
+        assert!(!PipeError::Disconnected.is_busy());
+        assert_eq!(DEFAULT_BUSY_TIMEOUT, Duration::from_secs(5));
+    }
 
     #[test]
     fn validates_local_pipe_paths_only() {

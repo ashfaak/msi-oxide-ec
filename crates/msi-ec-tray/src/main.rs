@@ -179,6 +179,10 @@ fn post_thread_msg(tid: u32, msg: u32) {
     }
 }
 
+/// Consecutive failed status polls before the pollers blank the last good
+/// status (and the tray icon shows "disconnected").
+const STATUS_ERROR_GRACE: u8 = 3;
+
 fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
     std::thread::spawn(move || {
         let mut last_hint_eval = Instant::now() - Duration::from_secs(60);
@@ -194,7 +198,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                 break;
             }
 
-            let egui_ctx = match pipe_client::call_ok(&pipe, &Request::GetStatus) {
+            let egui_ctx = match pipe_client::call_ok_typed(&pipe, &Request::GetStatus) {
                 Ok(Response::Status(st)) => {
                     consecutive_errors = 0;
                     let caps_key = st
@@ -220,6 +224,7 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                     g.latest_status = Some(st);
                     g.last_standby = None;
                     g.last_error = None;
+                    g.last_error_is_busy = false;
                     if let Some((proto, caps)) = info {
                         caps_resolved = true;
                         last_caps_key = caps_key;
@@ -236,22 +241,30 @@ fn spawn_dashboard_poller(shared: Arc<Mutex<SharedState>>) {
                     g.latest_status = None;
                     g.last_standby = Some(sb);
                     g.last_error = None;
+                    g.last_error_is_busy = false;
                     g.capabilities = None;
                     g.egui_ctx.clone()
                 }
-                Ok(_) => shared.lock().unwrap().egui_ctx.clone(),
+                Ok(_) => {
+                    consecutive_errors = 0;
+                    shared.lock().unwrap().egui_ctx.clone()
+                }
                 Err(e) => {
                     consecutive_errors = consecutive_errors.saturating_add(1);
-                    caps_resolved = false;
-                    last_caps_key = None;
                     let mut g = shared.lock().unwrap();
-                    if consecutive_errors >= 2 {
+                    // Transient failures (busy pipe, slow EC read) keep the
+                    // last good state on screen; only a sustained outage
+                    // blanks it.
+                    if consecutive_errors >= STATUS_ERROR_GRACE {
+                        caps_resolved = false;
+                        last_caps_key = None;
                         g.latest_status = None;
+                        g.last_standby = None;
+                        g.capabilities = None;
+                        g.daemon_protocol_version = None;
                     }
-                    g.last_error = Some(e);
-                    g.last_standby = None;
-                    g.capabilities = None;
-                    g.daemon_protocol_version = None;
+                    g.last_error_is_busy = e.is_busy();
+                    g.last_error = Some(e.into_message());
                     g.egui_ctx.clone()
                 }
             };
@@ -282,6 +295,7 @@ fn spawn_tray_host_poller(shared: Arc<Mutex<SharedState>>, ui_tid: u32) {
         let mut last_rules_mtime = TrayRulesConfig::rules_path()
             .and_then(|p| std::fs::metadata(p).ok())
             .and_then(|m| m.modified().ok());
+        let mut consecutive_errors: u8 = 0;
         loop {
             let (pipe, mut rules, quitting) = {
                 let g = shared.lock().unwrap();
@@ -291,25 +305,34 @@ fn spawn_tray_host_poller(shared: Arc<Mutex<SharedState>>, ui_tid: u32) {
                 break;
             }
 
-            match pipe_client::call_ok(&pipe, &Request::GetStatus) {
+            match pipe_client::call_ok_typed(&pipe, &Request::GetStatus) {
                 Ok(Response::Status(st)) => {
+                    consecutive_errors = 0;
                     let mut g = shared.lock().unwrap();
                     g.latest_status = Some(st);
                     g.last_standby = None;
                     g.last_error = None;
+                    g.last_error_is_busy = false;
                 }
                 Ok(Response::Standby(sb)) => {
+                    consecutive_errors = 0;
                     let mut g = shared.lock().unwrap();
                     g.latest_status = None;
                     g.last_standby = Some(sb);
                     g.last_error = None;
+                    g.last_error_is_busy = false;
                 }
                 Ok(_) => {}
                 Err(e) => {
+                    consecutive_errors = consecutive_errors.saturating_add(1);
                     let mut g = shared.lock().unwrap();
-                    g.last_error = Some(e);
-                    g.latest_status = None;
-                    g.last_standby = None;
+                    // A transient timeout must not flip the icon to disconnected.
+                    if consecutive_errors >= STATUS_ERROR_GRACE {
+                        g.latest_status = None;
+                        g.last_standby = None;
+                    }
+                    g.last_error_is_busy = e.is_busy();
+                    g.last_error = Some(e.into_message());
                 }
             }
             post_thread_msg(ui_tid, WM_APP_SYNC_TRAY);
@@ -961,15 +984,16 @@ fn run_tray_host(pipe: String, start_minimized: bool) -> ExitCode {
     // SAFETY: standard blocking Win32 message pump on the tray owner thread.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
         if msg.message == WM_APP_SYNC_TRAY {
-            let (status, standby, vs) = {
+            let (status, standby, vs, busy) = {
                 let g = shared.lock().unwrap();
                 (
                     g.latest_status.clone(),
                     g.last_standby.clone(),
                     g.visual_state(),
+                    g.connection_busy(),
                 )
             };
-            ui::sync_tray_handles(&mut tray, status.as_ref(), standby.as_ref(), vs);
+            ui::sync_tray_handles(&mut tray, status.as_ref(), standby.as_ref(), vs, busy);
         } else if msg.message == WM_APP_OPEN_DASHBOARD {
             open_or_focus_dashboard(&pipe);
         } else if msg.message == WM_APP_SHOW_MENU {

@@ -716,9 +716,12 @@ impl AutoModeEngine {
                 } else if now - at < cfg.min_shift_dwell_secs {
                     reasons.push("shift change deferred (dwell)".into());
                     false
-                } else if s.cpu_util_pct >= cfg.high_load_cpu_pct
-                    && shift_target != ShiftMode::HighPerformance
+                } else if s.cpu_util_pct >= cfg.high_load_cpu_pct && rank(shift_target) < rank(prev)
                 {
+                    // Only *relaxing* is held off mid-burst. Stepping up (e.g.
+                    // Silent -> Balanced under sustained load) must never be
+                    // deferred here, or a high-load machine deadlocks in a
+                    // low Shift mode for as long as the load lasts.
                     reasons.push("shift change deferred (mid-burst)".into());
                     false
                 } else {
@@ -1176,7 +1179,7 @@ mod tests {
     }
 
     #[test]
-    fn shift_dwell_defers_upgrades_and_mid_burst_changes() {
+    fn shift_dwell_defers_upgrades_but_mid_burst_never_blocks_step_up() {
         let mut e = budget(NoiseBudget::Quiet);
         let d = e.tick(0.0, &sig());
         assert_eq!(d.shift_mode, ShiftMode::Silent);
@@ -1189,26 +1192,71 @@ mod tests {
         assert!(!d.should_write_shift);
         assert_eq!(d.shift_mode, ShiftMode::Silent);
         assert!(d.reason.contains("dwell"));
-        // Past dwell, but mid-burst (high load, capped to Balanced by the
-        // quiet budget at 62 °C): still deferred.
+        // Past dwell and mid-burst (high load, capped to Balanced by the
+        // quiet budget at 62 °C): stepping *up* is never deferred.
         let burst = SystemSignals {
             cpu_util_pct: 70.0,
             cpu_temp_c: 62,
             ..sig()
         };
         let d = e.tick(100.0, &burst);
+        assert!(d.should_write_shift, "{}", d.reason);
+        assert_eq!(d.shift_mode, ShiftMode::Balanced);
+        assert!(!d.reason.contains("mid-burst"));
+    }
+
+    #[test]
+    fn mid_burst_defers_non_protective_step_down() {
+        let mut e = budget(NoiseBudget::Balanced);
+        // High Performance applied long ago; now on battery (first tick, so
+        // no power-source transition forces the write) under full load:
+        // the non-protective relax to Balanced waits for the burst to end.
+        e.applied_shift = Some((ShiftMode::HighPerformance, 0.0));
+        let busy_batt = SystemSignals {
+            cpu_util_pct: 100.0,
+            ac_online: false,
+            ..sig()
+        };
+        let d = e.tick(200.0, &busy_batt);
         assert!(!d.should_write_shift);
-        assert!(d.reason.contains("mid-burst"));
+        assert_eq!(d.shift_mode, ShiftMode::HighPerformance);
+        assert!(d.reason.contains("mid-burst"), "{}", d.reason);
         // Load drops: the change goes through.
         let d = e.tick(
-            110.0,
+            205.0,
             &SystemSignals {
-                cpu_temp_c: 62,
-                ..moderate
+                cpu_util_pct: 10.0,
+                ..busy_batt
             },
         );
         assert!(d.should_write_shift);
         assert_eq!(d.shift_mode, ShiftMode::Balanced);
+    }
+
+    #[test]
+    fn sustained_full_load_steps_up_from_silent_instead_of_deadlocking() {
+        // Regression (lid-closed 200 MHz incident): Silent applied, Balanced
+        // budget, CPU pinned at 100% well past both the shift dwell and the
+        // sustained-burst window. The mid-burst guard used to defer the
+        // Silent -> Balanced step-up forever.
+        let mut e = budget(NoiseBudget::Balanced);
+        e.applied_shift = Some((ShiftMode::Silent, 0.0));
+        let cfg = e.config().clone();
+        let full = SystemSignals {
+            cpu_util_pct: 100.0,
+            ..sig()
+        };
+        let end = cfg.min_shift_dwell_secs.max(cfg.sustained_burst_secs) + 60.0;
+        let ds = run(&mut e, 0.0, end, 5.0, &full);
+        let first_write = ds
+            .iter()
+            .find(|(_, d)| d.should_write_shift)
+            .map(|(t, _)| *t)
+            .expect("must step up out of Silent");
+        assert!(first_write >= cfg.min_shift_dwell_secs, "{first_write}");
+        let (_, d) = ds.last().unwrap();
+        assert_eq!(d.shift_mode, ShiftMode::Balanced, "{}", d.reason);
+        assert!(!d.reason.contains("mid-burst"), "{}", d.reason);
     }
 
     #[test]
