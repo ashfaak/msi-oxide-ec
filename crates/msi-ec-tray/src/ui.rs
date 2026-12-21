@@ -327,8 +327,10 @@ pub fn cpu_load_line(t: &msi_ec_protocol::TelemetrySnapshot) -> String {
 }
 
 /// Dashboard banner text while the CPU is hardware-throttled below Windows
-/// (`None` when it is not).
-pub fn cpu_throttle_banner(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<String> {
+/// (`None` when it is not). Mentions the daemon's recovery cooling when the
+/// policy reason shows it engaged.
+pub fn cpu_throttle_banner(st: &StatusSnapshot) -> Option<String> {
+    let t = &st.telemetry;
     if !t.cpu_throttled {
         return None;
     }
@@ -336,9 +338,14 @@ pub fn cpu_throttle_banner(t: &msi_ec_protocol::TelemetrySnapshot) -> Option<Str
         .cpu_freq_mhz
         .map(|mhz| format!(" ({})", format_cpu_clock(mhz)))
         .unwrap_or_default();
+    let recovery = if st.reason.contains("hw throttle") {
+        " Recovery cooling active (max fans, Shift capped; turbo off when OS power sync is on)."
+    } else {
+        ""
+    };
     Some(format!(
         "CPU hardware-throttled{clock}: the clock is far below what Windows requests \
-         (lid-closed DPTF or EC BD PROCHOT). Open the lid, switch Performance Mode, \
+         (lid-closed DPTF or EC BD PROCHOT).{recovery} Open the lid, switch Performance Mode, \
          or unplug and replug AC."
     ))
 }
@@ -1446,7 +1453,7 @@ impl TrayApp {
 
             // 0. Daemon warnings (hardware CPU throttle, degraded state, Trial
             //    Mode when wizard hidden, protocol mismatch).
-            let banners: Vec<(String, egui::Color32)> = cpu_throttle_banner(&st.telemetry)
+            let banners: Vec<(String, egui::Color32)> = cpu_throttle_banner(&st)
                 .map(|b| (format!("[!] {b}"), COL_BOOST))
                 .into_iter()
                 .chain(
@@ -3610,6 +3617,20 @@ impl TrayApp {
                     .on_hover_text(
                         "When CPU temperature climbs during Quiet mode, Quiet Hours, or active-mic calls, drop EC Shift to Battery Saver (~10-15 W package limit) before ramping fans or triggering Cooler Boost.",
                     );
+                    ui.checkbox(
+                        &mut self.daemon_cfg.throttle_recovery_enabled,
+                        "Hardware-throttle recovery cooling",
+                    )
+                    .on_hover_text(
+                        "config.toml: throttle_recovery_enabled — when the CPU is hardware-throttled, Stage 1 snaps fans to the Max anchor and caps Shift at once (and turns OS turbo off when OS power sync is on); Stage 2 escalates to Cooler Boost if the throttle lasts 15 s (2× wait, 30 s, in Quiet). The cooling, including Cooler Boost once engaged, is held for a 30 s cooldown after the throttle clears.",
+                    );
+                    ui.checkbox(
+                        &mut self.daemon_cfg.thermal_shaping_enabled,
+                        "Smooth thermal power shaping",
+                    )
+                    .on_hover_text(
+                        "Progressively steps EPP, fan slew, Turbo Boost, and Max CPU % ahead of heat spikes (including during lid-closed and fast-charging load) to stay cool and smooth without 200 MHz lockups.",
+                    );
 
                     if let Some((c_lo, c_hi)) = charge_limit_range(caps.as_ref()) {
                         ui.add_space(6.0);
@@ -3758,6 +3779,23 @@ impl TrayApp {
                                 .changed()
                             {
                                 self.daemon_cfg.quiet_max_blend_t = (q_pct / 100.0).clamp(0.0, 1.0);
+                            }
+                            ui.end_row();
+
+                            ui.label("Clamshell cooling floor (%)")
+                                .on_hover_text("config.toml: clamshell_cool_bias — minimum fan blend while docked with the lid closed and a display on, keeping steady airflow (overrides the Quiet ceiling). 0% = off.");
+                            let mut c_pct = (self.daemon_cfg.clamshell_cool_bias * 100.0).round();
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut c_pct)
+                                        .range(0.0..=100.0)
+                                        .fixed_decimals(0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                self.daemon_cfg.clamshell_cool_bias =
+                                    (c_pct.round() / 100.0).clamp(0.0, 1.0);
                             }
                             ui.end_row();
                         });
@@ -5606,7 +5644,7 @@ mod tests {
         let mut st = sample_status(true, NoiseBudget::Balanced);
         st.telemetry.cpu_util_pct = 23.4;
         assert!(!cpu_load_line(&st.telemetry).contains("GHz"));
-        assert!(cpu_throttle_banner(&st.telemetry).is_none());
+        assert!(cpu_throttle_banner(&st).is_none());
 
         assert_eq!(format_cpu_clock(1_470), "1.47 GHz");
         assert_eq!(format_cpu_clock(200), "0.20 GHz");
@@ -5616,7 +5654,8 @@ mod tests {
 
         st.telemetry.cpu_freq_mhz = Some(200);
         st.telemetry.cpu_throttled = true;
-        let banner = cpu_throttle_banner(&st.telemetry).unwrap();
+        st.reason = "budget=balanced".into();
+        let banner = cpu_throttle_banner(&st).unwrap();
         assert!(banner.contains("(0.20 GHz)"), "{banner}");
         for needle in [
             "DPTF",
@@ -5627,8 +5666,26 @@ mod tests {
         ] {
             assert!(banner.contains(needle), "missing {needle:?}: {banner}");
         }
+        assert!(!banner.contains("Recovery cooling"), "{banner}");
+
+        // The daemon's recovery cooling is engaged.
+        st.reason = "budget=balanced; hw throttle: recovery cooling".into();
+        let banner = cpu_throttle_banner(&st).unwrap();
+        assert!(banner.contains("Recovery cooling active"), "{banner}");
+        assert!(banner.contains("Shift capped"), "{banner}");
+        assert!(
+            banner.contains("turbo off when OS power sync is on"),
+            "{banner}"
+        );
+        assert!(!banner.contains("max fans, turbo off)"), "{banner}");
+        assert!(banner.contains("Open the lid"), "{banner}");
+        st.reason = "budget=balanced; hw throttle cooldown: holding cooling".into();
+        assert!(cpu_throttle_banner(&st)
+            .unwrap()
+            .contains("Recovery cooling active"));
+
         st.telemetry.cpu_freq_mhz = None;
-        assert!(cpu_throttle_banner(&st.telemetry)
+        assert!(cpu_throttle_banner(&st)
             .unwrap()
             .starts_with("CPU hardware-throttled:"));
     }
@@ -5642,6 +5699,8 @@ mod tests {
         cfg.gpu_max_anchor = Some(cfg.max_anchor);
         cfg.quiet_max_rpm = 4200;
         cfg.away_boost_enabled = false;
+        cfg.throttle_recovery_enabled = false;
+        cfg.clamshell_cool_bias = 0.0;
 
         let expected_q = cfg.quiet_anchor;
         let expected_m = cfg.max_anchor;
@@ -5658,6 +5717,9 @@ mod tests {
             cfg.away_boost_enabled,
             DaemonConfig::default().away_boost_enabled
         );
+        // New safety defaults come back on: recovery on, 50% clamshell floor.
+        assert!(cfg.throttle_recovery_enabled);
+        assert_eq!(cfg.clamshell_cool_bias, 0.50);
     }
 
     #[test]

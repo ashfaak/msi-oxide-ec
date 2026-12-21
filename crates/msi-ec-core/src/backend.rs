@@ -13,6 +13,12 @@ pub trait EcBackend: Send + Sync {
     fn read_firmware_version(&self) -> Result<String>;
     fn read_byte(&self, reg: u8) -> Result<u8>;
     fn write_byte(&self, reg: u8, val: u8) -> Result<()>;
+
+    /// Like `write_byte`, but for urgent safety writes (e.g. emergency Cooler Boost ON):
+    /// if the caller times out while queued behind a stuck call, the write is NOT cancelled.
+    fn write_byte_uncancelled(&self, reg: u8, val: u8) -> Result<()> {
+        self.write_byte(reg, val)
+    }
 }
 
 impl<B: EcBackend + ?Sized> EcBackend for &B {
@@ -24,6 +30,9 @@ impl<B: EcBackend + ?Sized> EcBackend for &B {
     }
     fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
         (**self).write_byte(reg, val)
+    }
+    fn write_byte_uncancelled(&self, reg: u8, val: u8) -> Result<()> {
+        (**self).write_byte_uncancelled(reg, val)
     }
 }
 
@@ -37,6 +46,9 @@ impl<B: EcBackend + ?Sized> EcBackend for std::sync::Arc<B> {
     fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
         (**self).write_byte(reg, val)
     }
+    fn write_byte_uncancelled(&self, reg: u8, val: u8) -> Result<()> {
+        (**self).write_byte_uncancelled(reg, val)
+    }
 }
 
 impl<B: EcBackend + ?Sized> EcBackend for Box<B> {
@@ -48,6 +60,9 @@ impl<B: EcBackend + ?Sized> EcBackend for Box<B> {
     }
     fn write_byte(&self, reg: u8, val: u8) -> Result<()> {
         (**self).write_byte(reg, val)
+    }
+    fn write_byte_uncancelled(&self, reg: u8, val: u8) -> Result<()> {
+        (**self).write_byte_uncancelled(reg, val)
     }
 }
 

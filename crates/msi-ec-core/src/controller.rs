@@ -85,6 +85,9 @@ pub fn decode_gpu_temp(raw: u8) -> Option<u8> {
 struct Inner {
     last_write: Option<Instant>,
     firmware: Option<String>,
+    /// Last full byte seen at `cooler_boost_reg` (read or verified write);
+    /// lets the emergency Cooler Boost ON path write without a read.
+    last_cooler_boost_raw: Option<u8>,
 }
 
 /// Board-aware EC controller.
@@ -181,6 +184,13 @@ impl<B: EcBackend> EcController<B> {
         }
     }
 
+    /// Remembers the full Cooler Boost byte whenever `reg` is that register.
+    fn note_cooler_boost_raw(&self, st: &mut Inner, reg: u8, raw: u8) {
+        if reg == self.board.cooler_boost_reg {
+            st.last_cooler_boost_raw = Some(raw);
+        }
+    }
+
     fn raw_write(&self, st: &mut Inner, reg: u8, val: u8) -> Result<()> {
         self.pace(st);
         let r = self.backend.write_byte(reg, val);
@@ -197,12 +207,14 @@ impl<B: EcBackend> EcController<B> {
         val: u8,
     ) -> Result<RegisterVerification> {
         let mut actual = before;
+        self.note_cooler_boost_raw(st, reg, before);
         for attempt in 0..=MAX_WRITE_RETRIES {
             self.raw_write(st, reg, val)?;
             if !self.config.settle_delay.is_zero() {
                 thread::sleep(self.config.settle_delay);
             }
             actual = self.backend.read_byte(reg)?;
+            self.note_cooler_boost_raw(st, reg, actual);
             if actual == val {
                 debug!(reg, before, val, retries = attempt, "EC write verified");
                 return Ok(RegisterVerification {
@@ -239,6 +251,29 @@ impl<B: EcBackend> EcController<B> {
         self.write_confirm_locked(st, reg, before, val)
     }
 
+    /// Like [`write_verified_locked`](Self::write_verified_locked), but a
+    /// register that already holds `val` is reported verified without the
+    /// write, settle delay or read-back.
+    fn write_verified_if_changed_locked(
+        &self,
+        st: &mut Inner,
+        reg: u8,
+        val: u8,
+    ) -> Result<RegisterVerification> {
+        let before = self.backend.read_byte(reg)?;
+        self.note_cooler_boost_raw(st, reg, before);
+        if before == val {
+            return Ok(RegisterVerification {
+                reg,
+                before,
+                expected: val,
+                actual: before,
+                retries: 0,
+            });
+        }
+        self.write_confirm_locked(st, reg, before, val)
+    }
+
     fn rmw_verified_locked(
         &self,
         st: &mut Inner,
@@ -247,6 +282,7 @@ impl<B: EcBackend> EcController<B> {
         value_bits: u8,
     ) -> Result<RegisterVerification> {
         let before = self.backend.read_byte(reg)?;
+        self.note_cooler_boost_raw(st, reg, before);
         let encoded = (before & !mask) | (value_bits & mask);
         self.write_confirm_locked(st, reg, before, encoded)
     }
@@ -256,6 +292,13 @@ impl<B: EcBackend> EcController<B> {
     pub fn write_verified(&self, reg: u8, val: u8) -> Result<RegisterVerification> {
         let mut st = self.lock();
         self.write_verified_locked(&mut st, reg, val)
+    }
+
+    /// [`write_verified`](Self::write_verified) that skips the write (and its
+    /// settle + read-back) when the register already holds `val`.
+    pub fn write_verified_if_changed(&self, reg: u8, val: u8) -> Result<RegisterVerification> {
+        let mut st = self.lock();
+        self.write_verified_if_changed_locked(&mut st, reg, val)
     }
 
     /// Read-modify-write of the bits in `mask` (other bits preserved),
@@ -311,11 +354,11 @@ impl<B: EcBackend> EcController<B> {
     }
 
     pub fn read_cooler_boost(&self) -> Result<bool> {
-        let _g = self.lock();
-        Ok(
-            self.backend.read_byte(self.board.cooler_boost_reg)? & self.board.cooler_boost_mask
-                != 0,
-        )
+        let mut st = self.lock();
+        let reg = self.board.cooler_boost_reg;
+        let raw = self.backend.read_byte(reg)?;
+        self.note_cooler_boost_raw(&mut st, reg, raw);
+        Ok(raw & self.board.cooler_boost_mask != 0)
     }
 
     /// Reads all EC-side telemetry; OS-side values are passed in by the caller.
@@ -325,6 +368,21 @@ impl<B: EcBackend> EcController<B> {
         battery_pct: u8,
         charge_rate_mw: i32,
         cpu_util_pct: f32,
+    ) -> Result<TelemetrySnapshot> {
+        self.read_telemetry_ec_opts(ac_online, battery_pct, charge_rate_mw, cpu_util_pct, true)
+    }
+
+    /// [`read_telemetry_ec`](Self::read_telemetry_ec) with optional
+    /// preference reads: when `read_prefs` is `false` the charge-limit,
+    /// keyboard-backlight and Fn-swap registers are skipped and reported as
+    /// `None` (callers overlay their own cached values).
+    pub fn read_telemetry_ec_opts(
+        &self,
+        ac_online: bool,
+        battery_pct: u8,
+        charge_rate_mw: i32,
+        cpu_util_pct: f32,
+        read_prefs: bool,
     ) -> Result<TelemetrySnapshot> {
         let mut st = self.lock();
         let b = &self.board;
@@ -338,20 +396,22 @@ impl<B: EcBackend> EcController<B> {
             .compute(b.rpm_multiplier, u16::from_be_bytes([hi, lo]));
         let shift_mode = self.read_shift_mode_unlocked()?;
         let fan_mode = self.read_fan_mode_unlocked()?;
-        let cooler_boost = self.backend.read_byte(b.cooler_boost_reg)? & b.cooler_boost_mask != 0;
+        let cooler_boost_raw = self.backend.read_byte(b.cooler_boost_reg)?;
+        self.note_cooler_boost_raw(&mut st, b.cooler_boost_reg, cooler_boost_raw);
+        let cooler_boost = cooler_boost_raw & b.cooler_boost_mask != 0;
         // Optional features: backend errors propagate, undecodable values
         // read as `None` so one odd preference byte never blanks telemetry.
         let charge_limit_pct = match &b.charge_limit {
-            Some(c) => c.decode(self.backend.read_byte(c.reg)?),
-            None => None,
+            Some(c) if read_prefs => c.decode(self.backend.read_byte(c.reg)?),
+            _ => None,
         };
         let keyboard_backlight = match &b.keyboard_backlight {
-            Some(k) => k.decode(self.backend.read_byte(k.reg)?),
-            None => None,
+            Some(k) if read_prefs => k.decode(self.backend.read_byte(k.reg)?),
+            _ => None,
         };
         let fn_swapped = match &b.fn_swap {
-            Some(f) => f.decode(self.backend.read_byte(f.reg)?),
-            None => None,
+            Some(f) if read_prefs => f.decode(self.backend.read_byte(f.reg)?),
+            _ => None,
         };
         let (gpu_temp_c, gpu_fan_pct, gpu_fan_rpm) = match &b.gpu_fan {
             Some(g) => {
@@ -501,8 +561,32 @@ impl<B: EcBackend> EcController<B> {
         )
     }
 
+    /// Emergency Cooler Boost ON for when telemetry is failing.
+    ///
+    /// If the Cooler Boost byte has been seen before, writes
+    /// `last | cooler_boost_mask` with zero reads, no read-back, and an
+    /// uncancelled backend write (stays queued behind a stuck call even if
+    /// this caller times out). On a cold start (never seen) it falls back to
+    /// the verified RMW so unknown bits are never clobbered.
+    pub fn force_cooler_boost_on_best_effort(&self) -> Result<()> {
+        let mut st = self.lock();
+        let Some(raw) = st.last_cooler_boost_raw else {
+            drop(st);
+            return self.set_cooler_boost(true).map(|_| ());
+        };
+        let reg = self.board.cooler_boost_reg;
+        let val = raw | self.board.cooler_boost_mask;
+        self.pace(&mut st);
+        let r = self.backend.write_byte_uncancelled(reg, val);
+        st.last_write = Some(Instant::now());
+        r?;
+        st.last_cooler_boost_raw = Some(val);
+        Ok(())
+    }
+
     /// Validates `curve`, switches the fan to [`FanMode::Advanced`] if needed,
-    /// then writes and verifies all 19 curve registers.
+    /// then writes and verifies all 19 curve registers. Registers that already
+    /// hold their target value are verified without being rewritten.
     ///
     /// The whole sequence holds the controller lock. On error the EC may be
     /// left partially updated; the error identifies the failing register.
@@ -519,7 +603,7 @@ impl<B: EcBackend> EcController<B> {
             ops.push(self.write_confirm_locked(&mut st, mode_reg, current_mode, advanced)?);
         }
         for (reg, val) in pairs {
-            ops.push(self.write_verified_locked(&mut st, reg, val)?);
+            ops.push(self.write_verified_if_changed_locked(&mut st, reg, val)?);
         }
         Ok(VerificationReceipt::from_operations(ops))
     }
@@ -577,7 +661,7 @@ impl<B: EcBackend> EcController<B> {
             ops.push(self.write_confirm_locked(&mut st, mode_reg, current_mode, advanced)?);
         }
         for (reg, val) in pairs {
-            ops.push(self.write_verified_locked(&mut st, reg, val)?);
+            ops.push(self.write_verified_if_changed_locked(&mut st, reg, val)?);
         }
         Ok(VerificationReceipt::from_operations(ops))
     }
@@ -813,6 +897,40 @@ mod tests {
         c.set_cooler_boost(false).unwrap();
         assert!(!c.read_cooler_boost().unwrap());
         assert_eq!(c.backend().peek(b.cooler_boost_reg), 0x02);
+    }
+
+    #[test]
+    fn force_cooler_boost_on_writes_without_reads_once_seen() {
+        let c = ctl();
+        let b = c.board().clone();
+        c.backend().poke(b.cooler_boost_reg, 0b0101_0011);
+        assert!(!c.read_cooler_boost().unwrap());
+        c.backend().clear_write_log();
+        let reads_before = c.backend().read_count();
+
+        c.force_cooler_boost_on_best_effort().unwrap();
+
+        assert_eq!(c.backend().read_count(), reads_before, "no reads");
+        let expected = 0b0101_0011 | b.cooler_boost_mask;
+        assert_eq!(
+            c.backend().write_log(),
+            vec![(b.cooler_boost_reg, expected)],
+            "exactly one write, unmasked bits preserved"
+        );
+        assert_eq!(c.backend().peek(b.cooler_boost_reg), expected);
+    }
+
+    #[test]
+    fn force_cooler_boost_on_cold_start_uses_verified_rmw() {
+        let c = ctl();
+        let b = c.board().clone();
+        c.backend().poke(b.cooler_boost_reg, 0b0101_0011);
+        c.force_cooler_boost_on_best_effort().unwrap();
+        assert!(c.backend().read_count() >= 2, "read before + read-back");
+        assert_eq!(
+            c.backend().peek(b.cooler_boost_reg),
+            0b0101_0011 | b.cooler_boost_mask
+        );
     }
 
     #[test]
@@ -1077,6 +1195,84 @@ mod tests {
         // Already advanced: no mode write.
         let receipt = c.apply_fan_curve(&curve()).unwrap();
         assert_eq!(receipt.operations.len(), 19);
+    }
+
+    #[test]
+    fn reapplying_identical_fan_curve_writes_nothing() {
+        let c = ctl();
+        c.apply_fan_curve(&curve()).unwrap();
+        c.backend().clear_write_log();
+        let receipt = c.apply_fan_curve(&curve()).unwrap();
+        assert!(receipt.verified);
+        assert_eq!(receipt.operations.len(), 19);
+        assert!(receipt
+            .operations
+            .iter()
+            .all(|o| o.retries == 0 && o.before == o.expected && o.actual == o.expected));
+        assert!(c.backend().write_log().is_empty());
+
+        // Only the register that differs is rewritten.
+        let reg = c.board().curve_regs().next().unwrap();
+        let want = c.backend().peek(reg);
+        c.backend().poke(reg, want.wrapping_add(1));
+        c.apply_fan_curve(&curve()).unwrap();
+        assert_eq!(c.backend().write_log(), vec![(reg, want)]);
+    }
+
+    #[test]
+    fn write_verified_if_changed_skips_identical_value() {
+        let c = ctl();
+        c.backend().poke(0x40, 0x22);
+        let v = c.write_verified_if_changed(0x40, 0x22).unwrap();
+        assert_eq!(
+            v,
+            RegisterVerification {
+                reg: 0x40,
+                before: 0x22,
+                expected: 0x22,
+                actual: 0x22,
+                retries: 0
+            }
+        );
+        assert!(c.backend().write_log().is_empty());
+        c.write_verified_if_changed(0x40, 0x23).unwrap();
+        assert_eq!(c.backend().write_log(), vec![(0x40, 0x23)]);
+    }
+
+    #[test]
+    fn telemetry_without_prefs_skips_preference_registers() {
+        let c = ctl();
+        let m = c.backend();
+        m.poke(0xD7, 0xBC);
+        m.poke(0xD3, 0x80);
+        m.poke(0xE8, 0x00);
+        // Prime the firmware cache so both reads cost the same baseline.
+        c.read_telemetry_ec(true, 50, 0, 0.0).unwrap();
+        let r0 = m.read_count();
+        let full = c.read_telemetry_ec_opts(true, 50, 0, 0.0, true).unwrap();
+        let r1 = m.read_count();
+        let lean = c.read_telemetry_ec_opts(true, 50, 0, 0.0, false).unwrap();
+        let r2 = m.read_count();
+        assert_eq!(
+            (
+                full.charge_limit_pct,
+                full.keyboard_backlight,
+                full.fn_swapped
+            ),
+            (Some(60), Some(0), Some(false))
+        );
+        assert_eq!(
+            (
+                lean.charge_limit_pct,
+                lean.keyboard_backlight,
+                lean.fn_swapped
+            ),
+            (None, None, None)
+        );
+        assert_eq!((r1 - r0) - (r2 - r1), 3, "three preference reads skipped");
+        assert_eq!(lean.cpu_temp_c, full.cpu_temp_c);
+        assert_eq!(lean.shift_mode, full.shift_mode);
+        assert!(m.write_log().is_empty());
     }
 
     #[test]

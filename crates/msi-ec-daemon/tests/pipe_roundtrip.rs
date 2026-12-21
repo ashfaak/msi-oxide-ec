@@ -108,6 +108,7 @@ fn start_daemon(
         battery_health: Default::default(),
         cpu_freq_mhz: None,
         cpu_perf_pct: None,
+        thermal_zone_temp_c: None,
     });
     let opts = RuntimeOptions::hermetic(
         pipe.clone(),

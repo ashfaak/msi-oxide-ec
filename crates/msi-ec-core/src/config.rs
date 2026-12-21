@@ -103,6 +103,24 @@ pub struct DaemonConfig {
     /// Boost engage immediately.
     #[serde(default = "default_gpu_critical_temp_c")]
     pub gpu_critical_temp_c: u8,
+    /// Active throttle-recovery cooling: while the CPU reports hardware
+    /// (PROCHOT / thermal) throttling, snap the fans to `max_anchor`, cap
+    /// Shift and disable OS turbo; escalate to Cooler Boost if it persists.
+    #[serde(default = "default_true")]
+    pub throttle_recovery_enabled: bool,
+    /// Seconds of continuous hardware throttling before Cooler Boost engages
+    /// (doubled under the `Quiet` budget).
+    #[serde(default = "default_throttle_boost_sustain_secs")]
+    pub throttle_boost_sustain_secs: f64,
+    /// Seconds recovery cooling is held after hardware throttling clears.
+    #[serde(default = "default_throttle_cooldown_secs")]
+    pub throttle_cooldown_secs: f64,
+    /// Smooth predictive thermal shaping: progressively steps EPP, fan
+    /// up-slew, Turbo Boost and Max CPU % ahead of a predicted temperature
+    /// (EMA + slope + lid/charging offset) instead of waiting for hardware
+    /// throttling. OS levers still require `os_power_hints_enabled`.
+    #[serde(default = "default_true")]
+    pub thermal_shaping_enabled: bool,
 
     // --- Battery & charging ----------------------------------------------
     /// On battery at/below this charge: Shift capped at `MaxBattery`.
@@ -149,6 +167,10 @@ pub struct DaemonConfig {
     /// of stopping at `Silent`, before fans ramp or Cooler Boost engages.
     #[serde(default = "default_true")]
     pub quiet_allow_max_battery: bool,
+    /// Minimum `blend_t` while docked in clamshell (lid closed, display on),
+    /// applied after the `Quiet` ceiling. `0.0` disables the floor.
+    #[serde(default = "default_clamshell_cool_bias")]
+    pub clamshell_cool_bias: f32,
     /// Soft fan RPM ceiling for the `Balanced` budget.
     pub balanced_max_rpm: u16,
     /// Seconds CPU load must stay below `low_load_cpu_pct` before an
@@ -286,6 +308,18 @@ fn default_quiet_max_blend_t() -> f32 {
     0.25
 }
 
+fn default_throttle_boost_sustain_secs() -> f64 {
+    15.0
+}
+
+fn default_throttle_cooldown_secs() -> f64 {
+    30.0
+}
+
+fn default_clamshell_cool_bias() -> f32 {
+    0.50
+}
+
 fn default_100() -> u8 {
     100
 }
@@ -333,6 +367,10 @@ impl Default for DaemonConfig {
             critical_temp_c: 95,
             gpu_emergency_temp_c: default_gpu_emergency_temp_c(),
             gpu_critical_temp_c: default_gpu_critical_temp_c(),
+            throttle_recovery_enabled: default_true(),
+            throttle_boost_sustain_secs: default_throttle_boost_sustain_secs(),
+            throttle_cooldown_secs: default_throttle_cooldown_secs(),
+            thermal_shaping_enabled: default_true(),
 
             low_battery_pct: 20,
             mid_battery_pct: 50,
@@ -351,6 +389,7 @@ impl Default for DaemonConfig {
             quiet_max_rpm: 2800,
             quiet_max_blend_t: default_quiet_max_blend_t(),
             quiet_allow_max_battery: default_true(),
+            clamshell_cool_bias: default_clamshell_cool_bias(),
             balanced_max_rpm: 4200,
             until_idle_settle_secs: 15.0,
 
@@ -669,6 +708,24 @@ impl DaemonConfig {
         if !(self.quiet_max_blend_t.is_finite() && (0.0..=1.0).contains(&self.quiet_max_blend_t)) {
             return bad("quiet_max_blend_t must be in 0.0..=1.0");
         }
+        if !(self.clamshell_cool_bias.is_finite()
+            && (0.0..=1.0).contains(&self.clamshell_cool_bias))
+        {
+            return bad("clamshell_cool_bias must be in 0.0..=1.0");
+        }
+
+        // Throttle recovery timing.
+        for (name, v) in [
+            (
+                "throttle_boost_sustain_secs",
+                self.throttle_boost_sustain_secs,
+            ),
+            ("throttle_cooldown_secs", self.throttle_cooldown_secs),
+        ] {
+            if !(v.is_finite() && (0.0..=300.0).contains(&v)) {
+                return bad(format!("{name} must be in 0.0..=300.0"));
+            }
+        }
 
         // OS power mode limits (PERFEPP 0..=100, PERFBOOSTMODE 0..=6).
         for (name, v) in [
@@ -951,6 +1008,73 @@ mod tests {
         let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
         assert_eq!(old.emergency_sustain_secs, 6.0);
         assert_eq!(old.quiet_max_blend_t, 0.25);
+    }
+
+    #[test]
+    fn thermal_shaping_defaults_on_and_parses() {
+        assert!(DaemonConfig::default().thermal_shaping_enabled);
+        // Older files without the key get the default.
+        let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
+        assert!(old.thermal_shaping_enabled);
+        let off = DaemonConfig::from_toml_str("thermal_shaping_enabled = false\n").unwrap();
+        assert!(!off.thermal_shaping_enabled);
+        off.validate(&board()).unwrap();
+        assert_eq!(
+            DaemonConfig::from_toml_str(&off.to_toml_string().unwrap()).unwrap(),
+            off
+        );
+    }
+
+    #[test]
+    fn throttle_recovery_and_clamshell_defaults_validation_and_parse() {
+        let c = DaemonConfig::default();
+        assert!(c.throttle_recovery_enabled);
+        assert_eq!(c.throttle_boost_sustain_secs, 15.0);
+        assert_eq!(c.throttle_cooldown_secs, 30.0);
+        assert_eq!(c.clamshell_cool_bias, 0.50);
+        c.validate(&board()).unwrap();
+
+        // Older files without the keys get the defaults.
+        let old = DaemonConfig::from_toml_str("default_noise_budget = \"quiet\"\n").unwrap();
+        assert!(old.throttle_recovery_enabled);
+        assert_eq!(old.throttle_boost_sustain_secs, 15.0);
+        assert_eq!(old.throttle_cooldown_secs, 30.0);
+        assert_eq!(old.clamshell_cool_bias, 0.50);
+        old.validate(&board()).unwrap();
+
+        let p = DaemonConfig::from_toml_str(
+            "throttle_recovery_enabled = false\nthrottle_boost_sustain_secs = 0.0\n\
+             throttle_cooldown_secs = 300.0\nclamshell_cool_bias = 0.0\n",
+        )
+        .unwrap();
+        assert!(!p.throttle_recovery_enabled);
+        assert_eq!(p.throttle_boost_sustain_secs, 0.0);
+        assert_eq!(p.throttle_cooldown_secs, 300.0);
+        assert_eq!(p.clamshell_cool_bias, 0.0);
+        p.validate(&board()).unwrap();
+        assert_eq!(
+            DaemonConfig::from_toml_str(&p.to_toml_string().unwrap()).unwrap(),
+            p
+        );
+
+        let b = board();
+        let check = |f: &dyn Fn(&mut DaemonConfig)| {
+            let mut c = DaemonConfig::default();
+            f(&mut c);
+            assert!(
+                matches!(c.validate(&b), Err(EcError::InvalidConfig(_))),
+                "{c:?}"
+            );
+        };
+        check(&|c| c.throttle_boost_sustain_secs = -1.0);
+        check(&|c| c.throttle_boost_sustain_secs = 300.1);
+        check(&|c| c.throttle_boost_sustain_secs = f64::NAN);
+        check(&|c| c.throttle_cooldown_secs = -0.5);
+        check(&|c| c.throttle_cooldown_secs = 301.0);
+        check(&|c| c.throttle_cooldown_secs = f64::INFINITY);
+        check(&|c| c.clamshell_cool_bias = -0.1);
+        check(&|c| c.clamshell_cool_bias = 1.1);
+        check(&|c| c.clamshell_cool_bias = f32::NAN);
     }
 
     #[test]

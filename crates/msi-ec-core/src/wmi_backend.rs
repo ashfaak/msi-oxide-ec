@@ -12,7 +12,10 @@
 //! 1. the worker calls `CoInitializeEx(MTA)`, connects to WMI and resolves the
 //!    instance path, then reports success/failure back to [`MsiAcpiBackend::connect`];
 //! 2. callers send [`Op`]s over an `mpsc` channel and block on a per-call
-//!    reply channel (with a timeout);
+//!    reply channel (with a timeout). A job that times out before the worker
+//!    claims it is cancelled and never reaches WMI (except urgent
+//!    `write_byte_uncancelled` writes, which stay queued); reads fail fast while
+//!    the worker is stuck in a call past the timeout, writes still queue;
 //! 3. dropping the backend closes the channel; the worker releases every COM
 //!    object and then calls `CoUninitialize` on its own thread.
 //!
@@ -23,10 +26,11 @@
 //! early returns, runs `VariantClear` / `SafeArrayDestroy` / `SafeArrayUnaccessData`.
 
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tracing::{debug, info, warn};
 use windows::core::{w, IUnknown, Interface, BSTR, PCWSTR};
@@ -576,12 +580,84 @@ enum OpOut {
     Done,
 }
 
+/// Job lifecycle: queued, not yet claimed by the worker.
+const JOB_PENDING: u8 = 0;
+/// The worker claimed the job and is (or was) inside the COM call.
+const JOB_RUNNING: u8 = 1;
+/// The caller timed out before the worker claimed it; never executed.
+const JOB_CANCELLED: u8 = 2;
+
+/// Worker side: `PENDING -> RUNNING`. `false` means the caller already
+/// cancelled the job, so it must not reach COM/WMI.
+fn try_claim_job(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            JOB_PENDING,
+            JOB_RUNNING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// Caller side: `PENDING -> CANCELLED`. `false` means the worker already
+/// claimed the job (in flight, outcome unknown).
+fn try_cancel_job(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            JOB_PENDING,
+            JOB_CANCELLED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// Reads (and the firmware query) fail fast while the worker has been stuck
+/// in one COM call for at least `timeout`; writes always queue so urgent
+/// ones (e.g. Cooler Boost on) are never dropped.
+fn is_read_fast_failed(
+    op: Op,
+    busy_since: Option<Instant>,
+    timeout: Duration,
+    now: Instant,
+) -> bool {
+    matches!(op, Op::Read(_) | Op::Firmware)
+        && busy_since.is_some_and(|t| now.saturating_duration_since(t) >= timeout)
+}
+
+fn lock_busy(m: &Mutex<Option<Instant>>) -> std::sync::MutexGuard<'_, Option<Instant>> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Marks the worker busy for the lifetime of one COM call; clears the mark
+/// on drop, including on unwind.
+struct BusyGuard<'a>(&'a Mutex<Option<Instant>>);
+
+impl<'a> BusyGuard<'a> {
+    fn start(m: &'a Mutex<Option<Instant>>) -> Self {
+        *lock_busy(m) = Some(Instant::now());
+        BusyGuard(m)
+    }
+}
+
+impl Drop for BusyGuard<'_> {
+    fn drop(&mut self) {
+        *lock_busy(self.0) = None;
+    }
+}
+
 struct Job {
     op: Op,
+    state: Arc<AtomicU8>,
     reply: mpsc::SyncSender<Result<OpOut>>,
 }
 
-fn worker_main(ready: mpsc::SyncSender<Result<String>>, jobs: mpsc::Receiver<Job>) {
+fn worker_main(
+    ready: mpsc::SyncSender<Result<String>>,
+    jobs: mpsc::Receiver<Job>,
+    busy_since: Arc<Mutex<Option<Instant>>>,
+) {
     // Drop order matters: `session` (all COM objects) before `_com`.
     let _com = match ComApartment::init_mta() {
         Ok(c) => c,
@@ -603,10 +679,17 @@ fn worker_main(ready: mpsc::SyncSender<Result<String>>, jobs: mpsc::Receiver<Job
     drop(ready);
 
     while let Ok(job) = jobs.recv() {
-        let res = match job.op {
-            Op::Firmware => session.get_ec().map(OpOut::Firmware),
-            Op::Read(reg) => session.get_data(reg).map(OpOut::Byte),
-            Op::Write(reg, val) => session.set_data(reg, val).map(|()| OpOut::Done),
+        if !try_claim_job(&job.state) {
+            debug!(op = ?job.op, "skipping WMI job cancelled by its caller");
+            continue;
+        }
+        let res = {
+            let _busy = BusyGuard::start(&busy_since);
+            match job.op {
+                Op::Firmware => session.get_ec().map(OpOut::Firmware),
+                Op::Read(reg) => session.get_data(reg).map(OpOut::Byte),
+                Op::Write(reg, val) => session.set_data(reg, val).map(|()| OpOut::Done),
+            }
         };
         // Caller may have timed out and gone away; that's fine.
         let _ = job.reply.send(res);
@@ -621,8 +704,11 @@ pub struct MsiAcpiBackend {
     instance_path: String,
     call_timeout: Duration,
     /// Set if a call timed out; the worker may be wedged inside WMI, so we
-    /// must not block forever joining it on drop.
+    /// must not block forever joining it on drop. Cleared once a later call
+    /// completes successfully.
     wedged: AtomicBool,
+    /// When the worker entered the COM call it is currently executing.
+    busy_since: Arc<Mutex<Option<Instant>>>,
 }
 
 impl std::fmt::Debug for MsiAcpiBackend {
@@ -643,9 +729,11 @@ impl MsiAcpiBackend {
     pub fn connect_with_timeout(call_timeout: Duration) -> Result<Self> {
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+        let busy_since = Arc::new(Mutex::new(None));
+        let worker_busy = Arc::clone(&busy_since);
         let worker = thread::Builder::new()
             .name("msi-acpi-wmi".into())
-            .spawn(move || worker_main(ready_tx, jobs_rx))?;
+            .spawn(move || worker_main(ready_tx, jobs_rx, worker_busy))?;
 
         let init = match ready_rx.recv_timeout(call_timeout.max(Duration::from_secs(30))) {
             Ok(r) => r,
@@ -663,6 +751,7 @@ impl MsiAcpiBackend {
                 instance_path,
                 call_timeout,
                 wedged: AtomicBool::new(false),
+                busy_since,
             }),
             Err(e) => {
                 drop(jobs_tx);
@@ -678,19 +767,58 @@ impl MsiAcpiBackend {
     }
 
     fn call(&self, op: Op) -> Result<OpOut> {
+        self.call_opts(op, true)
+    }
+
+    /// Queues `op` on the worker and waits up to `call_timeout`.
+    ///
+    /// With `cancel_on_timeout`, a job still queued when the caller gives up
+    /// is cancelled and never reaches WMI. Without it, the job stays
+    /// `JOB_PENDING` and the worker executes it once the stuck call returns
+    /// (used for urgent safety writes such as emergency Cooler Boost ON).
+    fn call_opts(&self, op: Op, cancel_on_timeout: bool) -> Result<OpOut> {
         let jobs = self
             .jobs
             .as_ref()
             .ok_or_else(|| EcError::Backend("WMI worker stopped".into()))?;
+        let busy_since = *lock_busy(&self.busy_since);
+        if is_read_fast_failed(op, busy_since, self.call_timeout, Instant::now()) {
+            return Err(EcError::Backend(
+                "WMI worker busy (in-flight call exceeded timeout); skipping read".into(),
+            ));
+        }
+        let state = Arc::new(AtomicU8::new(JOB_PENDING));
         let (tx, rx) = mpsc::sync_channel(1);
-        jobs.send(Job { op, reply: tx })
-            .map_err(|_| EcError::Backend("WMI worker thread is gone".into()))?;
+        jobs.send(Job {
+            op,
+            state: Arc::clone(&state),
+            reply: tx,
+        })
+        .map_err(|_| EcError::Backend("WMI worker thread is gone".into()))?;
         match rx.recv_timeout(self.call_timeout) {
-            Ok(r) => r,
+            Ok(r) => {
+                if r.is_ok() {
+                    self.wedged.store(false, Ordering::SeqCst);
+                }
+                r
+            }
             Err(RecvTimeoutError::Timeout) => {
                 self.wedged.store(true, Ordering::SeqCst);
+                if !cancel_on_timeout {
+                    // Leave the job JOB_PENDING so the worker still runs it
+                    // after the stuck call finishes.
+                    return Err(EcError::Backend(format!(
+                        "WMI call {op:?} timed out after {:?} (left queued)",
+                        self.call_timeout
+                    )));
+                }
+                let outcome = if try_cancel_job(&state) {
+                    "cancelled before execution"
+                } else {
+                    "in flight, outcome unknown"
+                };
                 Err(EcError::Backend(format!(
-                    "WMI call {op:?} timed out after {:?}",
+                    "WMI call {op:?} timed out after {:?} ({outcome})",
                     self.call_timeout
                 )))
             }
@@ -727,6 +855,10 @@ impl EcBackend for MsiAcpiBackend {
                 "unexpected worker reply {other:?}"
             ))),
         }
+    }
+
+    fn write_byte_uncancelled(&self, reg: u8, val: u8) -> Result<()> {
+        self.call_opts(Op::Write(reg, val), false).map(|_| ())
     }
 }
 
@@ -772,5 +904,110 @@ mod tests {
         // Dropping an un-wrapped array must destroy it.
         drop(OwnedSafeArray::from_bytes(&[1, 2, 3]).unwrap());
         assert!(OwnedSafeArray::from_bytes(&[]).is_ok());
+    }
+
+    #[test]
+    fn job_claim_and_cancel_are_mutually_exclusive() {
+        // Worker first: claimed, the caller can no longer cancel.
+        let s = AtomicU8::new(JOB_PENDING);
+        assert!(try_claim_job(&s));
+        assert_eq!(s.load(Ordering::Acquire), JOB_RUNNING);
+        assert!(!try_cancel_job(&s));
+        assert!(!try_claim_job(&s), "a job is claimed at most once");
+        assert_eq!(s.load(Ordering::Acquire), JOB_RUNNING);
+
+        // Caller first: cancelled, the worker must skip it.
+        let s = AtomicU8::new(JOB_PENDING);
+        assert!(try_cancel_job(&s));
+        assert_eq!(s.load(Ordering::Acquire), JOB_CANCELLED);
+        assert!(!try_claim_job(&s));
+        assert!(!try_cancel_job(&s));
+        assert_eq!(s.load(Ordering::Acquire), JOB_CANCELLED);
+    }
+
+    #[test]
+    fn reads_fail_fast_only_when_worker_is_stuck_past_timeout() {
+        let timeout = Duration::from_secs(10);
+        let now = Instant::now() + Duration::from_secs(60);
+        let stuck = Some(now - timeout);
+        let fresh = Some(now - Duration::from_secs(3));
+        for op in [Op::Read(0x68), Op::Firmware] {
+            assert!(is_read_fast_failed(op, stuck, timeout, now), "{op:?}");
+            assert!(!is_read_fast_failed(op, fresh, timeout, now), "{op:?}");
+            assert!(!is_read_fast_failed(op, None, timeout, now), "{op:?}");
+        }
+        // Writes always queue.
+        assert!(!is_read_fast_failed(
+            Op::Write(0x98, 0x80),
+            stuck,
+            timeout,
+            now
+        ));
+        // A busy mark "in the future" never trips the fast-fail.
+        assert!(!is_read_fast_failed(
+            Op::Read(0x68),
+            Some(now + Duration::from_secs(1)),
+            timeout,
+            now
+        ));
+    }
+
+    /// A backend whose "worker" never serves jobs: the test holds the queue.
+    fn stalled_backend(call_timeout: Duration) -> (MsiAcpiBackend, mpsc::Receiver<Job>) {
+        let (jobs_tx, jobs_rx) = mpsc::channel::<Job>();
+        let backend = MsiAcpiBackend {
+            jobs: Some(jobs_tx),
+            worker: None,
+            instance_path: "test".into(),
+            call_timeout,
+            wedged: AtomicBool::new(false),
+            busy_since: Arc::new(Mutex::new(None)),
+        };
+        (backend, jobs_rx)
+    }
+
+    #[test]
+    fn uncancelled_write_timeout_leaves_job_pending() {
+        let (backend, jobs) = stalled_backend(Duration::from_millis(20));
+        let err = backend.write_byte_uncancelled(0x98, 0x80).unwrap_err();
+        assert!(err.to_string().contains("left queued"), "{err}");
+        let job = jobs.try_recv().expect("write must stay queued");
+        assert!(matches!(job.op, Op::Write(0x98, 0x80)));
+        assert_eq!(job.state.load(Ordering::Acquire), JOB_PENDING);
+        // The worker can still claim and execute it later.
+        assert!(try_claim_job(&job.state));
+    }
+
+    #[test]
+    fn cancelling_write_timeout_cancels_queued_job() {
+        let (backend, jobs) = stalled_backend(Duration::from_millis(20));
+        let err = backend.write_byte(0x98, 0x80).unwrap_err();
+        assert!(
+            err.to_string().contains("cancelled before execution"),
+            "{err}"
+        );
+        let job = jobs.try_recv().expect("job was queued");
+        assert_eq!(job.state.load(Ordering::Acquire), JOB_CANCELLED);
+        assert!(!try_claim_job(&job.state));
+    }
+
+    #[test]
+    fn busy_guard_clears_on_drop_and_unwind() {
+        let m = Mutex::new(None);
+        {
+            let _g = BusyGuard::start(&m);
+            assert!(lock_busy(&m).is_some());
+        }
+        assert!(lock_busy(&m).is_none());
+
+        let m = Arc::new(Mutex::new(None));
+        let m2 = Arc::clone(&m);
+        let r = thread::spawn(move || {
+            let _g = BusyGuard::start(&m2);
+            panic!("simulated COM panic");
+        })
+        .join();
+        assert!(r.is_err());
+        assert!(lock_busy(&m).is_none());
     }
 }

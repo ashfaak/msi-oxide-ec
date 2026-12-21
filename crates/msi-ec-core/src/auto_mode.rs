@@ -7,6 +7,8 @@
 //!
 //! See `docs/auto-mode.md` for the full model.
 
+use std::collections::VecDeque;
+
 use msi_ec_protocol::{
     ContextHint, NoiseBudget, OsPowerHint, OverrideDuration, OverrideSpec, PresenceState, ShiftMode,
 };
@@ -52,6 +54,47 @@ const GPU_PRESSURE_FLOOR_C: f32 = 50.0;
 /// ... and saturates (1.0).
 const GPU_PRESSURE_CEIL_C: f32 = 80.0;
 
+// --- Smooth predictive thermal shaping -------------------------------------
+/// Time constant (s) of the shaping temperature EMA.
+const SHAPING_EMA_TAU_SECS: f64 = 6.0;
+/// `(now, ema)` samples kept for the EMA slope.
+const SHAPING_HISTORY_LEN: usize = 16;
+/// The slope reference sample must be at least this old (s).
+const SHAPING_SLOPE_MIN_SPAN_SECS: f64 = 4.0;
+/// Upper clamp of the EMA slope (°C/s); falling temperatures read 0.
+const SHAPING_SLOPE_MAX: f32 = 1.5;
+/// Look-ahead (s) of the predicted temperature `T_pred`.
+const SHAPING_LOOKAHEAD_SECS: f32 = 5.0;
+/// Environment offset while docked in clamshell (choked intake) ...
+const SHAPING_ENV_CLAMSHELL_C: f32 = 4.0;
+/// ... and while fast charging (extra heat source), capped at ...
+const SHAPING_ENV_FAST_CHARGE_C: f32 = 2.0;
+/// ... this total.
+const SHAPING_ENV_MAX_C: f32 = 6.0;
+/// The environment offset moves at most this fast (°C/s), so a display or
+/// charger flip never steps `T_pred` by 4 °C in one tick.
+const SHAPING_ENV_SLEW_C_PER_SEC: f32 = 1.0;
+/// Adaptive fan up-slew engages once the EMA reaches this (°C) ...
+const SHAPING_SLEW_EMA_C: f32 = 74.0;
+/// ... scaling `slew_up_per_min` by up to `1 + gain` at a 1 °C/s climb.
+const SHAPING_SLEW_GAIN: f32 = 6.0;
+/// The fan blend jumps straight to its target when `T_pred` reaches this ...
+const SHAPING_SNAP_TPRED_C: f32 = 86.0;
+/// ... while the EMA climbs at least this fast (°C/s).
+const SHAPING_SNAP_SLOPE: f32 = 0.5;
+/// The ladder relaxes at most one step per this many seconds.
+const LADDER_RELAX_INTERVAL_SECS: f64 = 30.0;
+/// Turbo Boost stays cut for at least this long once the ladder cuts it.
+const LADDER_BOOST_HOLD_SECS: f64 = 20.0;
+
+/// Bag Guard OS power hint: max efficiency, no turbo, 50% max state.
+const BAG_GUARD_HINT: OsPowerHint = OsPowerHint {
+    epp_percent: Some(100),
+    boost_enabled: Some(false),
+    boost_mode: Some(0),
+    max_cpu_pct: Some(50),
+};
+
 /// One sample of everything the policy looks at.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SystemSignals {
@@ -72,6 +115,10 @@ pub struct SystemSignals {
     /// GPU fan speed; `None` on single-fan boards.
     #[serde(default)]
     pub gpu_fan_rpm: Option<u16>,
+    /// The CPU is hardware-throttling (PROCHOT / thermal), as debounced by
+    /// the caller.
+    #[serde(default)]
+    pub cpu_throttled: bool,
 }
 
 /// Output of one [`AutoModeEngine::tick`].
@@ -95,8 +142,10 @@ pub struct PolicyDecision {
     pub effective_budget: NoiseBudget,
     /// Remaining seconds of a `ForSecs` override; `None` otherwise.
     pub override_remaining_secs: Option<u64>,
-    /// Future seam for OS power-plan steering. Currently only set under Bag
-    /// Guard or emergency.
+    /// OS power-plan steering: the Bag Guard hint under Bag Guard; a complete
+    /// (baseline, shaping-tightened) hint while `os_power_hints_enabled`; a
+    /// turbo-off-only hint during emergency / throttle recovery when OS power
+    /// hints or shaping are off; otherwise `None`.
     pub os_power_hint: Option<OsPowerHint>,
     pub bag_guard: bool,
     pub emergency: bool,
@@ -109,6 +158,234 @@ struct ActiveOverride {
     spec: OverrideSpec,
     expires_at: Option<f64>,
     idle_since: Option<f64>,
+}
+
+/// Shaping temperature tracker output for one step.
+#[derive(Debug, Clone, Copy)]
+struct ThermalTrack {
+    /// Time-based EMA of the CPU temperature (°C).
+    ema: f32,
+    /// EMA slope (°C/s), clamped to `0.0..=SHAPING_SLOPE_MAX`.
+    slope: f32,
+    /// Slewed clamshell / fast-charge offset (°C).
+    env_offset: f32,
+}
+
+impl ThermalTrack {
+    /// `T_pred = ema + slope * look-ahead + env_offset`.
+    fn t_pred(&self) -> f32 {
+        self.ema + self.slope * SHAPING_LOOKAHEAD_SECS + self.env_offset
+    }
+}
+
+/// Smooth thermal-shaping ladder. All-default = nothing tightened beyond
+/// the user's baselines.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ThermalLadderState {
+    /// `0` = baseline; `1` / `2` / `3` = EPP floor 70 / 85 / 100.
+    stage_epp: u8,
+    /// Turbo Boost cut.
+    boost_cut: bool,
+    /// When `boost_cut` last turned on (for the minimum hold).
+    boost_cut_at: Option<f64>,
+    /// `0` = 100%; `1` / `2` / `3` = Max CPU 90 / 80 / 70%.
+    throttle_step: u8,
+    /// `Balanced`: Shift capped at `Silent`.
+    shift_cut_silent: bool,
+    /// When the ladder last relaxed a step.
+    last_relax_at: Option<f64>,
+}
+
+/// Ladder stages the heat at `t` (°C) calls for under `budget`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LadderTargets {
+    stage_epp: u8,
+    boost_cut: bool,
+    throttle_step: u8,
+    shift_cut_silent: bool,
+}
+
+fn ladder_targets(budget: NoiseBudget, t: f32) -> LadderTargets {
+    // `(threshold °C, level)` pairs, hottest first.
+    let level = |steps: &[(f32, u8)]| steps.iter().find(|(c, _)| t >= *c).map_or(0, |s| s.1);
+    match budget {
+        NoiseBudget::Balanced => LadderTargets {
+            stage_epp: level(&[(84.0, 3), (78.0, 2), (72.0, 1)]),
+            boost_cut: t >= 84.0,
+            throttle_step: level(&[(90.0, 3), (88.0, 2), (86.0, 1)]),
+            shift_cut_silent: t >= 88.0,
+        },
+        NoiseBudget::Quiet => LadderTargets {
+            stage_epp: level(&[(74.0, 3), (70.0, 2)]),
+            boost_cut: t >= 80.0,
+            throttle_step: level(&[(88.0, 3), (85.0, 2), (82.0, 1)]),
+            // Quiet's own pressure-based Shift caps already go lower.
+            shift_cut_silent: false,
+        },
+        NoiseBudget::Uncapped => LadderTargets {
+            stage_epp: 0,
+            boost_cut: t >= 90.0,
+            throttle_step: level(&[(91.0, 1)]),
+            shift_cut_silent: false,
+        },
+    }
+}
+
+/// `(max T_rel °C, next stage)` for relaxing EPP stage `stage` (> 0).
+/// Stages left over from another budget relax unconditionally.
+fn epp_relax(budget: NoiseBudget, stage: u8) -> (f32, u8) {
+    match (budget, stage) {
+        (NoiseBudget::Balanced, 3) => (78.0, 2),
+        (NoiseBudget::Balanced, 2) => (74.0, 1),
+        (NoiseBudget::Balanced, _) => (68.0, 0),
+        (NoiseBudget::Quiet, 3) => (70.0, 2),
+        (NoiseBudget::Quiet, _) => (66.0, 0),
+        (NoiseBudget::Uncapped, s) => (f32::INFINITY, s.saturating_sub(1)),
+    }
+}
+
+/// `(max T_rel °C, next step)` for relaxing Max CPU step `step` (> 0).
+fn throttle_relax(budget: NoiseBudget, step: u8) -> (f32, u8) {
+    match (budget, step) {
+        (NoiseBudget::Balanced, 3) => (86.0, 2),
+        (NoiseBudget::Balanced, 2) => (84.0, 1),
+        (NoiseBudget::Balanced, _) => (82.0, 0),
+        (NoiseBudget::Quiet, 3) => (84.0, 2),
+        (NoiseBudget::Quiet, 2) => (81.0, 1),
+        (NoiseBudget::Quiet, _) => (78.0, 0),
+        (NoiseBudget::Uncapped, 1) => (87.0, 0),
+        (NoiseBudget::Uncapped, s) => (f32::INFINITY, s.saturating_sub(1)),
+    }
+}
+
+/// Max `T_rel` (°C) at which a Turbo Boost cut may be released.
+fn boost_relax_c(budget: NoiseBudget) -> f32 {
+    match budget {
+        NoiseBudget::Balanced => 78.0,
+        NoiseBudget::Quiet => 74.0,
+        NoiseBudget::Uncapped => 84.0,
+    }
+}
+
+/// Max `T_rel` (°C) at which the Silent Shift cut may be released.
+fn shift_cut_relax_c(budget: NoiseBudget) -> f32 {
+    match budget {
+        NoiseBudget::Balanced => 82.0,
+        NoiseBudget::Quiet | NoiseBudget::Uncapped => f32::INFINITY,
+    }
+}
+
+impl ThermalLadderState {
+    /// Pure, deterministic ladder step. Tightens at once (as many steps as
+    /// `t_eff` calls for); relaxes at most one step per
+    /// [`LADDER_RELAX_INTERVAL_SECS`], most aggressive lever first, and only
+    /// once `t_rel` is at or below that step's release threshold. A Turbo
+    /// Boost cut is held for at least [`LADDER_BOOST_HOLD_SECS`].
+    ///
+    /// Any tightening restarts the relax clock, so a freshly tightened step
+    /// is held for at least [`LADDER_RELAX_INTERVAL_SECS`]. With
+    /// `allow_relax == false` (imprecise OS-side temperature during an
+    /// EC / WMI outage) the ladder may only tighten, never relax.
+    fn update(&mut self, now: f64, t_eff: f32, t_rel: f32, budget: NoiseBudget, allow_relax: bool) {
+        let want = ladder_targets(budget, t_eff);
+        let mut tightened = false;
+        if want.stage_epp > self.stage_epp {
+            self.stage_epp = want.stage_epp;
+            tightened = true;
+        }
+        if want.boost_cut && !self.boost_cut {
+            self.boost_cut = true;
+            self.boost_cut_at = Some(now);
+            tightened = true;
+        }
+        if want.throttle_step > self.throttle_step {
+            self.throttle_step = want.throttle_step;
+            tightened = true;
+        }
+        if want.shift_cut_silent && !self.shift_cut_silent {
+            self.shift_cut_silent = true;
+            tightened = true;
+        }
+        if tightened {
+            self.last_relax_at = Some(now);
+        }
+
+        if !allow_relax {
+            return;
+        }
+        if self
+            .last_relax_at
+            .is_some_and(|t| now - t < LADDER_RELAX_INTERVAL_SECS)
+        {
+            return;
+        }
+        let (throttle_c, throttle_next) = throttle_relax(budget, self.throttle_step);
+        let (epp_c, epp_next) = epp_relax(budget, self.stage_epp);
+        let relaxed = if self.throttle_step > want.throttle_step && t_rel <= throttle_c {
+            self.throttle_step = throttle_next.max(want.throttle_step);
+            true
+        } else if self.shift_cut_silent
+            && !want.shift_cut_silent
+            && t_rel <= shift_cut_relax_c(budget)
+        {
+            self.shift_cut_silent = false;
+            true
+        } else if self.boost_cut
+            && !want.boost_cut
+            && t_rel <= boost_relax_c(budget)
+            && self
+                .boost_cut_at
+                .is_none_or(|t| now - t >= LADDER_BOOST_HOLD_SECS)
+        {
+            self.boost_cut = false;
+            self.boost_cut_at = None;
+            true
+        } else if self.stage_epp > want.stage_epp && t_rel <= epp_c {
+            self.stage_epp = epp_next.max(want.stage_epp);
+            true
+        } else {
+            false
+        };
+        if relaxed {
+            self.last_relax_at = Some(now);
+        }
+    }
+}
+
+/// The user's OS power baselines `(epp, boost_mode, max_cpu)` for `budget`.
+fn base_os_levers(cfg: &DaemonConfig, budget: NoiseBudget) -> (u8, u8, u8) {
+    match budget {
+        NoiseBudget::Quiet => (
+            cfg.os_epp_quiet.min(100),
+            cfg.os_boost_quiet.min(6),
+            cfg.os_max_cpu_pct_quiet.clamp(5, 100),
+        ),
+        NoiseBudget::Balanced => (
+            cfg.os_epp_balanced.min(100),
+            cfg.os_boost_balanced.min(6),
+            cfg.os_max_cpu_pct_balanced.clamp(5, 100),
+        ),
+        NoiseBudget::Uncapped => (
+            cfg.os_epp_uncapped.min(100),
+            cfg.os_boost_uncapped.min(6),
+            cfg.os_max_cpu_pct_uncapped.clamp(5, 100),
+        ),
+    }
+}
+
+/// `"shaping: …"` reason clause for every lever tightened beyond `base`.
+fn shaping_clause(base: (u8, u8, u8), shaped: (u8, u8, u8)) -> Option<String> {
+    let mut parts = Vec::new();
+    if shaped.0 > base.0 {
+        parts.push(format!("EPP {}", shaped.0));
+    }
+    if shaped.1 == 0 && base.1 != 0 {
+        parts.push("boost off".to_owned());
+    }
+    if shaped.2 < base.2 {
+        parts.push(format!("max CPU {}%", shaped.2));
+    }
+    (!parts.is_empty()).then(|| format!("shaping: {}", parts.join(", ")))
 }
 
 /// The Auto-Mode state machine. See the module docs.
@@ -139,11 +416,29 @@ pub struct AutoModeEngine {
     heat_since: Option<f64>,
     thermal_latched: bool,
     boost_latched: bool,
+    /// When hardware throttling was first seen (cleared once it stops).
+    throttle_since: Option<f64>,
+    /// Recovery cooling is held until this time after throttling clears.
+    throttle_cooldown_until: Option<f64>,
+    /// Cooler Boost requested by sustained hardware throttling. Kept apart
+    /// from `boost_latched`, whose temperature-based release would drop it
+    /// at once (throttling can happen well below `emergency_temp_c`).
+    throttle_boost_active: bool,
     active_override: Option<ActiveOverride>,
     hint: Option<(ContextHint, f64)>,
     clean_idle_since: Option<f64>,
     last_idle_sample: Option<f64>,
     idle_ema: Option<f32>,
+    /// Shaping temperature EMA (°C), seeded on the first sample.
+    temp_ema: Option<f32>,
+    /// Recent `(now, ema)` samples for the EMA slope.
+    ema_history: VecDeque<(f64, f32)>,
+    /// Slewed clamshell / fast-charge offset added to `T_pred` (°C).
+    env_offset_c: f32,
+    /// Own clock of the shaping tracker, shared by [`Self::tick`] and
+    /// [`Self::tick_os_power_fallback`] (never touches `last_tick`).
+    thermal_last_tick: Option<f64>,
+    ladder: ThermalLadderState,
 }
 
 fn rank(m: ShiftMode) -> u8 {
@@ -197,13 +492,14 @@ fn curve_change_exceeds_deadband(a: &FanCurve, b: &FanCurve, speed_db: u8, temp_
 
 /// Dwell / deadband / anchor-snap gate for one fan curve. Records `candidate`
 /// in `applied` (and clears `force`) when a write is warranted.
+/// `bypass_dwell` (emergency / throttle recovery) writes any change at once.
 fn gate_curve_write(
     applied: &mut Option<(FanCurve, f64)>,
     force: &mut bool,
     candidate: FanCurve,
     (quiet, max): (&FanCurve, &FanCurve),
     now: f64,
-    emergency: bool,
+    bypass_dwell: bool,
     cfg: &DaemonConfig,
 ) -> bool {
     let write = match *applied {
@@ -213,7 +509,7 @@ fn gate_curve_write(
             false
         }
         Some((prev, at)) => {
-            if *force || emergency {
+            if *force || bypass_dwell {
                 true
             } else if now - at < cfg.min_curve_dwell_secs {
                 false
@@ -260,11 +556,19 @@ impl AutoModeEngine {
             heat_since: None,
             thermal_latched: false,
             boost_latched: false,
+            throttle_since: None,
+            throttle_cooldown_until: None,
+            throttle_boost_active: false,
             active_override: None,
             hint: None,
             clean_idle_since: None,
             last_idle_sample: None,
             idle_ema: None,
+            temp_ema: None,
+            ema_history: VecDeque::with_capacity(SHAPING_HISTORY_LEN),
+            env_offset_c: 0.0,
+            thermal_last_tick: None,
+            ladder: ThermalLadderState::default(),
         }
     }
 
@@ -453,6 +757,16 @@ impl AutoModeEngine {
             self.force_curve = true;
             self.force_gpu_curve = true;
         }
+
+        // --- Smooth predictive thermal shaping ------------------------------
+        // Hard limits (thermal latch, emergency, critical) stay on the raw
+        // temperature; the environment offset never feeds `pressure` /
+        // `blend_t` (the clamshell floor and fast-charge bias cover fans).
+        let docked = !s.lid_open && s.display_on && !bag;
+        let fast_charging = s.ac_online && s.charge_rate_mw >= cfg.fast_charge_mw_threshold;
+        let track = self.update_thermal_track(now, temp_f, docked, fast_charging);
+        self.update_thermal_ladder(now, temp_f, track, budget, true);
+
         if cpu_emergency {
             reasons.push(format!("EMERGENCY {temp}°C >= {}°C", cfg.emergency_temp_c));
         } else if let Some(since) = self.emergency_since {
@@ -475,6 +789,51 @@ impl AutoModeEngine {
                     cfg.emergency_sustain_secs
                 ));
             }
+        }
+
+        // --- Hardware throttle recovery -------------------------------------
+        // Stage 1 (immediately, held for `throttle_cooldown_secs` after the
+        // throttle clears): max-anchor fans, Shift cap, OS turbo off.
+        // Stage 2 (sustained throttling): Cooler Boost, also held through the
+        // cooldown once engaged.
+        if !cfg.throttle_recovery_enabled {
+            self.throttle_since = None;
+            self.throttle_cooldown_until = None;
+            self.throttle_boost_active = false;
+        }
+        let throttled_active = cfg.throttle_recovery_enabled && s.cpu_throttled;
+        let throttle_tail = cfg.throttle_recovery_enabled
+            && !throttled_active
+            && self.throttle_cooldown_until.is_some_and(|u| now < u);
+        let throttle_recovery = throttled_active || throttle_tail;
+        if throttled_active {
+            self.throttle_since.get_or_insert(now);
+            self.throttle_cooldown_until = Some(now + cfg.throttle_cooldown_secs);
+        } else if !throttle_tail {
+            // Only a fully expired cooldown resets the episode: a brief DPTF
+            // flicker must neither restart the sustain timer nor flap Cooler
+            // Boost.
+            self.throttle_since = None;
+            self.throttle_cooldown_until = None;
+        }
+        let throttle_sustain = if budget == NoiseBudget::Quiet {
+            cfg.throttle_boost_sustain_secs * 2.0
+        } else {
+            cfg.throttle_boost_sustain_secs
+        };
+        // Engages only while actually throttled; once engaged, Cooler Boost
+        // holds through the cooldown tail (no flapping on a DPTF flicker) and
+        // clears automatically when the tail expires.
+        self.throttle_boost_active = if throttled_active {
+            self.throttle_since
+                .is_some_and(|t| now - t >= throttle_sustain)
+        } else {
+            throttle_tail && self.throttle_boost_active
+        };
+        if throttled_active {
+            reasons.push("hw throttle: recovery cooling".into());
+        } else if throttle_tail {
+            reasons.push("hw throttle cooldown: holding cooling".into());
         }
 
         // --- blend_t target + slew -----------------------------------------
@@ -504,7 +863,7 @@ impl AutoModeEngine {
                 gpu_temp.unwrap_or(0)
             ));
         }
-        if s.ac_online && s.charge_rate_mw >= cfg.fast_charge_mw_threshold {
+        if fast_charging {
             target = (target + cfg.fast_charge_cool_bias).min(1.0);
             reasons.push("fast charging: cooling bias".into());
         }
@@ -512,6 +871,18 @@ impl AutoModeEngine {
         // sustained emergency lifts it.
         if budget == NoiseBudget::Quiet && !emergency {
             target = target.min(cfg.quiet_max_blend_t);
+        }
+        // Docked clamshell: the closed lid chokes the keyboard-deck intake,
+        // so keep steady airflow. Applied after Quiet's ceiling on purpose.
+        let clamshell = !s.lid_open && s.display_on && !bag && cfg.clamshell_cool_bias > 0.0;
+        let clamshell_floor = if clamshell {
+            cfg.clamshell_cool_bias.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if target < clamshell_floor {
+            target = clamshell_floor;
+            reasons.push("clamshell: cooling floor".into());
         }
         let rpm_cap = match budget {
             NoiseBudget::Quiet => Some(cfg.quiet_max_rpm),
@@ -526,12 +897,19 @@ impl AutoModeEngine {
                 && temp < cfg.high_perf_temp_ceil_c
                 && gpu_temp.is_none_or(|gt| gt < cfg.gpu_emergency_temp_c)
                 && !emergency
+                && !throttle_recovery
             {
-                target = 0.0;
+                // Never below the clamshell floor.
+                target = if clamshell {
+                    target.min(clamshell_floor)
+                } else {
+                    0.0
+                };
                 reasons.push(format!("soft rpm clamp ({rpm} > {cap} rpm)"));
             }
         }
-        if emergency {
+        let mut shaping_snap = false;
+        if emergency || throttle_recovery {
             self.blend_t = 1.0;
         } else if self.snap_blend_down && target < self.blend_t {
             // The user explicitly asked for a quieter budget / Auto: honour
@@ -539,10 +917,33 @@ impl AutoModeEngine {
             self.blend_t = target;
             reasons.push("explicit change: fan blend snapped down".into());
         } else {
-            let up = cfg.slew_up_per_min * (dt / 60.0) as f32;
-            let down = cfg.slew_down_per_min * (dt / 60.0) as f32;
-            self.blend_t =
-                (self.blend_t + (target - self.blend_t).clamp(-down, up)).clamp(0.0, 1.0);
+            let shaping = cfg.thermal_shaping_enabled && !self.snap_blend_down;
+            // Slope-gated: a steady temperature (slope 0) keeps the exact
+            // configured slew, and the EMA filters short spikes so they
+            // rarely reach the snap point.
+            let mut up_per_min = cfg.slew_up_per_min;
+            if shaping && track.slope > 0.0 && track.ema >= SHAPING_SLEW_EMA_C {
+                up_per_min *= 1.0 + SHAPING_SLEW_GAIN * track.slope.clamp(0.0, 1.0);
+            }
+            if shaping
+                && track.t_pred() >= SHAPING_SNAP_TPRED_C
+                && track.slope >= SHAPING_SNAP_SLOPE
+                && target > self.blend_t
+            {
+                // A real sustained ramp: airflow now, before it overshoots.
+                self.blend_t = target;
+                shaping_snap = true;
+                reasons.push(format!(
+                    "shaping: fan blend snapped up (T_pred {:.0}°C, +{:.1}°C/s)",
+                    track.t_pred(),
+                    track.slope
+                ));
+            } else {
+                let up = up_per_min * (dt / 60.0) as f32;
+                let down = cfg.slew_down_per_min * (dt / 60.0) as f32;
+                self.blend_t =
+                    (self.blend_t + (target - self.blend_t).clamp(-down, up)).clamp(0.0, 1.0);
+            }
         }
         self.snap_blend_down = false;
 
@@ -568,9 +969,13 @@ impl AutoModeEngine {
             ShiftMode::MaxBattery
         } else if let Some(mode) = override_mode {
             reasons.push("shift override".into());
-            if emergency && rank(mode) > rank(ShiftMode::Balanced) {
+            if (emergency || throttle_recovery) && rank(mode) > rank(ShiftMode::Balanced) {
                 protective = true;
-                reasons.push("emergency caps override at balanced".into());
+                reasons.push(if emergency {
+                    "emergency caps override at balanced".into()
+                } else {
+                    "hw throttle caps override at balanced".into()
+                });
                 ShiftMode::Balanced
             } else {
                 mode
@@ -612,6 +1017,20 @@ impl AutoModeEngine {
                     reasons.push(why.to_owned());
                 }
             };
+            // No 45 s High Performance burst under a closed lid: the choked
+            // intake turns it straight into a throttle.
+            if cfg.thermal_shaping_enabled
+                && docked
+                && budget != NoiseBudget::Uncapped
+                && !emergency
+                && !throttle_recovery
+            {
+                cap(
+                    &mut t,
+                    ShiftMode::Balanced,
+                    "clamshell: high performance capped",
+                );
+            }
             match budget {
                 NoiseBudget::Quiet => {
                     if cfg.quiet_allow_max_battery && pressure >= QUIET_CAP_MAX_BATTERY_P {
@@ -642,6 +1061,10 @@ impl AutoModeEngine {
                             );
                         }
                     }
+                    // Only ever set while shaping is enabled.
+                    if self.ladder.shift_cut_silent {
+                        cap(&mut t, ShiftMode::Silent, "shaping: shift cut to silent");
+                    }
                 }
                 NoiseBudget::Uncapped => {}
             }
@@ -654,6 +1077,14 @@ impl AutoModeEngine {
                     ShiftMode::Silent
                 };
                 cap(&mut t, c, "emergency: shift cut");
+            }
+            if throttle_recovery {
+                let c = if budget == NoiseBudget::Quiet {
+                    ShiftMode::Silent
+                } else {
+                    ShiftMode::Balanced
+                };
+                cap(&mut t, c, "hw throttle: shift capped");
             }
             if !s.ac_online {
                 if s.battery_pct <= cfg.low_battery_pct {
@@ -686,13 +1117,20 @@ impl AutoModeEngine {
             // not flap the latch off.
             self.boost_latched = false;
         }
-        let mut cooler_boost = self.boost_latched;
+        let mut cooler_boost = self.boost_latched || self.throttle_boost_active;
         if let Some(v) = self
             .active_override
             .as_ref()
             .and_then(|o| o.spec.cooler_boost)
         {
             cooler_boost = v;
+        }
+        if self.throttle_boost_active && cooler_boost {
+            reasons.push(if throttled_active {
+                "hw throttle: Cooler Boost active".into()
+            } else {
+                "hw throttle cooldown: holding Cooler Boost".into()
+            });
         }
         if temp >= cfg.critical_temp_c || gpu_critical {
             cooler_boost = true;
@@ -735,13 +1173,14 @@ impl AutoModeEngine {
         }
 
         // --- Curve write gating -------------------------------------------
+        let bypass_curve_dwell = emergency || throttle_recovery || shaping_snap;
         let should_write_curve = gate_curve_write(
             &mut self.applied_curve,
             &mut self.force_curve,
             candidate,
             (&cfg.quiet_anchor, &cfg.max_anchor),
             now,
-            emergency,
+            bypass_curve_dwell,
             &cfg,
         );
         let should_write_gpu_curve = gate_curve_write(
@@ -753,50 +1192,14 @@ impl AutoModeEngine {
                 &cfg.effective_gpu_max_anchor(),
             ),
             now,
-            emergency,
+            bypass_curve_dwell,
             &cfg,
         );
 
         let os_power_hint = if bag {
-            Some(OsPowerHint {
-                epp_percent: Some(100),
-                boost_enabled: Some(false),
-                boost_mode: Some(0),
-                max_cpu_pct: Some(50),
-            })
-        } else if emergency {
-            Some(OsPowerHint {
-                epp_percent: None,
-                boost_enabled: Some(false),
-                boost_mode: Some(0),
-                max_cpu_pct: None,
-            })
-        } else if cfg.os_power_hints_enabled {
-            let (epp, boost_mode, max_cpu) = match budget {
-                NoiseBudget::Quiet => (
-                    cfg.os_epp_quiet.min(100),
-                    cfg.os_boost_quiet.min(6),
-                    cfg.os_max_cpu_pct_quiet.clamp(5, 100),
-                ),
-                NoiseBudget::Balanced => (
-                    cfg.os_epp_balanced.min(100),
-                    cfg.os_boost_balanced.min(6),
-                    cfg.os_max_cpu_pct_balanced.clamp(5, 100),
-                ),
-                NoiseBudget::Uncapped => (
-                    cfg.os_epp_uncapped.min(100),
-                    cfg.os_boost_uncapped.min(6),
-                    cfg.os_max_cpu_pct_uncapped.clamp(5, 100),
-                ),
-            };
-            Some(OsPowerHint {
-                epp_percent: Some(epp),
-                boost_enabled: Some(boost_mode != 0),
-                boost_mode: Some(boost_mode),
-                max_cpu_pct: Some(max_cpu),
-            })
+            Some(BAG_GUARD_HINT)
         } else {
-            None
+            self.os_power_hint(budget, docked, emergency || throttle_recovery, &mut reasons)
         };
 
         let override_remaining_secs = self
@@ -821,6 +1224,204 @@ impl AutoModeEngine {
             emergency,
             reason: reasons.join("; "),
         }
+    }
+
+    /// Zero-EC fallback for when telemetry is unavailable but an OS-side
+    /// temperature estimate is (e.g. ACPI thermal zone via PDH): advances
+    /// only the shaping tracker (EMA, slope, environment offset) and ladder,
+    /// and returns the merged OS power hint. Never touches the fan blend,
+    /// curve / Shift write state or [`Self::tick`]'s clock.
+    ///
+    /// Honours `os_power_hints_enabled` / `thermal_shaping_enabled` exactly
+    /// like [`Self::tick`]; `cpu_throttled` (with throttle recovery enabled)
+    /// or a critical temperature forces Turbo Boost off.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick_os_power_fallback(
+        &mut self,
+        now_secs: f64,
+        temp_c: u8,
+        budget: NoiseBudget,
+        lid_open: bool,
+        display_on: bool,
+        ac_online: bool,
+        charge_rate_mw: i32,
+        cpu_throttled: bool,
+    ) -> Option<OsPowerHint> {
+        let bag = !lid_open && !display_on && !ac_online;
+        let docked = !lid_open && display_on && !bag;
+        let fast_charging = ac_online && charge_rate_mw >= self.config.fast_charge_mw_threshold;
+        let temp_f = f32::from(temp_c);
+        let track = self.update_thermal_track(now_secs, temp_f, docked, fast_charging);
+        // Tighten-only: an imprecise thermal-zone reading must never loosen
+        // an active OS power cap before EC telemetry returns.
+        self.update_thermal_ladder(now_secs, temp_f, track, budget, false);
+        if bag {
+            return Some(BAG_GUARD_HINT);
+        }
+        let protect = (cpu_throttled && self.config.throttle_recovery_enabled)
+            || temp_c >= self.config.critical_temp_c;
+        self.os_power_hint(budget, docked, protect, &mut Vec::new())
+    }
+
+    /// Advances the shaping tracker to `now` on its own clock: time-based
+    /// EMA (`τ = 6 s`), EMA slope against the newest sample ≥ 4 s old, and the
+    /// slewed environment offset. A resume-sized gap (or time going
+    /// backwards) re-seeds the EMA and clears the slope history.
+    fn update_thermal_track(
+        &mut self,
+        now: f64,
+        temp_f: f32,
+        docked: bool,
+        fast_charging: bool,
+    ) -> ThermalTrack {
+        let first = self.thermal_last_tick.is_none();
+        let dt = self
+            .thermal_last_tick
+            .map_or(0.0, |prev| (now - prev).clamp(0.0, MAX_TICK_DT_SECS));
+        self.thermal_last_tick = Some(now);
+
+        let reseed =
+            dt >= MAX_TICK_DT_SECS || self.ema_history.back().is_some_and(|&(t, _)| now < t);
+        let ema = match self.temp_ema {
+            Some(e) if !reseed => {
+                let alpha = 1.0 - (-dt / SHAPING_EMA_TAU_SECS).exp();
+                e + alpha as f32 * (temp_f - e)
+            }
+            _ => {
+                self.ema_history.clear();
+                temp_f
+            }
+        };
+        self.temp_ema = Some(ema);
+        let slope = self
+            .ema_history
+            .iter()
+            .rev()
+            .find(|&&(t, _)| now - t >= SHAPING_SLOPE_MIN_SPAN_SECS)
+            .map_or(0.0, |&(t, old)| {
+                ((ema - old) / (now - t) as f32).clamp(0.0, SHAPING_SLOPE_MAX)
+            });
+        if self.ema_history.back().is_none_or(|&(t, _)| now > t) {
+            if self.ema_history.len() >= SHAPING_HISTORY_LEN {
+                self.ema_history.pop_front();
+            }
+            self.ema_history.push_back((now, ema));
+        }
+
+        let mut target_env: f32 = 0.0;
+        if docked {
+            target_env += SHAPING_ENV_CLAMSHELL_C;
+        }
+        if fast_charging {
+            target_env += SHAPING_ENV_FAST_CHARGE_C;
+        }
+        let target_env = target_env.clamp(0.0, SHAPING_ENV_MAX_C);
+        self.env_offset_c = if first {
+            target_env
+        } else {
+            let step = SHAPING_ENV_SLEW_C_PER_SEC * dt as f32;
+            self.env_offset_c + (target_env - self.env_offset_c).clamp(-step, step)
+        };
+
+        ThermalTrack {
+            ema,
+            slope,
+            env_offset: self.env_offset_c,
+        }
+    }
+
+    /// Steps the shaping ladder: tightens on `T_eff = max(temp, T_pred)`,
+    /// relaxes on `T_rel = max(temp, ema + env_offset)`. Disabled shaping
+    /// resets it to the user's baselines.
+    fn update_thermal_ladder(
+        &mut self,
+        now: f64,
+        temp_f: f32,
+        track: ThermalTrack,
+        budget: NoiseBudget,
+        allow_relax: bool,
+    ) {
+        if !self.config.thermal_shaping_enabled {
+            self.ladder = ThermalLadderState::default();
+            return;
+        }
+        let t_eff = temp_f.max(track.t_pred());
+        let t_rel = temp_f.max(track.ema + track.env_offset);
+        self.ladder.update(now, t_eff, t_rel, budget, allow_relax);
+    }
+
+    /// OS power levers `(epp, boost_mode, max_cpu)`: the user's baselines
+    /// for `budget`, tightened (never loosened) by the shaping ladder.
+    fn shaped_os_levers(&self, budget: NoiseBudget, docked: bool) -> (u8, u8, u8) {
+        let base = base_os_levers(&self.config, budget);
+        if !self.config.thermal_shaping_enabled {
+            return base;
+        }
+        let (base_epp, base_boost, base_max_cpu) = base;
+        let ladder_epp = match self.ladder.stage_epp {
+            1 => 70,
+            2 => 85,
+            3 => 100,
+            // Docked clamshell: lean slightly efficient even when cool.
+            _ if docked && budget == NoiseBudget::Balanced => 60,
+            _ => 0,
+        };
+        let ladder_max_cpu = match self.ladder.throttle_step {
+            1 => 90,
+            2 => 80,
+            3 => 70,
+            _ => 100,
+        };
+        let boost_mode = if base_boost == 0 || self.ladder.boost_cut {
+            0
+        } else {
+            base_boost
+        };
+        (
+            base_epp.max(ladder_epp).min(100),
+            boost_mode,
+            base_max_cpu.min(ladder_max_cpu).clamp(5, 100),
+        )
+    }
+
+    /// OS power hint outside Bag Guard. `protect` (emergency / throttle
+    /// recovery) forces Turbo Boost off; with shaping and OS power hints
+    /// both enabled the hint is always complete, so no earlier Max CPU cap
+    /// is left stranded.
+    fn os_power_hint(
+        &self,
+        budget: NoiseBudget,
+        docked: bool,
+        protect: bool,
+        reasons: &mut Vec<String>,
+    ) -> Option<OsPowerHint> {
+        let cfg = &self.config;
+        let shaping = cfg.os_power_hints_enabled && cfg.thermal_shaping_enabled;
+        if protect && !shaping {
+            // Turbo off so the CPU can't spike straight back into the
+            // throttle; `max_cpu_pct` is left alone.
+            return Some(OsPowerHint {
+                epp_percent: None,
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
+                max_cpu_pct: None,
+            });
+        }
+        if !cfg.os_power_hints_enabled {
+            return None;
+        }
+        let (epp, boost_mode, max_cpu) = self.shaped_os_levers(budget, docked);
+        if shaping {
+            let base = base_os_levers(cfg, budget);
+            reasons.extend(shaping_clause(base, (epp, boost_mode, max_cpu)));
+        }
+        let boost_mode = if protect { 0 } else { boost_mode };
+        Some(OsPowerHint {
+            epp_percent: Some(epp),
+            boost_enabled: Some(boost_mode != 0),
+            boost_mode: Some(boost_mode),
+            max_cpu_pct: Some(max_cpu),
+        })
     }
 
     fn expire_override(&mut self, now: f64, s: &SystemSignals, reasons: &mut Vec<String>) {
@@ -910,6 +1511,7 @@ mod tests {
             display_on: true,
             gpu_temp_c: None,
             gpu_fan_rpm: None,
+            cpu_throttled: false,
         }
     }
 
@@ -2635,6 +3237,694 @@ mod tests {
                 .os_power_hint
                 .and_then(|h| h.max_cpu_pct),
             Some(90)
+        );
+    }
+
+    // --- Hardware throttle recovery --------------------------------------------
+
+    /// Throttling well below `emergency_temp_c` (e.g. a PROCHOT from VRM heat).
+    fn throttled() -> SystemSignals {
+        SystemSignals {
+            cpu_temp_c: 67,
+            cpu_throttled: true,
+            ..sig()
+        }
+    }
+
+    #[test]
+    fn throttle_recovery_stage1_snaps_fans_and_disables_turbo() {
+        // Quiet with a loud fan: both the Quiet ceiling and the soft RPM
+        // clamp would normally hold the blend down.
+        let mut e = budget(NoiseBudget::Quiet);
+        let loud = SystemSignals {
+            fan_rpm: 3500,
+            cpu_util_pct: 90.0,
+            ..throttled()
+        };
+        let d = e.tick(
+            0.0,
+            &SystemSignals {
+                cpu_throttled: false,
+                ..loud
+            },
+        );
+        assert!(d.reason.contains("soft rpm clamp"), "{}", d.reason);
+        assert_eq!(d.blend_t, 0.0);
+
+        // Within curve dwell, the max anchor is still written at once.
+        let d = e.tick(5.0, &loud);
+        assert_eq!(d.blend_t, 1.0);
+        assert!(d.should_write_curve, "stage 1 bypasses curve dwell");
+        assert_eq!(d.curve, e.config().max_anchor);
+        assert!(!d.reason.contains("soft rpm clamp"), "{}", d.reason);
+        assert!(d.reason.contains("hw throttle: recovery cooling"));
+        assert!(!d.emergency);
+        assert!(!d.cooler_boost, "stage 2 needs a sustained throttle");
+        assert_eq!(d.shift_mode, ShiftMode::Silent);
+        assert_eq!(
+            d.os_power_hint,
+            Some(OsPowerHint {
+                epp_percent: None,
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
+                max_cpu_pct: None,
+            })
+        );
+
+        // OS power hints opted in: recovery still forces turbo off, merged
+        // into one complete hint (no stale Max CPU cap left behind).
+        let mut e = engine_with(|c| c.os_power_hints_enabled = true);
+        let d = e.tick(0.0, &throttled());
+        assert_eq!(
+            d.os_power_hint,
+            Some(OsPowerHint {
+                epp_percent: Some(50),
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
+                max_cpu_pct: Some(100),
+            })
+        );
+        // Shaping disabled: the legacy partial turbo-off hint.
+        let mut e = engine_with(|c| {
+            c.os_power_hints_enabled = true;
+            c.thermal_shaping_enabled = false;
+        });
+        let hint = e.tick(0.0, &throttled()).os_power_hint.unwrap();
+        assert_eq!(hint.boost_enabled, Some(false));
+        assert_eq!(hint.boost_mode, Some(0));
+        assert_eq!(hint.max_cpu_pct, None);
+        assert_eq!(hint.epp_percent, None);
+    }
+
+    #[test]
+    fn throttle_recovery_caps_shift_and_overrides() {
+        // Burst in High Performance, then throttling: protective step-down
+        // to Balanced bypasses shift dwell.
+        let mut e = engine();
+        let busy = SystemSignals {
+            cpu_temp_c: 60,
+            cpu_util_pct: 90.0,
+            ..sig()
+        };
+        assert_eq!(e.tick(0.0, &busy).shift_mode, ShiftMode::HighPerformance);
+        let d = e.tick(
+            5.0,
+            &SystemSignals {
+                cpu_throttled: true,
+                ..busy
+            },
+        );
+        assert_eq!(d.shift_mode, ShiftMode::Balanced);
+        assert!(d.should_write_shift);
+        assert!(
+            d.reason.contains("hw throttle: shift capped"),
+            "{}",
+            d.reason
+        );
+
+        // A High Performance override is capped at Balanced too.
+        let mut e = engine();
+        e.set_override(
+            0.0,
+            OverrideSpec {
+                mode: Some(ShiftMode::HighPerformance),
+                ..spec(OverrideDuration::Indefinite)
+            },
+        );
+        assert_eq!(e.tick(0.0, &sig()).shift_mode, ShiftMode::HighPerformance);
+        let d = e.tick(1.0, &throttled());
+        assert_eq!(d.shift_mode, ShiftMode::Balanced);
+        assert!(d.should_write_shift);
+        assert!(
+            d.reason.contains("hw throttle caps override"),
+            "{}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn throttle_recovery_stage2_boost_waits_longer_in_quiet() {
+        let first_boost = |b: NoiseBudget| {
+            let mut e = budget(b);
+            run(&mut e, 0.0, 120.0, 1.0, &throttled())
+                .into_iter()
+                .find(|(_, d)| d.cooler_boost)
+                .map(|(t, d)| {
+                    assert!(d.reason.contains("hw throttle: Cooler Boost active"));
+                    assert!(!d.emergency);
+                    t
+                })
+                .unwrap()
+        };
+        assert_eq!(first_boost(NoiseBudget::Balanced), 15.0);
+        assert_eq!(first_boost(NoiseBudget::Uncapped), 15.0);
+        assert_eq!(first_boost(NoiseBudget::Quiet), 30.0);
+    }
+
+    #[test]
+    fn throttle_clear_holds_boost_and_cooling_for_cooldown() {
+        let calm = SystemSignals {
+            cpu_throttled: false,
+            ..throttled()
+        };
+
+        // Boost engaged (at 15 s), then the throttle clears briefly: both
+        // stage 1 cooling and Cooler Boost hold (no flapping).
+        let mut e = engine();
+        let d = last(&mut e, 0.0, 20.0, 1.0, &throttled());
+        assert!(d.cooler_boost);
+        let d = e.tick(21.0, &calm);
+        assert!(d.cooler_boost, "Cooler Boost holds through the cooldown");
+        assert_eq!(d.blend_t, 1.0);
+        assert!(
+            d.reason
+                .contains("hw throttle cooldown: holding Cooler Boost"),
+            "{}",
+            d.reason
+        );
+        assert_eq!(
+            d.os_power_hint.and_then(|h| h.boost_enabled),
+            Some(false),
+            "turbo stays off through the cooldown"
+        );
+        // A brief (5 s < 30 s cooldown) clear keeps everything on.
+        for (t, d) in run(&mut e, 22.0, 25.0, 1.0, &calm) {
+            assert_eq!(d.blend_t, 1.0, "t={t}");
+            assert!(d.cooler_boost, "t={t}");
+        }
+        // Last throttled tick at 20 s + 30 s cooldown.
+        for (t, d) in run(&mut e, 26.0, 49.0, 1.0, &calm) {
+            assert_eq!(d.blend_t, 1.0, "t={t}");
+            assert!(d.cooler_boost, "t={t}");
+        }
+        // Cooldown expired: Cooler Boost drops, the episode resets and the
+        // normal (slow) down-slew resumes.
+        let d = e.tick(50.0, &calm);
+        assert!(!d.cooler_boost);
+        assert!(e.throttle_since.is_none() && e.throttle_cooldown_until.is_none());
+        assert!(!e.throttle_boost_active);
+        assert!(!d.reason.contains("hw throttle"), "{}", d.reason);
+        assert!(d.blend_t < 1.0 && d.blend_t > 0.99, "{}", d.blend_t);
+        assert_eq!(d.os_power_hint, None);
+
+        // A brief dip before the 15 s sustain does not reset the sustain
+        // timer, and does not engage Cooler Boost on its own.
+        let mut e = engine();
+        assert!(!last(&mut e, 0.0, 10.0, 1.0, &throttled()).cooler_boost);
+        for (t, d) in run(&mut e, 11.0, 13.0, 1.0, &calm) {
+            assert!(!d.cooler_boost, "t={t}");
+            assert_eq!(d.blend_t, 1.0, "t={t}");
+            assert_eq!(e.throttle_since, Some(0.0), "t={t}");
+        }
+        assert!(!e.tick(14.0, &throttled()).cooler_boost);
+        let d = e.tick(15.0, &throttled());
+        assert!(d.cooler_boost, "original sustain timer finishes at 15 s");
+        assert!(
+            d.reason.contains("hw throttle: Cooler Boost active"),
+            "{}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn explicit_boost_off_override_wins_over_throttle_boost() {
+        let mut e = engine();
+        e.set_override(
+            0.0,
+            OverrideSpec {
+                cooler_boost: Some(false),
+                ..spec(OverrideDuration::Indefinite)
+            },
+        );
+        let d = last(&mut e, 0.0, 60.0, 1.0, &throttled());
+        assert!(!d.cooler_boost);
+        assert_eq!(d.blend_t, 1.0, "stage 1 still applies");
+        assert!(!d.reason.contains("Cooler Boost active"), "{}", d.reason);
+    }
+
+    #[test]
+    fn throttle_recovery_can_be_disabled() {
+        let mut e = engine_with(|c| c.throttle_recovery_enabled = false);
+        let d = last(&mut e, 0.0, 60.0, 1.0, &throttled());
+        assert!(d.blend_t < 0.5, "{}", d.blend_t);
+        assert!(!d.cooler_boost);
+        assert!(!d.reason.contains("hw throttle"), "{}", d.reason);
+        assert_eq!(d.os_power_hint, None);
+
+        // Disabling mid-recovery clears all throttle state at once.
+        let mut e = engine();
+        assert!(last(&mut e, 0.0, 20.0, 1.0, &throttled()).cooler_boost);
+        let mut cfg = e.config().clone();
+        cfg.throttle_recovery_enabled = false;
+        e.update_config(cfg);
+        let d = e.tick(21.0, &throttled());
+        assert!(!d.cooler_boost);
+        assert!(!d.reason.contains("hw throttle"), "{}", d.reason);
+        assert!(e.throttle_since.is_none() && e.throttle_cooldown_until.is_none());
+        assert!(!e.throttle_boost_active);
+    }
+
+    // --- Clamshell ---------------------------------------------------------------
+
+    #[test]
+    fn clamshell_floor_applies_after_quiet_cap_and_bounds_rpm_clamp() {
+        let settle = |e: &mut AutoModeEngine, s: &SystemSignals| last(e, 0.0, 300.0, 5.0, s);
+        // 80 °C under Quiet targets above the 0.25 ceiling.
+        let docked = SystemSignals {
+            cpu_temp_c: 80,
+            lid_open: false,
+            display_on: true,
+            ..sig()
+        };
+
+        let mut q = budget(NoiseBudget::Quiet);
+        let d = settle(&mut q, &docked);
+        assert!((d.blend_t - 0.50).abs() < 1e-6, "{}", d.blend_t);
+        assert!(
+            d.reason.contains("clamshell: cooling floor"),
+            "{}",
+            d.reason
+        );
+        // A loud fan clamps the blend to the floor, not to 0.
+        let d = last(
+            &mut q,
+            305.0,
+            400.0,
+            5.0,
+            &SystemSignals {
+                fan_rpm: 3500,
+                ..docked
+            },
+        );
+        assert!(d.reason.contains("soft rpm clamp"), "{}", d.reason);
+        assert!((d.blend_t - 0.50).abs() < 1e-6, "{}", d.blend_t);
+
+        // Lid open: Quiet's ceiling holds.
+        let mut q = budget(NoiseBudget::Quiet);
+        let d = settle(
+            &mut q,
+            &SystemSignals {
+                lid_open: true,
+                ..docked
+            },
+        );
+        assert!((d.blend_t - 0.25).abs() < 1e-6, "{}", d.blend_t);
+        assert!(!d.reason.contains("clamshell"));
+
+        // `clamshell_cool_bias = 0.0` disables the floor.
+        let mut q = engine_with(|c| {
+            c.default_noise_budget = NoiseBudget::Quiet;
+            c.clamshell_cool_bias = 0.0;
+        });
+        let d = settle(&mut q, &docked);
+        assert!((d.blend_t - 0.25).abs() < 1e-6, "{}", d.blend_t);
+        assert!(!d.reason.contains("clamshell"));
+
+        // Cool and docked under Balanced: lifted off the quiet anchor.
+        let mut b = engine();
+        let d = settle(
+            &mut b,
+            &SystemSignals {
+                cpu_temp_c: 45,
+                ..docked
+            },
+        );
+        assert!((d.blend_t - 0.50).abs() < 1e-6, "{}", d.blend_t);
+    }
+
+    // --- Smooth predictive thermal shaping --------------------------------------
+
+    fn hints_on(b: NoiseBudget) -> AutoModeEngine {
+        engine_with(|c| {
+            c.default_noise_budget = b;
+            c.os_power_hints_enabled = true;
+        })
+    }
+
+    fn hint(d: &PolicyDecision) -> OsPowerHint {
+        d.os_power_hint.clone().expect("OS power hint")
+    }
+
+    #[test]
+    fn shaping_clamshell_ramp_progresses_smoothly() {
+        let mut e = hints_on(NoiseBudget::Balanced);
+        let slew_step = e.config().slew_up_per_min / 60.0;
+        let docked = |temp: u8| SystemSignals {
+            cpu_temp_c: temp,
+            cpu_util_pct: 100.0,
+            lid_open: false,
+            display_on: true,
+            ..sig()
+        };
+        // Settle at 60 °C, then a CPU-Z style +1 °C/s ramp to 91 °C, held.
+        let mut ds = run(&mut e, 0.0, 20.0, 1.0, &docked(60));
+        let first = &ds[0].1;
+        assert_eq!(first.shift_mode, ShiftMode::Balanced, "{}", first.reason);
+        assert!(
+            first.reason.contains("clamshell: high performance capped"),
+            "{}",
+            first.reason
+        );
+        assert_eq!(hint(first).epp_percent, Some(60), "docked clamshell EPP");
+        let mut t = 21.0;
+        for temp in 61..=91u8 {
+            ds.push((t, e.tick(t, &docked(temp))));
+            t += 1.0;
+        }
+        ds.extend(run(&mut e, t, t + 10.0, 1.0, &docked(91)));
+        assert!(ds.iter().all(|(_, d)| !d.emergency));
+
+        let first_at = |pred: &dyn Fn(&PolicyDecision) -> bool| {
+            ds.iter()
+                .find(|(_, d)| pred(d))
+                .map(|(t, _)| *t)
+                .expect("stage reached")
+        };
+        let epp70 = first_at(&|d| hint(d).epp_percent == Some(70));
+        let epp85 = first_at(&|d| hint(d).epp_percent == Some(85));
+        let boost_off = first_at(&|d| hint(d).boost_enabled == Some(false));
+        let cpu90 = first_at(&|d| hint(d).max_cpu_pct == Some(90));
+        let cpu80 = first_at(&|d| hint(d).max_cpu_pct == Some(80));
+        let cpu70 = first_at(&|d| hint(d).max_cpu_pct == Some(70));
+        let silent = first_at(&|d| d.shift_mode == ShiftMode::Silent);
+        let snap = first_at(&|d| d.reason.contains("fan blend snapped up"));
+        assert!(epp70 < epp85, "{epp70} {epp85}");
+        assert!(epp85 < boost_off, "{epp85} {boost_off}");
+        assert!(boost_off < cpu90, "{boost_off} {cpu90}");
+        assert!(cpu90 < cpu80 && cpu80 < cpu70, "{cpu90} {cpu80} {cpu70}");
+        assert!(silent >= cpu80, "{silent} {cpu80}");
+
+        // Adaptive slew: faster than the configured rate before the snap.
+        assert!(
+            ds.windows(2)
+                .any(|w| w[1].0 < snap && w[1].1.blend_t - w[0].1.blend_t > slew_step + 1e-4),
+            "no adaptive up-slew before the snap"
+        );
+        // The snap lands airflow before the overshoot, bypassing dwell.
+        let (_, d) = ds.iter().find(|(t, _)| *t == snap).unwrap();
+        assert!(d.should_write_curve, "snap bypasses curve dwell");
+        assert!(60.0 + (snap - 20.0) < 88.0, "snapped too late at t={snap}");
+        let (_, d) = ds.iter().find(|(t, _)| *t == silent).unwrap();
+        assert!(d.should_write_shift);
+        assert!(
+            d.reason.contains("shaping: shift cut to silent"),
+            "{}",
+            d.reason
+        );
+    }
+
+    #[test]
+    fn shaping_ignores_brief_browsing_spike() {
+        let mut e = hints_on(NoiseBudget::Balanced);
+        let at = |temp: u8| SystemSignals {
+            cpu_temp_c: temp,
+            cpu_util_pct: 30.0,
+            ..sig()
+        };
+        let mut ds = run(&mut e, 0.0, 29.0, 1.0, &at(58));
+        ds.extend(run(&mut e, 30.0, 31.0, 1.0, &at(78)));
+        ds.extend(run(&mut e, 32.0, 90.0, 1.0, &at(60)));
+        for (t, d) in &ds {
+            let h = hint(d);
+            assert_eq!(h.boost_enabled, Some(true), "t={t}: {}", d.reason);
+            assert_eq!(h.max_cpu_pct, Some(100), "t={t}: {}", d.reason);
+            assert!(!d.reason.contains("snapped up"), "t={t}: {}", d.reason);
+            assert!(d.blend_t < 0.05, "t={t}: {}", d.blend_t);
+            assert_eq!(d.shift_mode, ShiftMode::Balanced, "t={t}");
+        }
+    }
+
+    #[test]
+    fn shaping_ladder_tightens_at_once_and_relaxes_one_step_per_interval() {
+        let b = NoiseBudget::Balanced;
+        let stages = |l: &ThermalLadderState| {
+            (
+                l.stage_epp,
+                l.boost_cut,
+                l.throttle_step,
+                l.shift_cut_silent,
+            )
+        };
+        let mut l = ThermalLadderState::default();
+        l.update(0.0, 92.0, 92.0, b, true);
+        assert_eq!(stages(&l), (3, true, 3, true));
+        assert_eq!(l.boost_cut_at, Some(0.0));
+        assert_eq!(
+            l.last_relax_at,
+            Some(0.0),
+            "tightening restarts the relax clock"
+        );
+
+        // Regression: a just-tightened step must not relax on the next tick,
+        // even with a cool `t_rel`.
+        let before = l;
+        l.update(2.0, 60.0, 60.0, b, true);
+        assert_eq!(l, before, "relaxed 2 s after tightening");
+
+        // Tighten-only mode never relaxes, even once the interval elapsed.
+        let mut frozen = l;
+        frozen.update(100.0, 50.0, 50.0, b, false);
+        assert_eq!(frozen, l, "relaxed with allow_relax = false");
+
+        // Cool: one step per 30 s, most aggressive lever first.
+        for (now, want) in [
+            (30.0, (3, true, 2, true)),
+            (60.0, (3, true, 1, true)),
+            (90.0, (3, true, 0, true)),
+            (120.0, (3, true, 0, false)),
+            (150.0, (3, false, 0, false)),
+            (180.0, (2, false, 0, false)),
+            (210.0, (1, false, 0, false)),
+            (240.0, (0, false, 0, false)),
+        ] {
+            let before = l;
+            l.update(now - 1.0, 60.0, 60.0, b, true);
+            assert_eq!(l, before, "relaxed inside the interval at t={}", now - 1.0);
+            l.update(now, 60.0, 60.0, b, true);
+            assert_eq!(stages(&l), want, "t={now}");
+            assert_eq!(l.last_relax_at, Some(now));
+        }
+
+        // Re-tightens at once and restarts the relax clock, so nothing
+        // (including the Boost Off cut, held >= 20 s anyway) relaxes for 30 s.
+        l.update(260.0, 85.0, 85.0, b, true);
+        assert_eq!(stages(&l), (3, true, 0, false));
+        assert_eq!(l.boost_cut_at, Some(260.0));
+        assert_eq!(l.last_relax_at, Some(260.0));
+        let before = l;
+        l.update(289.0, 60.0, 60.0, b, true);
+        assert_eq!(l, before, "relaxed inside the post-tighten hold");
+        l.update(290.0, 60.0, 60.0, b, true);
+        assert!(!l.boost_cut, "boost relaxes first once the hold elapsed");
+        assert_eq!(l.boost_cut_at, None);
+        assert_eq!(l.stage_epp, 3);
+
+        // A prediction that still calls for a stage blocks relaxing it.
+        let mut l = ThermalLadderState::default();
+        l.update(0.0, 86.0, 86.0, b, true);
+        l.update(100.0, 86.0, 70.0, b, true);
+        assert_eq!(stages(&l), (3, true, 1, false));
+        assert_eq!(l.last_relax_at, Some(0.0));
+    }
+
+    #[test]
+    fn shaping_budgets_differ_and_respect_user_baselines() {
+        use NoiseBudget::{Balanced, Quiet, Uncapped};
+        // Quiet shapes earliest, Uncapped waits for 90 °C+.
+        assert_eq!(
+            (
+                ladder_targets(Quiet, 75.0).stage_epp,
+                ladder_targets(Balanced, 75.0).stage_epp,
+                ladder_targets(Uncapped, 75.0).stage_epp
+            ),
+            (3, 1, 0)
+        );
+        let q82 = ladder_targets(Quiet, 82.0);
+        assert!(q82.boost_cut && q82.throttle_step == 1);
+        assert!(!ladder_targets(Balanced, 82.0).boost_cut);
+        assert_eq!(
+            ladder_targets(Uncapped, 89.0),
+            LadderTargets {
+                stage_epp: 0,
+                boost_cut: false,
+                throttle_step: 0,
+                shift_cut_silent: false,
+            }
+        );
+        assert!(ladder_targets(Uncapped, 90.0).boost_cut);
+        assert_eq!(ladder_targets(Uncapped, 91.0).throttle_step, 1);
+        assert!(!ladder_targets(Quiet, 95.0).shift_cut_silent);
+
+        // End to end at a steady 76 °C (slope 0, lid open).
+        let steady = |temp: u8| SystemSignals {
+            cpu_temp_c: temp,
+            ..sig()
+        };
+        let epp_at = |b: NoiseBudget| hint(&hints_on(b).tick(0.0, &steady(76))).epp_percent;
+        assert_eq!(epp_at(Quiet), Some(100));
+        assert_eq!(epp_at(Balanced), Some(70));
+        assert_eq!(epp_at(Uncapped), Some(15), "Uncapped keeps the baseline");
+
+        // User baselines: EPP takes the max, Max CPU the min, boost 0 stays 0.
+        let custom = || {
+            engine_with(|c| {
+                c.os_power_hints_enabled = true;
+                c.os_epp_balanced = 90;
+                c.os_max_cpu_pct_balanced = 60;
+                c.os_boost_balanced = 0;
+            })
+        };
+        let off_hint = |epp: u8, max_cpu: u8| OsPowerHint {
+            epp_percent: Some(epp),
+            boost_enabled: Some(false),
+            boost_mode: Some(0),
+            max_cpu_pct: Some(max_cpu),
+        };
+        assert_eq!(hint(&custom().tick(0.0, &steady(73))), off_hint(90, 60));
+        let d = custom().tick(0.0, &steady(86));
+        assert_eq!(hint(&d), off_hint(100, 60));
+        assert!(d.reason.contains("shaping: EPP 100"), "{}", d.reason);
+        // Default baselines at 86 °C.
+        let d = hints_on(Balanced).tick(0.0, &steady(86));
+        assert_eq!(hint(&d), off_hint(100, 90));
+        assert!(
+            d.reason
+                .contains("shaping: EPP 100, boost off, max CPU 90%"),
+            "{}",
+            d.reason
+        );
+        // Shaping disabled: the exact baseline.
+        let mut off = engine_with(|c| {
+            c.os_power_hints_enabled = true;
+            c.thermal_shaping_enabled = false;
+        });
+        let d = off.tick(0.0, &steady(86));
+        assert_eq!(
+            d.os_power_hint,
+            Some(OsPowerHint {
+                epp_percent: Some(50),
+                boost_enabled: Some(true),
+                boost_mode: Some(2),
+                max_cpu_pct: Some(100),
+            })
+        );
+        assert!(!d.reason.contains("shaping"), "{}", d.reason);
+    }
+
+    #[test]
+    fn shaping_disabled_restores_clamshell_bursts_and_resets_ladder() {
+        let mut e = engine_with(|c| c.thermal_shaping_enabled = false);
+        let docked_busy = SystemSignals {
+            cpu_util_pct: 100.0,
+            lid_open: false,
+            display_on: true,
+            ..sig()
+        };
+        assert_eq!(
+            e.tick(0.0, &docked_busy).shift_mode,
+            ShiftMode::HighPerformance
+        );
+        assert_eq!(e.ladder, ThermalLadderState::default());
+    }
+
+    #[test]
+    fn shaping_env_offset_slews_and_resume_reseeds() {
+        let mut e = engine();
+        e.tick(0.0, &sig());
+        assert_eq!(e.env_offset_c, 0.0);
+        let docked = SystemSignals {
+            lid_open: false,
+            display_on: true,
+            ..sig()
+        };
+        e.tick(1.0, &docked);
+        assert!((e.env_offset_c - 1.0).abs() < 1e-6, "{}", e.env_offset_c);
+        e.tick(3.0, &docked);
+        assert!((e.env_offset_c - 3.0).abs() < 1e-6, "{}", e.env_offset_c);
+        e.tick(10.0, &docked);
+        assert!((e.env_offset_c - 4.0).abs() < 1e-6, "{}", e.env_offset_c);
+        // A resume-sized gap re-seeds the EMA and clears the slope history.
+        e.tick(
+            100.0,
+            &SystemSignals {
+                cpu_temp_c: 80,
+                ..docked
+            },
+        );
+        assert_eq!(e.temp_ema, Some(80.0));
+        assert_eq!(e.ema_history.len(), 1);
+    }
+
+    #[test]
+    fn os_power_fallback_shapes_without_touching_fan_or_shift_state() {
+        use NoiseBudget::Balanced;
+        let mut e = hints_on(Balanced);
+        e.tick(0.0, &sig());
+        let snapshot = |e: &AutoModeEngine| {
+            (
+                e.applied_curve,
+                e.applied_gpu_curve,
+                e.applied_shift,
+                e.blend_t,
+                e.last_tick,
+            )
+        };
+        let before = snapshot(&e);
+        let mut h = None;
+        for i in 1..=10 {
+            h = e.tick_os_power_fallback(f64::from(i), 92, Balanced, true, true, true, 0, false);
+        }
+        assert_eq!(snapshot(&e), before);
+        assert_eq!(
+            h,
+            Some(OsPowerHint {
+                epp_percent: Some(100),
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
+                max_cpu_pct: Some(70),
+            })
+        );
+
+        // Tighten-only: a cool thermal-zone reading during the outage never
+        // relaxes the active cap, however long it lasts.
+        let tightened = e.ladder;
+        let capped = h.clone();
+        for i in 11..=120 {
+            h = e.tick_os_power_fallback(f64::from(i), 50, Balanced, true, true, true, 0, false);
+        }
+        assert_eq!(e.ladder, tightened, "fallback relaxed the ladder");
+        assert_eq!(h, capped, "fallback loosened the OS power cap");
+
+        // A hardware throttle forces turbo off even when cool.
+        let mut e = hints_on(Balanced);
+        assert_eq!(
+            e.tick_os_power_fallback(0.0, 60, Balanced, true, true, true, 0, true),
+            Some(OsPowerHint {
+                epp_percent: Some(50),
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
+                max_cpu_pct: Some(100),
+            })
+        );
+
+        // The clamshell offset shapes earlier than with the lid open.
+        let epp = |lid_open: bool| {
+            hints_on(Balanced)
+                .tick_os_power_fallback(0.0, 75, Balanced, lid_open, true, true, 0, false)
+                .and_then(|h| h.epp_percent)
+        };
+        assert_eq!(epp(true), Some(70));
+        assert_eq!(epp(false), Some(85));
+
+        // OS power hints off: nothing, except the Bag Guard hint.
+        let mut e = engine();
+        assert_eq!(
+            e.tick_os_power_fallback(0.0, 92, Balanced, true, true, true, 0, false),
+            None
+        );
+        assert_eq!(
+            e.tick_os_power_fallback(1.0, 70, Balanced, false, false, false, 0, false),
+            Some(BAG_GUARD_HINT)
         );
     }
 }

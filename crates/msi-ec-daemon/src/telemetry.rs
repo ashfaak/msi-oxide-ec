@@ -41,6 +41,9 @@ pub struct OsSample {
     pub cpu_freq_mhz: Option<u32>,
     /// `% Processor Performance` (actual clock as % of nominal); `None` when unknown.
     pub cpu_perf_pct: Option<f32>,
+    /// Hottest ACPI thermal zone (°C) via PDH, independent of the EC / WMI;
+    /// `None` when unavailable.
+    pub thermal_zone_temp_c: Option<u8>,
 }
 
 impl Default for OsSample {
@@ -53,6 +56,7 @@ impl Default for OsSample {
             battery_health: BatteryHealth::default(),
             cpu_freq_mhz: None,
             cpu_perf_pct: None,
+            thermal_zone_temp_c: None,
         }
     }
 }
@@ -513,6 +517,22 @@ pub struct PdhCpuReading {
     pub perf_pct: Option<f32>,
     /// Live CPU clock (MHz).
     pub freq_mhz: Option<u32>,
+    /// Hottest ACPI thermal zone (°C).
+    pub thermal_zone_temp_c: Option<u8>,
+}
+
+/// Hottest thermal zone (°C) from PDH `Thermal Zone Information`
+/// `Temperature` readings (Kelvin). Non-finite readings and anything outside
+/// `15..=120 °C` (unpopulated or bogus zones) are ignored.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn max_thermal_zone_c(kelvins: impl IntoIterator<Item = f64>) -> Option<u8> {
+    kelvins
+        .into_iter()
+        .filter(|k| k.is_finite())
+        .map(|k| (k - 273.15).round())
+        .filter(|c| (15.0..=120.0).contains(c))
+        .max_by(f64::total_cmp)
+        .map(|c| c as u8)
 }
 
 /// Live clock (MHz): `Actual Frequency` when present, else nominal
@@ -547,6 +567,8 @@ mod pdh {
     pub(super) const FMT_DOUBLE: u32 = 0x0000_0200;
     /// `PDH_FMT_NOCAP100`: `% Processor Performance` / `Utility` may exceed 100.
     pub(super) const FMT_NOCAP100: u32 = 0x0000_8000;
+    /// `PDH_MORE_DATA`: the array buffer is too small (size updated).
+    pub(super) const MORE_DATA: u32 = 0x8000_07D2;
     /// `PDH_CSTATUS_VALID_DATA` / `PDH_CSTATUS_NEW_DATA`.
     const CSTATUS_VALID_DATA: u32 = 0;
     const CSTATUS_NEW_DATA: u32 = 1;
@@ -569,6 +591,16 @@ mod pdh {
         }
     }
 
+    /// `PDH_FMT_COUNTERVALUE_ITEM_W`: one instance of a wildcard counter.
+    #[repr(C)]
+    #[derive(Debug)]
+    pub(super) struct FmtCounterValueItemW {
+        /// Instance name inside the same buffer; layout only, never read.
+        #[allow(dead_code)]
+        pub sz_name: *mut u16,
+        pub fmt_value: FmtCounterValue,
+    }
+
     /// `FARPROC` payload returned by `GetProcAddress`.
     type RawProc = unsafe extern "system" fn() -> isize;
     type OpenQueryFn = unsafe extern "system" fn(*const u16, usize, *mut Handle) -> u32;
@@ -576,6 +608,15 @@ mod pdh {
     type CollectFn = unsafe extern "system" fn(Handle) -> u32;
     type FormattedValueFn =
         unsafe extern "system" fn(Handle, u32, *mut u32, *mut FmtCounterValue) -> u32;
+    /// `PdhGetFormattedCounterArrayW(hCounter, dwFormat, lpdwBufferSize,
+    /// lpdwItemCount, ItemBuffer)`.
+    type FormattedArrayFn = unsafe extern "system" fn(
+        Handle,
+        u32,
+        *mut u32,
+        *mut u32,
+        *mut FmtCounterValueItemW,
+    ) -> u32;
     type CloseQueryFn = unsafe extern "system" fn(Handle) -> u32;
 
     /// Resolved `pdh.dll` entry points.
@@ -585,6 +626,8 @@ mod pdh {
         pub add_english_counter: AddCounterFn,
         pub collect: CollectFn,
         pub formatted_value: FormattedValueFn,
+        /// Optional: only the thermal-zone reading needs it.
+        pub formatted_array: Option<FormattedArrayFn>,
         pub close_query: CloseQueryFn,
     }
 
@@ -605,12 +648,18 @@ mod pdh {
                 let add = GetProcAddress(module, s!("PdhAddEnglishCounterW"))?;
                 let collect = GetProcAddress(module, s!("PdhCollectQueryData"))?;
                 let formatted = GetProcAddress(module, s!("PdhGetFormattedCounterValue"))?;
+                let formatted_array = GetProcAddress(module, s!("PdhGetFormattedCounterArrayW"));
                 let close = GetProcAddress(module, s!("PdhCloseQuery"))?;
                 Some(Self {
                     open_query: std::mem::transmute::<RawProc, OpenQueryFn>(open),
                     add_english_counter: std::mem::transmute::<RawProc, AddCounterFn>(add),
                     collect: std::mem::transmute::<RawProc, CollectFn>(collect),
                     formatted_value: std::mem::transmute::<RawProc, FormattedValueFn>(formatted),
+                    // `Option<fn>` is guaranteed null-pointer optimised, so
+                    // the `None` (export missing) case maps to `None` too.
+                    formatted_array: std::mem::transmute::<Option<RawProc>, Option<FormattedArrayFn>>(
+                        formatted_array,
+                    ),
                     close_query: std::mem::transmute::<RawProc, CloseQueryFn>(close),
                 })
             }
@@ -627,6 +676,15 @@ const PDH_PERFORMANCE: &str = r"\Processor Information(_Total)\% Processor Perfo
 const PDH_ACTUAL_FREQ: &str = r"\Processor Information(_Total)\Actual Frequency";
 #[cfg(windows)]
 const PDH_NOMINAL_FREQ: &str = r"\Processor Information(_Total)\Processor Frequency";
+/// ACPI `_TMP` of every thermal zone, in Kelvin (no WMI involved).
+#[cfg(windows)]
+const PDH_THERMAL_ZONE_TEMP: &str = r"\Thermal Zone Information(*)\Temperature";
+
+// The thermal-zone array is read into a `Vec<u64>`: that storage must be at
+// least as aligned as the items PDH writes into it.
+#[cfg(windows)]
+const _: () =
+    assert!(std::mem::align_of::<pdh::FmtCounterValueItemW>() <= std::mem::align_of::<u64>());
 
 /// Windows PDH sampler for frequency-scaled utilisation and the live clock.
 ///
@@ -643,6 +701,10 @@ pub struct PdhCpuSampler {
     performance: Option<pdh::Handle>,
     actual_freq: Option<pdh::Handle>,
     nominal_freq: Option<pdh::Handle>,
+    /// Wildcard `Thermal Zone Information(*)\Temperature` counter.
+    thermal_zone: Option<pdh::Handle>,
+    /// Reusable, 8-byte aligned buffer for the thermal-zone counter array.
+    tz_buf: Vec<u64>,
     collect_warned: bool,
 }
 
@@ -676,16 +738,24 @@ impl PdhCpuSampler {
             performance: None,
             actual_freq: None,
             nominal_freq: None,
+            thermal_zone: None,
+            tz_buf: Vec::new(),
             collect_warned: false,
         };
         sampler.utility = sampler.add_counter(PDH_UTILITY);
         sampler.performance = sampler.add_counter(PDH_PERFORMANCE);
         sampler.actual_freq = sampler.add_counter(PDH_ACTUAL_FREQ);
         sampler.nominal_freq = sampler.add_counter(PDH_NOMINAL_FREQ);
+        // Optional (no thermal zones / no array export): logged once by
+        // `add_counter` at debug level.
+        if sampler.api.formatted_array.is_some() {
+            sampler.thermal_zone = sampler.add_counter(PDH_THERMAL_ZONE_TEMP);
+        }
         if sampler.utility.is_none()
             && sampler.performance.is_none()
             && sampler.actual_freq.is_none()
             && sampler.nominal_freq.is_none()
+            && sampler.thermal_zone.is_none()
         {
             debug!("no PDH Processor Information counters; falling back to GetSystemTimes");
             return None; // Drop closes the query.
@@ -698,6 +768,7 @@ impl PdhCpuSampler {
             performance = sampler.performance.is_some(),
             actual_frequency = sampler.actual_freq.is_some(),
             nominal_frequency = sampler.nominal_freq.is_some(),
+            thermal_zone = sampler.thermal_zone.is_some(),
             "PDH CPU counters"
         );
         Some(sampler)
@@ -737,6 +808,58 @@ impl PdhCpuSampler {
         value.valid()
     }
 
+    /// Hottest thermal zone (°C) from the wildcard counter array, or `None`.
+    /// Grows the reusable buffer and retries once on `PDH_MORE_DATA`.
+    fn thermal_zone_c(&mut self) -> Option<u8> {
+        let counter = self.thermal_zone?;
+        let format_array = self.api.formatted_array?;
+        let item_size = std::mem::size_of::<pdh::FmtCounterValueItemW>();
+        for _ in 0..2 {
+            let capacity_bytes = self.tz_buf.len() * std::mem::size_of::<u64>();
+            let mut size = u32::try_from(capacity_bytes).unwrap_or(u32::MAX);
+            let mut count = 0u32;
+            let buf = if self.tz_buf.is_empty() {
+                std::ptr::null_mut()
+            } else {
+                self.tz_buf.as_mut_ptr().cast::<pdh::FmtCounterValueItemW>()
+            };
+            // SAFETY: `counter` belongs to the live query; `size` is the
+            // exact byte capacity of `buf` (or 0 with a null buffer, which
+            // PDH answers with `PDH_MORE_DATA` and the required size), so PDH
+            // never writes past the allocation. `buf` is 8-byte aligned
+            // (`Vec<u64>`, checked against the item alignment at compile
+            // time).
+            let status =
+                unsafe { format_array(counter, pdh::FMT_DOUBLE, &mut size, &mut count, buf) };
+            if status == pdh::MORE_DATA {
+                let words = (size as usize).div_ceil(std::mem::size_of::<u64>());
+                self.tz_buf.resize(words.max(1), 0);
+                continue;
+            }
+            if status != 0 {
+                return None;
+            }
+            // Never trust `count` beyond what the buffer can hold.
+            let count = (count as usize).min(capacity_bytes / item_size);
+            if count == 0 {
+                return None;
+            }
+            // SAFETY: on success PDH wrote `count` initialised
+            // `PDH_FMT_COUNTERVALUE_ITEM_W` entries at the start of the
+            // aligned buffer (clamped to its capacity above); the slice is
+            // dropped before `tz_buf` is touched again. Each `sz_name` points
+            // into the same buffer and is never dereferenced.
+            let items = unsafe {
+                std::slice::from_raw_parts(
+                    self.tz_buf.as_ptr().cast::<pdh::FmtCounterValueItemW>(),
+                    count,
+                )
+            };
+            return max_thermal_zone_c(items.iter().filter_map(|i| i.fmt_value.valid()));
+        }
+        None
+    }
+
     /// Collects and formats every counter. Missing or unprimed counters read
     /// `None`; never panics.
     pub fn sample(&mut self) -> PdhCpuReading {
@@ -758,6 +881,7 @@ impl PdhCpuSampler {
                 self.value(self.nominal_freq),
                 perf,
             ),
+            thermal_zone_temp_c: self.thermal_zone_c(),
         }
     }
 }
@@ -1262,6 +1386,7 @@ impl OsSensors for NativeSensors {
             battery_health: self.power.battery_health(),
             cpu_freq_mhz: pdh.freq_mhz,
             cpu_perf_pct: pdh.perf_pct,
+            thermal_zone_temp_c: pdh.thermal_zone_temp_c,
         }
     }
 }
@@ -1495,9 +1620,32 @@ mod tests {
         if let Some(f) = r.freq_mhz {
             assert!((50..=10_000).contains(&f), "{r:?}");
         }
-        // Repeated samples keep working and drop cleanly.
+        if let Some(tz) = r.thermal_zone_temp_c {
+            assert!((15..=120).contains(&tz), "{r:?}");
+        }
+        // Repeated samples keep working (the array buffer is reused) and
+        // drop cleanly.
         std::thread::sleep(Duration::from_millis(250));
-        let _ = pdh.sample();
+        let r = pdh.sample();
+        if let Some(tz) = r.thermal_zone_temp_c {
+            assert!((15..=120).contains(&tz), "{r:?}");
+        }
         drop(pdh);
+    }
+
+    #[test]
+    fn thermal_zone_kelvin_to_hottest_celsius() {
+        // Max of the plausible zones, rounded.
+        assert_eq!(max_thermal_zone_c([300.15, 345.0, 322.6]), Some(72));
+        assert_eq!(max_thermal_zone_c([351.4]), Some(78));
+        // Unpopulated (0 K), sub-15 °C, above-120 °C and non-finite are ignored.
+        assert_eq!(
+            max_thermal_zone_c([0.0, 280.0, 400.0, f64::NAN, f64::INFINITY, 330.15]),
+            Some(57)
+        );
+        assert_eq!(max_thermal_zone_c([288.15]), Some(15));
+        assert_eq!(max_thermal_zone_c([393.15]), Some(120));
+        assert_eq!(max_thermal_zone_c([0.0, 2732.0]), None);
+        assert_eq!(max_thermal_zone_c(std::iter::empty()), None);
     }
 }

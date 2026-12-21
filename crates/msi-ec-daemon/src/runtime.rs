@@ -32,9 +32,9 @@ use msi_ec_core::{
 use msi_ec_protocol::{
     error_codes, BoardCapabilities, FanCurveSpec, FanMode, FanTarget, NoiseBudget,
     OnboardVerifyReport, OnboardingPhase, OnboardingSummary, OnboardingTrialStatus,
-    OptionalFeature, OptionalFeatureCandidates, OverrideDuration, OverrideSpec, PresenceState,
-    RegisterVerification, Request, Response, RpmFormulaWire, ShiftMode, StandbyReason,
-    StandbyStatus, StatusSnapshot, VerificationReceipt, PIPE_NAME,
+    OptionalFeature, OptionalFeatureCandidates, OsPowerHint, OverrideDuration, OverrideSpec,
+    PresenceState, RegisterVerification, Request, Response, RpmFormulaWire, ShiftMode,
+    StandbyReason, StandbyStatus, StatusSnapshot, VerificationReceipt, PIPE_NAME,
 };
 use tracing::{debug, error, info, warn};
 
@@ -282,7 +282,15 @@ pub struct RuntimeOptions {
     /// policy tick instead of re-reading the EC under the state lock
     /// (`Duration::ZERO` always reads the EC). Any EC write invalidates it.
     pub status_cache_ttl: Duration,
+    /// How long the hardware preferences (charge limit, keyboard backlight,
+    /// Win/Fn swap) read with live telemetry may be reused instead of being
+    /// re-read every tick (`Duration::ZERO` always reads them). Preference
+    /// writes, hotkeys, resume and standby invalidate it.
+    pub prefs_cache_ttl: Duration,
 }
+
+/// Default [`RuntimeOptions::prefs_cache_ttl`].
+pub const DEFAULT_PREFS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 impl Default for RuntimeOptions {
     fn default() -> Self {
@@ -297,6 +305,7 @@ impl Default for RuntimeOptions {
             state_path: Some(default_state_path()),
             top_up_unplug_debounce: DEFAULT_TOP_UP_UNPLUG_DEBOUNCE,
             status_cache_ttl: DEFAULT_STATUS_CACHE_TTL,
+            prefs_cache_ttl: DEFAULT_PREFS_CACHE_TTL,
         }
     }
 }
@@ -325,6 +334,7 @@ impl RuntimeOptions {
             state_path: None,
             top_up_unplug_debounce: Duration::ZERO,
             status_cache_ttl: Duration::ZERO,
+            prefs_cache_ttl: Duration::ZERO,
         }
     }
 }
@@ -379,12 +389,73 @@ fn apply_os_sample(t: &mut msi_ec_protocol::TelemetrySnapshot, os: &OsSample, th
     apply_battery_health(t, os.battery_health);
 }
 
+/// The context hint last logged at `INFO`, used to demote periodic
+/// keep-alive refreshes of the same hint to `DEBUG`.
+#[derive(Debug, Clone)]
+struct LastLoggedHint {
+    source: String,
+    budget_override: Option<NoiseBudget>,
+    /// `None` when `now + ttl` overflows `Instant` (effectively never).
+    expires_at: Option<Instant>,
+}
+
+impl LastLoggedHint {
+    fn new(hint: &msi_ec_protocol::ContextHint, now: Instant) -> Self {
+        Self {
+            source: hint.source.clone(),
+            budget_override: hint.budget_override,
+            expires_at: now.checked_add(Duration::from_secs(hint.ttl_secs)),
+        }
+    }
+}
+
+/// `true` when `hint` deserves an `INFO` line: it is the first one, its
+/// source or budget changed, or the previous hint had already expired.
+fn should_log_hint_info(
+    prev: Option<&LastLoggedHint>,
+    hint: &msi_ec_protocol::ContextHint,
+    now: Instant,
+) -> bool {
+    prev.is_none_or(|p| {
+        p.source != hint.source
+            || p.budget_override != hint.budget_override
+            || p.expires_at.is_some_and(|e| now >= e)
+    })
+}
+
 /// Next consecutive-throttled-tick count (saturating; reset on a normal tick).
 fn next_throttle_streak(streak: u8, throttled_now: bool) -> u8 {
     if throttled_now {
         streak.saturating_add(1)
     } else {
         0
+    }
+}
+
+/// A thermal-zone reading unchanged for longer than this counts as stale:
+/// some firmware only refreshes ACPI `_TMP` on its own slow polling period.
+const TZ_STALE_AFTER: Duration = Duration::from_secs(30);
+/// EMA weight of each new `EC - thermal zone` offset sample.
+const TZ_OFFSET_ALPHA: f32 = 0.1;
+/// Bound on the learned `EC - thermal zone` offset (°C).
+const TZ_OFFSET_MAX_C: f32 = 15.0;
+
+/// Tracks when the thermal-zone reading last changed and returns it while
+/// fresh: `None` when missing, or once it has stayed identical for more than
+/// [`TZ_STALE_AFTER`].
+fn update_tz_tracker(last: &mut Option<(u8, Instant)>, tz: Option<u8>, now: Instant) -> Option<u8> {
+    let Some(tz) = tz else {
+        *last = None;
+        return None;
+    };
+    match *last {
+        Some((prev, since)) if prev == tz => {
+            (now.saturating_duration_since(since) <= TZ_STALE_AFTER).then_some(tz)
+        }
+        _ => {
+            *last = Some((tz, now));
+            Some(tz)
+        }
     }
 }
 
@@ -535,14 +606,81 @@ struct State<B: EcBackend> {
     /// When the last throttle sample was counted (see
     /// [`CPU_THROTTLE_MIN_SAMPLE_GAP`]).
     last_throttle_sample: Option<Instant>,
+    /// Context hint last pushed over IPC (log de-duplication only).
+    last_logged_hint: Option<LastLoggedHint>,
+    /// Since when `cpu_throttled` has held, for the telemetry-timeout
+    /// Cooler Boost fallback (mirrors the engine's stage-2 sustain timer).
+    fallback_throttle_since: Option<Instant>,
+    /// Cooler Boost forced on by the telemetry-timeout fallback is held
+    /// until this instant, even across healthy ticks.
+    fallback_boost_until: Option<Instant>,
+    /// Learned `EC CPU temp - ACPI thermal zone` offset (°C, EMA), used to
+    /// estimate the CPU temperature from the thermal zone while EC
+    /// telemetry is unavailable.
+    tz_ec_offset_c: f32,
+    /// `tz_ec_offset_c` has been seeded from a first valid pair.
+    tz_ec_offset_seeded: bool,
+    /// Last distinct thermal-zone reading and when it changed (stale ACPI
+    /// `_TMP` guard, see [`update_tz_tracker`]).
+    tz_last_change: Option<(u8, Instant)>,
+    /// Hardware preferences from the last full EC read (`charge_limit_pct`,
+    /// `keyboard_backlight`, `fn_swapped`, fetched at), reused within
+    /// `prefs_cache_ttl`.
+    cached_prefs: Option<CachedPrefs>,
     wake_pending: bool,
     shutdown: bool,
 }
+
+/// See [`State::cached_prefs`].
+type CachedPrefs = (Option<u8>, Option<u8>, Option<bool>, Instant);
 
 impl<B: EcBackend> State<B> {
     /// Hardware throttling seen for [`CPU_THROTTLE_TICKS`] ticks in a row.
     fn cpu_throttled(&self) -> bool {
         self.cpu_throttle_streak >= CPU_THROTTLE_TICKS
+    }
+
+    /// Learns the `EC CPU temp - thermal zone` offset from a healthy tick
+    /// with a fresh thermal-zone reading: seeded from the first pair, then
+    /// a slow EMA, bounded to `±TZ_OFFSET_MAX_C`.
+    fn learn_tz_offset(&mut self, ec_c: u8, tz_c: u8) {
+        if ec_c == 0 {
+            return; // Not a real EC reading.
+        }
+        let sample = (f32::from(ec_c) - f32::from(tz_c)).clamp(-TZ_OFFSET_MAX_C, TZ_OFFSET_MAX_C);
+        self.tz_ec_offset_c = if self.tz_ec_offset_seeded {
+            (self.tz_ec_offset_c + TZ_OFFSET_ALPHA * (sample - self.tz_ec_offset_c))
+                .clamp(-TZ_OFFSET_MAX_C, TZ_OFFSET_MAX_C)
+        } else {
+            sample
+        };
+        self.tz_ec_offset_seeded = true;
+    }
+
+    /// Whether the next live telemetry read must include the preference
+    /// registers (cache disabled, empty or older than `ttl`).
+    fn prefs_due(&self, ttl: Duration) -> bool {
+        ttl.is_zero()
+            || self
+                .cached_prefs
+                .is_none_or(|(_, _, _, at)| at.elapsed() >= ttl)
+    }
+
+    /// After a live EC read: refreshes the preference cache from `t` when
+    /// the preferences were read, otherwise overlays the cached ones.
+    fn sync_prefs(&mut self, t: &mut msi_ec_protocol::TelemetrySnapshot, read_prefs: bool) {
+        if read_prefs {
+            self.cached_prefs = Some((
+                t.charge_limit_pct,
+                t.keyboard_backlight,
+                t.fn_swapped,
+                Instant::now(),
+            ));
+        } else if let Some((charge, kbd, fn_swap, _)) = self.cached_prefs {
+            t.charge_limit_pct = charge;
+            t.keyboard_backlight = kbd;
+            t.fn_swapped = fn_swap;
+        }
     }
 }
 
@@ -567,6 +705,8 @@ struct Shared<B: EcBackend> {
     rpm_pulse_duration: Duration,
     /// See [`RuntimeOptions::status_cache_ttl`].
     status_cache_ttl: Duration,
+    /// See [`RuntimeOptions::prefs_cache_ttl`].
+    prefs_cache_ttl: Duration,
     state: Mutex<State<B>>,
     wake: Condvar,
     epoch: Instant,
@@ -755,8 +895,12 @@ impl<B: EcBackend> Shared<B> {
         st.expected.fan_mode = Some(FanMode::Auto);
         st.expected.cooler_boost = Some(false);
         st.expected.fan_curve = None;
+        // Post-standby throttling must wait the full sustain time again.
+        st.fallback_throttle_since = None;
+        st.fallback_boost_until = None;
         st.expected.gpu_fan_curve = None;
         st.in_standby = true;
+        st.cached_prefs = None;
         info!(
             ?shift,
             ac_online = os.ac_online,
@@ -1003,6 +1147,7 @@ impl<B: EcBackend> Shared<B> {
         st.top_up_started_at_unix = None;
         st.top_up_ac_offline_since = None;
         st.state_warning = None;
+        st.cached_prefs = None;
         self.persist_no_top_up_locked(st);
     }
 
@@ -1110,6 +1255,8 @@ impl<B: EcBackend> Shared<B> {
         if !std::mem::take(&mut st.hotkey_pending) {
             return;
         }
+        // A hardware key may have changed the backlight or Win/Fn swap.
+        st.cached_prefs = None;
         match ctrl.read_cooler_boost() {
             Ok(on) if st.expected.cooler_boost.is_some_and(|e| e != on) => {
                 let now = self.now();
@@ -1131,6 +1278,10 @@ impl<B: EcBackend> Shared<B> {
                             st.engine.set_override(now, spec);
                         }
                     }
+                    // Drop the throttle fallback latch too, or the next tick
+                    // would immediately flip Cooler Boost back on.
+                    st.fallback_boost_until = None;
+                    st.fallback_throttle_since = None;
                 }
                 st.expected.cooler_boost = Some(on);
             }
@@ -1939,6 +2090,9 @@ impl<B: EcBackend> Shared<B> {
     /// `WARNING: ...`), which is also appended to `last_trial_revert_reason`.
     fn revert_to_standby_locked(&self, st: &mut State<B>, reason: String) -> String {
         st.cached_telemetry = None;
+        st.cached_prefs = None;
+        st.fallback_throttle_since = None;
+        st.fallback_boost_until = None;
         st.cpu_throttle_streak = 0;
         st.last_throttle_sample = None;
         let note = match st.controller.take() {
@@ -2177,6 +2331,138 @@ impl<B: EcBackend> Shared<B> {
         None
     }
 
+    /// EC telemetry failed (e.g. a WMI timeout with the CPU throttled to a
+    /// few hundred MHz), so the engine cannot tick: once the throttle has
+    /// outlasted the stage-2 sustain, engage Cooler Boost directly with a
+    /// single write and latch it for `throttle_cooldown_secs` (held across
+    /// healthy ticks by `tick_locked`). Skipped during a trial and when the
+    /// user explicitly turned Cooler Boost off.
+    /// `shaped_hint_applied`: [`Self::telemetry_failure_os_power_fallback_locked`]
+    /// already applied a complete (turbo-off when throttled) hint this tick,
+    /// so the partial turbo-off hint is not sent on top of it.
+    fn telemetry_failure_boost_fallback_locked(
+        &self,
+        st: &mut State<B>,
+        ctrl: &EcController<Arc<B>>,
+        now: Instant,
+        ac_online: bool,
+        shaped_hint_applied: bool,
+    ) {
+        let cfg = st.engine.config();
+        if st.trial.is_some() || !cfg.throttle_recovery_enabled || !st.cpu_throttled() {
+            return;
+        }
+        let manual_boost_off =
+            st.engine.active_override().and_then(|o| o.cooler_boost) == Some(false);
+        let effective_budget = st
+            .last_decision
+            .as_ref()
+            .map_or(cfg.default_noise_budget, |d| d.effective_budget);
+        let sustain = Duration::from_secs_f64(
+            cfg.throttle_boost_sustain_secs
+                * if effective_budget == NoiseBudget::Quiet {
+                    2.0
+                } else {
+                    1.0
+                },
+        );
+        let cooldown = Duration::from_secs_f64(cfg.throttle_cooldown_secs);
+        let os_power_hints = cfg.os_power_hints_enabled;
+        if manual_boost_off
+            || !st
+                .fallback_throttle_since
+                .is_some_and(|t| now.saturating_duration_since(t) >= sustain)
+        {
+            return;
+        }
+        st.fallback_boost_until = Some(now + cooldown);
+        if st.expected.cooler_boost != Some(true) {
+            warn!(
+                sustain_secs = sustain.as_secs_f64(),
+                "EC telemetry unavailable while CPU is hardware-throttled: \
+                 forcing Cooler Boost on (fallback)"
+            );
+            // Write-only and uncancelled: no read can be fast-failed by a
+            // stuck WMI worker, and a timed-out write still runs later.
+            match ctrl.force_cooler_boost_on_best_effort() {
+                Ok(()) => {
+                    st.expected.cooler_boost = Some(true);
+                    st.cached_telemetry = None;
+                }
+                Err(e) if e.to_string().contains("left queued") => warn!(
+                    "fallback Cooler Boost write timed out behind a stuck WMI call; \
+                     it stays queued and will execute once that call returns \
+                     (will re-apply): {e}"
+                ),
+                Err(e) => warn!("fallback Cooler Boost write failed (will retry): {e}"),
+            }
+        }
+        if os_power_hints && !shaped_hint_applied {
+            let hint = OsPowerHint {
+                epp_percent: None,
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
+                max_cpu_pct: None,
+            };
+            if let Err(e) = st.os_power.apply(&hint, ac_online) {
+                warn!("os_power apply (fallback turbo off) failed: {e}");
+            }
+        }
+    }
+
+    /// EC telemetry failed, but the ACPI thermal zone (PDH, no WMI) is
+    /// fresh: keep smooth OS power shaping running on the CPU temperature
+    /// estimated from it (plus the learned EC offset). Only with both
+    /// `os_power_hints_enabled` and `thermal_shaping_enabled`. Never touches
+    /// the EC or the engine's fan / Shift state. Returns whether a merged
+    /// hint was applied.
+    fn telemetry_failure_os_power_fallback_locked(
+        &self,
+        st: &mut State<B>,
+        tz_c: Option<u8>,
+        os: OsSample,
+    ) -> bool {
+        let cfg = st.engine.config();
+        if !(cfg.os_power_hints_enabled && cfg.thermal_shaping_enabled) {
+            return false;
+        }
+        let Some(tz) = tz_c else {
+            return false;
+        };
+        let budget = st
+            .last_decision
+            .as_ref()
+            .map_or(cfg.default_noise_budget, |d| d.effective_budget);
+        let est_cpu_c = (f32::from(tz) + st.tz_ec_offset_c)
+            .round()
+            .clamp(0.0, 120.0) as u8;
+        let cpu_throttled = st.cpu_throttled();
+        let lid_open = st.presence.lid_open();
+        let display_on = st.presence.display_on();
+        let Some(hint) = st.engine.tick_os_power_fallback(
+            self.now(),
+            est_cpu_c,
+            budget,
+            lid_open,
+            display_on,
+            os.ac_online,
+            os.charge_rate_mw,
+            cpu_throttled,
+        ) else {
+            return false;
+        };
+        debug!(
+            thermal_zone_c = tz,
+            est_cpu_c,
+            ?hint,
+            "EC telemetry unavailable: OS power shaping on the ACPI thermal zone"
+        );
+        if let Err(e) = st.os_power.apply(&hint, os.ac_online) {
+            warn!("os_power apply (thermal-zone fallback) failed: {e}");
+        }
+        true
+    }
+
     /// One policy step: sample, decide, write what changed (or drifted),
     /// record the intended state. Returns the write receipt and decision.
     fn tick_locked(
@@ -2225,6 +2511,8 @@ impl<B: EcBackend> Shared<B> {
             st.cpu_throttle_streak = next_throttle_streak(st.cpu_throttle_streak, throttled_now);
             st.last_throttle_sample = Some(now);
         }
+        // Fresh ACPI thermal zone (`None` once frozen for 30 s).
+        let tz_c = update_tz_tracker(&mut st.tz_last_change, os.thermal_zone_temp_c, now);
         self.check_top_up_locked(st, os);
         self.maybe_trigger_scheduled_top_up_locked(st, os);
         self.adopt_hardware_hotkeys_locked(st);
@@ -2234,14 +2522,47 @@ impl<B: EcBackend> Shared<B> {
         st.presence.set_ac_online(os.ac_online);
         st.presence.set_cpu_idle(os.cpu_util_pct < low_load);
 
-        let mut telem = match ctrl.read_telemetry_ec(
+        // Throttle episode for the telemetry-timeout Cooler Boost fallback,
+        // tracked here because the engine only ticks on a healthy EC read.
+        if !st.engine.config().throttle_recovery_enabled {
+            st.fallback_throttle_since = None;
+            st.fallback_boost_until = None;
+        } else if st.cpu_throttled() {
+            st.fallback_throttle_since = st.fallback_throttle_since.or(Some(now));
+            if st.fallback_boost_until.is_some() {
+                let cooldown = Duration::from_secs_f64(st.engine.config().throttle_cooldown_secs);
+                st.fallback_boost_until = Some(now + cooldown);
+            }
+        } else if st.fallback_boost_until.is_none_or(|u| now >= u) {
+            st.fallback_throttle_since = None;
+            st.fallback_boost_until = None;
+        }
+
+        let read_prefs = st.prefs_due(self.prefs_cache_ttl);
+        let mut telem = match ctrl.read_telemetry_ec_opts(
             os.ac_online,
             os.battery_pct,
             os.charge_rate_mw,
             os.cpu_util_pct,
+            read_prefs,
         ) {
-            Ok(t) => t,
+            Ok(mut t) => {
+                st.sync_prefs(&mut t, read_prefs);
+                t
+            }
             Err(e) => {
+                // A timed-out write may have landed (or not): reconcile the
+                // whole EC state once reads recover.
+                st.force_reapply = true;
+                let shaped_hint_applied =
+                    self.telemetry_failure_os_power_fallback_locked(st, tz_c, os);
+                self.telemetry_failure_boost_fallback_locked(
+                    st,
+                    &ctrl,
+                    now,
+                    os.ac_online,
+                    shaped_hint_applied,
+                );
                 // During a trial, repeated telemetry failures count as
                 // probation strikes so the trial cannot run blind.
                 if st.trial.is_some() {
@@ -2269,6 +2590,9 @@ impl<B: EcBackend> Shared<B> {
                  (lid-closed DPTF / EC BD PROCHOT?)"
             );
         }
+        if let Some(tz) = tz_c {
+            st.learn_tz_offset(telem.cpu_temp_c, tz);
+        }
         apply_os_sample(&mut telem, &os, st.cpu_throttled());
         let signals = SystemSignals {
             cpu_temp_c: telem.cpu_temp_c,
@@ -2282,6 +2606,8 @@ impl<B: EcBackend> Shared<B> {
             display_on: st.presence.display_on(),
             gpu_temp_c: telem.gpu_temp_c,
             gpu_fan_rpm: telem.gpu_fan_rpm,
+            // Debounced on this very tick (streak updated above).
+            cpu_throttled: telem.cpu_throttled,
         };
         let d = st.engine.tick(self.now(), &signals);
 
@@ -2292,6 +2618,8 @@ impl<B: EcBackend> Shared<B> {
         let mut reapply = resumed || std::mem::take(&mut st.force_reapply);
 
         let gpu_emergency_temp_c = st.engine.config().gpu_emergency_temp_c;
+        // A fan preview must never block hardware-throttle recovery cooling.
+        let throttle_abort = telem.cpu_throttled && st.engine.config().throttle_recovery_enabled;
         let mut active_preview: Option<FanCurve> = None;
         let mut active_gpu_preview: Option<FanCurve> = None;
         if let Some((fan, preview, deadline)) = st.preview_curve {
@@ -2301,12 +2629,17 @@ impl<B: EcBackend> Shared<B> {
                 info!(?fan, "preview curve TTL expired; restoring Auto-Mode curve");
                 st.preview_curve = None;
                 reapply = true;
-            } else if telem.cpu_temp_c >= PREVIEW_ABORT_TEMP_C || gpu_hot || d.bag_guard {
+            } else if telem.cpu_temp_c >= PREVIEW_ABORT_TEMP_C
+                || gpu_hot
+                || d.bag_guard
+                || throttle_abort
+            {
                 info!(
                     ?fan,
                     temp = telem.cpu_temp_c,
                     gpu_temp = ?telem.gpu_temp_c,
                     bag_guard = d.bag_guard,
+                    cpu_throttled = throttle_abort,
                     "preview curve aborted for thermal/bag safety; restoring Auto-Mode curve"
                 );
                 st.preview_curve = None;
@@ -2323,7 +2656,16 @@ impl<B: EcBackend> Shared<B> {
         let target_gpu_curve = active_gpu_preview.unwrap_or(d.gpu_curve);
         let shift_drift = !d.should_write_shift && telem.shift_mode != d.shift_mode;
         let curve_drift = !d.should_write_curve && telem.fan_mode != FanMode::Advanced;
-        let boost_drift = telem.cooler_boost != d.cooler_boost;
+        // A Cooler Boost forced on by the telemetry-timeout fallback is held
+        // through its cooldown unless the user explicitly turned it off.
+        let manual_boost_off =
+            st.engine.active_override().and_then(|o| o.cooler_boost) == Some(false);
+        let fallback_boost_hold = !manual_boost_off
+            && st.engine.config().throttle_recovery_enabled
+            && st.fallback_boost_until.is_some_and(|u| Instant::now() < u);
+        let want_cooler_boost = d.cooler_boost || fallback_boost_hold;
+        let boost_drift = telem.cooler_boost != want_cooler_boost;
+        let write_boost = reapply || boost_drift;
         if shift_drift || curve_drift {
             info!(
                 ec_shift = ?telem.shift_mode,
@@ -2335,6 +2677,12 @@ impl<B: EcBackend> Shared<B> {
 
         let mut ops = Vec::new();
         let mut result: Result<(), EcError> = (|| {
+            // Cooler Boost ON goes first: if a later curve write times out,
+            // the fans already run flat out and `force_reapply` retries the
+            // rest on the next tick.
+            if want_cooler_boost && write_boost {
+                ops.push(ctrl.set_cooler_boost(true)?);
+            }
             if d.should_write_shift || reapply || shift_drift {
                 ops.push(ctrl.set_shift_mode(d.shift_mode)?);
             }
@@ -2351,13 +2699,15 @@ impl<B: EcBackend> Shared<B> {
                 result = self.write_gpu_curve_locked(&ctrl, st, &target_gpu_curve, &mut ops);
             }
         }
-        if result.is_ok() && (reapply || boost_drift) {
-            result = ctrl.set_cooler_boost(d.cooler_boost).map(|v| ops.push(v));
+        // Cooler Boost OFF goes last, once Shift and the curve are in place,
+        // so the fans never dip before the new curve lands.
+        if result.is_ok() && !want_cooler_boost && write_boost {
+            result = ctrl.set_cooler_boost(false).map(|v| ops.push(v));
         }
 
         st.expected.shift_mode = Some(d.shift_mode);
         st.expected.fan_mode = Some(FanMode::Advanced);
-        st.expected.cooler_boost = Some(d.cooler_boost);
+        st.expected.cooler_boost = Some(want_cooler_boost);
         st.expected.fan_curve = Some(target_curve);
         st.last_decision = Some(d.clone());
         if st.engine.config().os_power_hints_enabled {
@@ -2449,7 +2799,7 @@ impl<B: EcBackend> Shared<B> {
     }
 
     fn status(&self) -> Result<Response, EcError> {
-        let st = self.lock_state();
+        let mut st = self.lock_state();
         let Some(ctrl) = st.controller.as_ref().cloned() else {
             let mut sb = st.standby.clone().unwrap_or_else(|| StandbyStatus {
                 reason: StandbyReason::UnsupportedBoard,
@@ -2479,12 +2829,18 @@ impl<B: EcBackend> Shared<B> {
             .map(|(t, _)| t.clone());
         let mut telemetry = match cached {
             Some(t) => t,
-            None => ctrl.read_telemetry_ec(
-                os.ac_online,
-                os.battery_pct,
-                os.charge_rate_mw,
-                os.cpu_util_pct,
-            )?,
+            None => {
+                let read_prefs = st.prefs_due(self.prefs_cache_ttl);
+                let mut t = ctrl.read_telemetry_ec_opts(
+                    os.ac_online,
+                    os.battery_pct,
+                    os.charge_rate_mw,
+                    os.cpu_util_pct,
+                    read_prefs,
+                )?;
+                st.sync_prefs(&mut t, read_prefs);
+                t
+            }
         };
         apply_os_sample(&mut telemetry, &os, st.cpu_throttled());
         let (epp, boost) = st.os_power.read_current(os.ac_online);
@@ -2534,6 +2890,7 @@ impl<B: EcBackend> Shared<B> {
         let r = VerificationReceipt::from_operations(vec![v]).with_note(note);
         st.last_receipt = Some(r.clone());
         st.cached_telemetry = None;
+        st.cached_prefs = None;
         Response::Applied(r)
     }
 
@@ -2813,6 +3170,7 @@ impl<B: EcBackend> Shared<B> {
                 st.top_up_started_at_unix = Some(started_at_unix);
                 st.top_up_ac_offline_since = None;
                 st.expected.charge_limit_pct = Some(target);
+                st.cached_prefs = None;
                 Ok(v)
             }
             Err(e) => {
@@ -2979,6 +3337,7 @@ impl<B: EcBackend> Shared<B> {
                         );
                         s.written_level = target;
                         st.expected.keyboard_backlight = Some(target);
+                        st.cached_prefs = None;
                     }
                     Err(e) => warn!("keyboard auto-dim: writing level {target} failed: {e}"),
                 }
@@ -3013,6 +3372,7 @@ impl<B: EcBackend> Shared<B> {
                             "keyboard backlight auto-dim restored"
                         );
                         st.expected.keyboard_backlight = Some(s.saved_level);
+                        st.cached_prefs = None;
                     }
                     Err(e) => warn!(
                         "keyboard auto-dim: restoring level {} failed: {e}",
@@ -3080,7 +3440,9 @@ impl<B: EcBackend> Shared<B> {
             // Belt and braces for every mutating path (shift / mode / budget /
             // override / auto, cooler boost, preferences, top-up, config,
             // onboarding, preview): the next status re-reads the EC.
-            self.lock_state().cached_telemetry = None;
+            let mut st = self.lock_state();
+            st.cached_telemetry = None;
+            st.cached_prefs = None;
         }
         resp
     }
@@ -3170,8 +3532,16 @@ impl<B: EcBackend> Shared<B> {
                 }
             }
             Request::PushContextHint(hint) => {
-                info!(source = %hint.source, budget = ?hint.budget_override, ttl = hint.ttl_secs, "IPC: context hint");
                 let mut st = self.lock_state();
+                // Agents re-push the same hint as a keep-alive: only a new,
+                // changed or re-armed (after expiry) hint is logged at INFO.
+                let wall = Instant::now();
+                if should_log_hint_info(st.last_logged_hint.as_ref(), &hint, wall) {
+                    info!(source = %hint.source, budget = ?hint.budget_override, ttl = hint.ttl_secs, "IPC: context hint");
+                } else {
+                    debug!(source = %hint.source, budget = ?hint.budget_override, ttl = hint.ttl_secs, "IPC: context hint refreshed");
+                }
+                st.last_logged_hint = Some(LastLoggedHint::new(&hint, wall));
                 let now = self.now();
                 st.engine.push_context_hint(now, hint);
                 self.wake(&mut st);
@@ -3471,6 +3841,7 @@ impl<B: EcBackend> Shared<B> {
                 if st.in_standby {
                     st.in_standby = false;
                     st.force_reapply = true;
+                    st.cached_prefs = None;
                     info!("exiting standby: resuming active policy loop");
                 }
                 if let Err(e) = self.tick_locked(&mut st) {
@@ -3789,6 +4160,7 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 RPM_PULSE_DURATION
             },
             status_cache_ttl: opts.status_cache_ttl,
+            prefs_cache_ttl: opts.prefs_cache_ttl,
             state: Mutex::new(State {
                 controller,
                 standby,
@@ -3836,6 +4208,13 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
                 cached_telemetry: None,
                 cpu_throttle_streak: 0,
                 last_throttle_sample: None,
+                last_logged_hint: None,
+                fallback_throttle_since: None,
+                fallback_boost_until: None,
+                tz_ec_offset_c: 0.0,
+                tz_ec_offset_seeded: false,
+                tz_last_change: None,
+                cached_prefs: None,
                 wake_pending: false,
                 shutdown: false,
             }),
@@ -3922,6 +4301,8 @@ impl<B: EcBackend + 'static> DaemonRuntime<B> {
             PresenceEvent::PowerStatusChanged => {}
             PresenceEvent::ResumeAutomatic => {
                 st.presence.on_resume_automatic();
+                // Firmware may have reset preferences across sleep.
+                st.cached_prefs = None;
                 // A wake (e.g. a scheduled wake timer) inside the schedule
                 // window starts the top-up before the system sleeps again.
                 let os = st.sensors.sample();
@@ -4617,6 +4998,400 @@ mod tests {
 
         assert_eq!(next_throttle_streak(u8::MAX, true), u8::MAX);
         assert_eq!(next_throttle_streak(5, false), 0);
+    }
+
+    #[test]
+    fn cpu_throttled_drives_recovery_cooling_on_the_reporting_tick() {
+        let sensors = SharedSensors::default();
+        let (rt, _) = start_with_sensors("throttle-recovery", sensors.clone(), None);
+        sensors.set(|o| {
+            o.cpu_freq_mhz = Some(200);
+            o.cpu_perf_pct = Some(7.0);
+            o.cpu_util_pct = 100.0;
+        });
+        let spaced_tick = || {
+            let mut st = rt.shared.lock_state();
+            st.last_throttle_sample = None;
+            rt.shared.tick_locked(&mut st).unwrap().1
+        };
+
+        // First throttled sample: filtered, no recovery yet.
+        let d = spaced_tick();
+        assert!(!d.reason.contains("hw throttle"), "{}", d.reason);
+        // Second one: reported and fed to the engine on that same tick.
+        let d = spaced_tick();
+        assert_eq!(d.blend_t, 1.0);
+        assert!(
+            d.reason.contains("hw throttle: recovery cooling"),
+            "{}",
+            d.reason
+        );
+        assert!(status_of(&rt).telemetry.cpu_throttled);
+    }
+
+    #[test]
+    fn telemetry_failure_while_throttled_forces_and_holds_cooler_boost() {
+        let sensors = SharedSensors::default();
+        let (rt, _) = start_with_sensors("throttle-fallback", sensors.clone(), None);
+        let m = Arc::clone(rt.controller().backend());
+        let b = BoardProfile::ms_14c4();
+        let boost_on = || m.peek(b.cooler_boost_reg) & b.cooler_boost_mask != 0;
+        let throttle = |on: bool| {
+            sensors.set(|o| {
+                o.cpu_freq_mhz = Some(if on { 200 } else { 2_800 });
+                o.cpu_perf_pct = Some(if on { 7.0 } else { 100.0 });
+                o.cpu_util_pct = 100.0;
+            })
+        };
+        let spaced_tick = || {
+            let mut st = rt.shared.lock_state();
+            st.last_throttle_sample = None;
+            rt.shared.tick_locked(&mut st).map(|_| ())
+        };
+        let ago = |secs: u64| {
+            Instant::now()
+                .checked_sub(Duration::from_secs(secs))
+                .unwrap()
+        };
+        // Throttled long past the stage-2 sustain (even Quiet's doubled one),
+        // as far as the daemon's own episode timer is concerned.
+        let throttle_past_sustain = || {
+            throttle(true);
+            spaced_tick().unwrap();
+            spaced_tick().unwrap();
+            let mut st = rt.shared.lock_state();
+            assert!(st.cpu_throttled());
+            assert!(st.fallback_throttle_since.is_some());
+            st.fallback_throttle_since = Some(ago(120));
+        };
+
+        throttle_past_sustain();
+        assert!(!boost_on(), "engine sustain not reached on the wall clock");
+
+        // The EC read times out: Cooler Boost is written directly.
+        m.fail_next_reads(1);
+        assert!(spaced_tick().is_err());
+        assert!(boost_on(), "fallback forced Cooler Boost on");
+        {
+            let st = rt.shared.lock_state();
+            assert_eq!(st.expected.cooler_boost, Some(true));
+            assert!(st.fallback_boost_until.is_some());
+            assert!(st.force_reapply, "failed read reconciles on recovery");
+        }
+
+        // Healthy again and no longer throttled: the latch holds it on even
+        // though the engine itself does not want Cooler Boost.
+        throttle(false);
+        spaced_tick().unwrap();
+        assert!(boost_on(), "held through the cooldown");
+        assert_eq!(rt.shared.lock_state().expected.cooler_boost, Some(true));
+
+        // Cooldown over: dropped on the next tick.
+        rt.shared.lock_state().fallback_boost_until = Some(ago(1));
+        spaced_tick().unwrap();
+        assert!(!boost_on());
+        {
+            let st = rt.shared.lock_state();
+            assert_eq!(st.expected.cooler_boost, Some(false));
+            assert!(st.fallback_boost_until.is_none() && st.fallback_throttle_since.is_none());
+        }
+
+        // An explicit "Cooler Boost off" override wins over the fallback.
+        applied(rt.handle_request(Request::SetCoolerBoost {
+            enabled: false,
+            duration: Some(OverrideDuration::Indefinite),
+        }));
+        throttle_past_sustain();
+        m.fail_next_reads(1);
+        assert!(spaced_tick().is_err());
+        assert!(!boost_on());
+        assert!(rt.shared.lock_state().fallback_boost_until.is_none());
+        // ...and a latch left over from before does not hold it either.
+        rt.shared.lock_state().fallback_boost_until =
+            Some(Instant::now() + Duration::from_secs(60));
+        spaced_tick().unwrap();
+        assert!(!boost_on());
+    }
+
+    /// OS power actuator recording every applied hint.
+    #[derive(Clone, Default)]
+    struct RecordingOsPower(Arc<Mutex<Vec<OsPowerHint>>>);
+
+    impl OsPowerActuator for RecordingOsPower {
+        fn apply(&mut self, hint: &OsPowerHint, _ac_online: bool) -> Result<(), String> {
+            self.0.lock().unwrap().push(hint.clone());
+            Ok(())
+        }
+        fn restore(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_current(&self, _ac_online: bool) -> (Option<u8>, Option<u8>) {
+            (None, None)
+        }
+    }
+
+    #[test]
+    fn telemetry_failure_shapes_os_power_from_fresh_thermal_zone() {
+        let sensors = SharedSensors::default();
+        let (rt, _) = start_with_sensors(
+            "tz-fallback",
+            sensors.clone(),
+            Some("os_power_hints_enabled = true\n"),
+        );
+        let rec = RecordingOsPower::default();
+        rt.shared.lock_state().os_power = Box::new(rec.clone());
+        let m = Arc::clone(rt.controller().backend());
+        let b = BoardProfile::ms_14c4();
+        let hints = || rec.0.lock().unwrap().clone();
+        let failing_tick = || {
+            m.fail_next_reads(1);
+            let mut st = rt.shared.lock_state();
+            assert!(rt.shared.tick_locked(&mut st).is_err());
+        };
+
+        // Healthy tick: EC 60 °C vs thermal zone 50 °C seeds a +10 °C offset.
+        m.poke(b.cpu_temp_reg, 60);
+        sensors.set(|o| o.thermal_zone_temp_c = Some(50));
+        tick(&rt);
+        {
+            let st = rt.shared.lock_state();
+            assert!(st.tz_ec_offset_seeded);
+            assert!(
+                (st.tz_ec_offset_c - 10.0).abs() < 1e-6,
+                "{}",
+                st.tz_ec_offset_c
+            );
+        }
+
+        // EC read fails; the zone reads 82 °C → estimated CPU 92 °C: one
+        // merged, fully shaped hint (no partial hint on top).
+        sensors.set(|o| o.thermal_zone_temp_c = Some(82));
+        let before = hints().len();
+        failing_tick();
+        let after = hints();
+        assert_eq!(after.len(), before + 1, "{after:?}");
+        assert_eq!(
+            after.last(),
+            Some(&OsPowerHint {
+                epp_percent: Some(100),
+                boost_enabled: Some(false),
+                boost_mode: Some(0),
+                max_cpu_pct: Some(70),
+            })
+        );
+        // A zone frozen at the same value for > 30 s is stale: no hint.
+        rt.shared.lock_state().tz_last_change = Some((
+            82,
+            Instant::now().checked_sub(Duration::from_secs(31)).unwrap(),
+        ));
+        let before = hints().len();
+        failing_tick();
+        assert_eq!(hints().len(), before, "stale thermal zone ignored");
+
+        // Shaping disabled: no thermal-zone fallback either.
+        sensors.set(|o| o.thermal_zone_temp_c = Some(83));
+        rt.shared.lock_state().engine.update_config(DaemonConfig {
+            os_power_hints_enabled: true,
+            thermal_shaping_enabled: false,
+            ..Default::default()
+        });
+        let before = hints().len();
+        failing_tick();
+        assert_eq!(hints().len(), before);
+    }
+
+    #[test]
+    fn tz_tracker_flags_frozen_readings_as_stale() {
+        let t0 = Instant::now();
+        let mut last = None;
+        assert_eq!(update_tz_tracker(&mut last, Some(50), t0), Some(50));
+        assert_eq!(
+            update_tz_tracker(&mut last, Some(50), t0 + Duration::from_secs(30)),
+            Some(50)
+        );
+        assert_eq!(
+            update_tz_tracker(&mut last, Some(50), t0 + Duration::from_secs(31)),
+            None,
+            "unchanged for > 30 s"
+        );
+        // Any change makes it fresh again.
+        let t1 = t0 + Duration::from_secs(32);
+        assert_eq!(update_tz_tracker(&mut last, Some(51), t1), Some(51));
+        assert_eq!(last, Some((51, t1)));
+        // Missing readings reset the tracker.
+        assert_eq!(update_tz_tracker(&mut last, None, t1), None);
+        assert_eq!(last, None);
+    }
+
+    #[test]
+    fn cooler_boost_on_is_written_before_the_curve_and_off_after() {
+        let (rt, _) = start_with_sensors("boost-order", SharedSensors::default(), None);
+        let m = Arc::clone(rt.controller().backend());
+        let b = BoardProfile::ms_14c4();
+        let curve_reg = b.up_threshold_regs[0];
+        // Firmware reset the fan mode and one curve register: both the
+        // curve and Cooler Boost need writing on the same tick.
+        let scramble = || {
+            m.poke(b.fan_mode_reg, b.fan_modes.auto);
+            m.poke(curve_reg, m.peek(curve_reg).wrapping_add(1));
+            m.clear_write_log();
+            rt.shared.lock_state().force_reapply = true;
+        };
+        let positions = || {
+            let log = m.write_log();
+            let pos = |reg: u8| {
+                log.iter()
+                    .position(|&(r, _)| r == reg)
+                    .unwrap_or_else(|| panic!("0x{reg:02X} not written: {log:x?}"))
+            };
+            (
+                pos(b.cooler_boost_reg),
+                [pos(b.shift_mode_reg), pos(b.fan_mode_reg), pos(curve_reg)],
+            )
+        };
+
+        scramble();
+        applied(rt.handle_request(Request::SetCoolerBoost {
+            enabled: true,
+            duration: None,
+        }));
+        let (boost, others) = positions();
+        assert!(
+            others.iter().all(|&p| boost < p),
+            "ON first: {boost} vs {others:?}"
+        );
+
+        scramble();
+        applied(rt.handle_request(Request::SetCoolerBoost {
+            enabled: false,
+            duration: None,
+        }));
+        let (boost, others) = positions();
+        assert!(
+            others.iter().all(|&p| boost > p),
+            "OFF last: {boost} vs {others:?}"
+        );
+        assert_eq!(m.peek(b.cooler_boost_reg) & b.cooler_boost_mask, 0);
+    }
+
+    #[test]
+    fn prefs_cache_skips_preference_reads_within_ttl() {
+        let path = temp_config("prefscache");
+        let _ = std::fs::remove_file(&path);
+        let mut opts = RuntimeOptions::hermetic(
+            format!(
+                r"\\.\pipe\msi-oxide-ec-unit-prefscache-{}",
+                std::process::id()
+            ),
+            path,
+            Duration::from_secs(3600),
+        );
+        opts.prefs_cache_ttl = Duration::from_secs(30);
+        let rt = DaemonRuntime::start(
+            Arc::new(seeded_mock_backend()),
+            Box::new(FixedSensors::default()),
+            opts,
+        )
+        .unwrap();
+        let m = Arc::clone(rt.controller().backend());
+        let b = BoardProfile::ms_14c4();
+        let cl = b.charge_limit.unwrap();
+        let kb = b.keyboard_backlight.unwrap();
+        // The startup tick read and cached the preferences.
+        assert!(rt.shared.lock_state().cached_prefs.is_some());
+
+        // Within the TTL, ticks and status overlay the cached values: a
+        // change behind the daemon's back is not read yet.
+        m.poke(cl.reg, cl.encode(80));
+        tick(&rt);
+        let t = status_of(&rt).telemetry;
+        assert_eq!(t.charge_limit_pct, Some(60));
+        assert_eq!(t.keyboard_backlight, Some(0));
+        assert_eq!(t.fn_swapped, Some(false));
+
+        // Past the TTL the next live read refreshes them.
+        {
+            let mut st = rt.shared.lock_state();
+            let p = st.cached_prefs.as_mut().unwrap();
+            p.3 = Instant::now().checked_sub(Duration::from_secs(31)).unwrap();
+        }
+        tick(&rt);
+        assert_eq!(status_of(&rt).telemetry.charge_limit_pct, Some(80));
+
+        // A preference write invalidates the cache at once.
+        m.poke(kb.reg, kb.encode(2));
+        assert_eq!(status_of(&rt).telemetry.keyboard_backlight, Some(0));
+        applied(rt.handle_request(Request::SetChargeLimit { percent: 70 }));
+        assert!(rt.shared.lock_state().cached_prefs.is_none());
+        let t = status_of(&rt).telemetry;
+        assert_eq!(t.charge_limit_pct, Some(70));
+        assert_eq!(t.keyboard_backlight, Some(2));
+
+        // Hermetic options never cache; the default is 30 s.
+        assert_eq!(
+            RuntimeOptions::hermetic("p", PathBuf::new(), Duration::from_secs(1)).prefs_cache_ttl,
+            Duration::ZERO
+        );
+        assert_eq!(
+            RuntimeOptions::default().prefs_cache_ttl,
+            DEFAULT_PREFS_CACHE_TTL
+        );
+    }
+
+    #[test]
+    fn context_hint_info_log_is_deduplicated() {
+        let hint = |source: &str, budget: Option<NoiseBudget>, ttl: u64| ContextHint {
+            source: source.into(),
+            budget_override: budget,
+            ttl_secs: ttl,
+        };
+        let quiet = hint("agent", Some(NoiseBudget::Quiet), 60);
+        let t0 = Instant::now();
+
+        // First: INFO.
+        assert!(should_log_hint_info(None, &quiet, t0));
+        let prev = LastLoggedHint::new(&quiet, t0);
+        // Same hint again within its TTL: DEBUG.
+        let t1 = t0 + Duration::from_secs(30);
+        assert!(!should_log_hint_info(Some(&prev), &quiet, t1));
+        // The refresh re-arms the expiry.
+        let prev = LastLoggedHint::new(&quiet, t1);
+        assert!(!should_log_hint_info(
+            Some(&prev),
+            &quiet,
+            t1 + Duration::from_secs(59)
+        ));
+        // Changed budget or source: INFO.
+        let uncapped = hint("agent", Some(NoiseBudget::Uncapped), 60);
+        assert!(should_log_hint_info(Some(&prev), &uncapped, t1));
+        let other = hint("other", Some(NoiseBudget::Quiet), 60);
+        assert!(should_log_hint_info(Some(&prev), &other, t1));
+        // Repeat after the previous one expired: INFO.
+        assert!(should_log_hint_info(
+            Some(&prev),
+            &quiet,
+            t1 + Duration::from_secs(60)
+        ));
+        // A TTL overflowing `Instant` never counts as expired.
+        let forever = hint("agent", None, u64::MAX);
+        let prev = LastLoggedHint::new(&forever, t0);
+        assert_eq!(prev.expires_at, None);
+        assert!(!should_log_hint_info(
+            Some(&prev),
+            &forever,
+            t0 + Duration::from_secs(3600)
+        ));
+
+        // The IPC handler records what it logged.
+        let (rt, _) = start_with_sensors("hint-dedup", SharedSensors::default(), None);
+        assert!(matches!(
+            rt.handle_request(Request::PushContextHint(quiet)),
+            Response::HintAccepted
+        ));
+        let last = rt.shared.lock_state().last_logged_hint.clone().unwrap();
+        assert_eq!(last.source, "agent");
+        assert_eq!(last.budget_override, Some(NoiseBudget::Quiet));
+        assert!(last.expires_at.is_some());
     }
 
     #[test]
@@ -5713,7 +6488,14 @@ curve_speed_regs = [0x8A, 0x8B, 0x8C, 0x8D, 0x8E, 0x8F, 0x90]
         // policy curve), alongside the CPU one.
         let log = mock.write_log();
         let gpu_safe = cfg.effective_gpu_safe_fallback_curve();
-        for pair in gpu_safe.encode_for_gpu_fan(&b).unwrap() {
+        // Registers already holding their value (0 on the fresh mock) are
+        // verified without a write.
+        for pair in gpu_safe
+            .encode_for_gpu_fan(&b)
+            .unwrap()
+            .into_iter()
+            .filter(|&(_, v)| v != 0)
+        {
             assert!(log.contains(&pair), "GPU safe curve write {pair:?} missing");
         }
         assert!(log.iter().any(|&(r, _)| r == b.up_threshold_regs[0]));
