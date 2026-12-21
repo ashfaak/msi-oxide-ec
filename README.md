@@ -26,7 +26,7 @@ flowchart LR
     Tray["msi-ec-tray (egui + ContextHint)"]
     CmdPal["PowerToys CmdPal"]
   end
-  Pipe["Named Pipe \\\\.\\pipe\\msi-oxide-ec<br/>(v3 JSON, SDDL + Admin token gate)"]
+  Pipe["Named Pipe \\\\.\\pipe\\msi-oxide-ec (v3 JSON, SDDL + Admin token gate)"]
   subgraph LocalSystem["LocalSystem Service (Session 0)"]
     Daemon["msi-ec-daemon"]
     WMI["root\\WMI -> MSI_ACPI / PowrProf"]
@@ -58,8 +58,11 @@ Instead of maintaining five static curves, you set two boundary curves (`quiet_a
 - Timed overrides (`--for 30m`, `--until-idle`) that revert to automatic control on expiry
 - Bursty vs. sustained `HighPerformance` gating with a clean-window `T_idle` baseline
 - S0ix Modern Standby handover (hands the fan to EC `Auto` and pauses polling when the display turns off) and Bag Guard (caps power when closed, display-off, and on battery, without throttling docked clamshell mode)
+- Smooth predictive thermal shaping: a temperature EMA, slope and lid/charging offset step EPP, Turbo Boost, Max CPU % and fan slew *ahead* of heat, on AC and battery
+- Docked clamshell cooling floor and hardware-throttle recovery (max fans and Shift cap at once, Cooler Boost if the PROCHOT/DPTF clamp persists), with a zero-WMI thermal-zone fallback when the EC is unreachable
+- Live CPU clock and hardware-throttle telemetry (`cpu_freq_mhz`, `cpu_throttled`) in the CLI, tray and IPC
 
-See [`docs/auto-mode.md`](docs/auto-mode.md) and [`docs/ipc-protocol.md`](docs/ipc-protocol.md) for the full design.
+See the [Auto-Mode flowcharts](docs/auto-mode.md#flowcharts), [`docs/auto-mode.md`](docs/auto-mode.md) and [`docs/ipc-protocol.md`](docs/ipc-protocol.md) for the full design.
 
 ## Download and install
 

@@ -159,6 +159,26 @@ All OS power fields are additive (wire protocol v3 unchanged): they are omitted
 (not `null`) when unknown, and payloads from older daemons without them parse
 as `None`.
 
+**CPU clock & hardware-throttle fields (v0.1.3).** Live clock readouts from the
+Windows PDH `Processor Information` counters (`pdh.dll`, no WMI) plus the
+daemon's debounced throttle flag. All three are optional and backward
+compatible (wire protocol v3 unchanged):
+
+```json
+{ "...": "...", "cpu_freq_mhz": 1470, "cpu_perf_pct": 49.0, "cpu_throttled": true }
+```
+
+| Field           | Type   | Serde                                                        | Meaning |
+|-----------------|--------|--------------------------------------------------------------|---------|
+| `cpu_freq_mhz`  | `u32`  | `#[serde(default, skip_serializing_if = "Option::is_none")]` | Actual live CPU clock (MHz); omitted when the counter is unavailable |
+| `cpu_perf_pct`  | `f32`  | `#[serde(default, skip_serializing_if = "Option::is_none")]` | `% Processor Performance`: actual clock as % of the nominal base clock (may exceed `100` while turbo boosting); omitted when unknown |
+| `cpu_throttled` | `bool` | `#[serde(default, skip_serializing_if = "std::ops::Not::not")]` | `true` when the clock is severely throttled below what Windows asks for (lid-closed DPTF or EC BD PROCHOT), after 2 consecutive throttled samples; **omitted when `false`** |
+
+Payloads from older daemons without these keys parse as `None` / `false`.
+`cpu_util_pct` is unaffected: it stays `GetSystemTimes` busy time. See
+[`docs/auto-mode.md`](auto-mode.md#hardware-throttle-recovery) for the
+detection rule and the recovery cooling it drives.
+
 **`OsPowerHint`** (emitted by Auto-Mode, applied by the daemon) carries
 `epp_percent`, `boost_enabled`, `boost_mode` (`0..=6`) and the optional
 `max_cpu_pct` (`5..=100`, written to `PROCTHROTTLEMAX` and best-effort
@@ -482,9 +502,10 @@ applications, or Quiet Hours. It uses this type to advise the daemon. Hints are
 {"epp_percent":50,"boost_enabled":true,"boost_mode":2}
 ```
 
-When `os_power_hints_enabled = true` in `config.toml` (or during `BagGuard` /
-sustained emergency), the policy engine also steers the active Windows power
-plan via `PowrProf`: Energy Performance Preference (`0` = performance … `100` =
+When `os_power_hints_enabled = true` in `config.toml`, the policy engine also
+steers the active Windows power plan via `PowrProf` (with smooth thermal
+shaping tightening the per-budget baselines, and turbo forced off under Bag
+Guard, sustained emergency and hardware-throttle recovery): Energy Performance Preference (`0` = performance … `100` =
 efficiency) and processor boost (`boost_mode: Option<u8>` for `PERFBOOSTMODE`
 `0..=6`, which takes precedence over `boost_enabled`). All fields are optional.
 

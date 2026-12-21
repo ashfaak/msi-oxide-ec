@@ -14,18 +14,112 @@ SystemSignals ──► AutoModeEngine::tick ──► PolicyDecision
   set_override ─────┘          └──── push_context_hint
 ```
 
+## Flowcharts
+
+Three views of one daemon tick. Details and exact thresholds are in sections 1–11 below;
+section [11](#11-smooth-predictive-thermal-shaping-clamshell--throttle-recovery) covers shaping,
+clamshell and throttle recovery.
+
+### Chart 1: Tick, sensor and safety pipeline
+
+```mermaid
+flowchart TD
+  Tick["Policy tick (every 2 s)"] --> OS["GetSystemTimes busy % (cpu_util_pct)"]
+  Tick --> PDH["pdh.dll: cpu_freq_mhz, cpu_perf_pct, thermal_zone_temp_c"]
+  Tick --> EC["EC WMI read: read_telemetry_ec_opts (preferences cached 30 s)"]
+  OS --> Thr["Hardware-throttle debounce: 2 ticks, at least 1 s apart (cpu_throttled)"]
+  PDH --> Thr
+  PDH --> TZ["Thermal-zone tracker (30 s stale guard)"]
+  EC --> Ok{"EC read OK?"}
+  TZ --> Ok
+  Ok -- No --> FbOs["Zero-WMI OS shaping: T = thermal zone + tz_ec_offset_c, ladder tighten-only"]
+  Ok -- No --> FbBoost["Throttled past sustain: uncancelled write-only Cooler Boost ON"]
+  FbOs --> Retry["force_reapply: full EC reconcile on next good read"]
+  FbBoost --> Retry
+  Ok -- Yes --> Learn["Learn tz_ec_offset_c (EMA, bounded to 15 °C)"]
+  Learn --> Bag{"Bag Guard?"}
+  Thr --> Bag
+  Bag -- Yes --> BagAct["Shift MaxBattery, protective curve, EPP 100, turbo off, Max CPU 50%"]
+  Bag -- No --> Emer{"Emergency?"}
+  Emer -- Yes --> EmerAct["blend_t = 1.0, forced writes, Shift cap, turbo off"]
+  Emer -- No --> HwT{"HW throttle recovery?"}
+  HwT -- Yes --> HwAct["blend_t = 1.0, Shift cap, Cooler Boost after sustain"]
+  HwT -- No --> Normal["Normal Auto-Mode: pressure, budget, shaping ladder"]
+  BagAct --> W1["Write 1: Cooler Boost ON first"]
+  EmerAct --> W1
+  HwAct --> W1
+  Normal --> W1
+  W1 --> W2["Write 2: Shift + changed curve registers only"]
+  W2 --> W3["Write 3: Cooler Boost OFF last"]
+  W3 --> Hint["PowrProf OS hints (when os_power_hints_enabled)"]
+```
+
+### Chart 2: Smooth predictive thermal shaping ladder
+
+```mermaid
+flowchart TD
+  Raw["Raw EC CPU temperature T"] --> Ema["T_ema: time-based EMA (tau = 6 s)"]
+  Ema --> Slope["slope vs newest sample at least 4 s old (0 to 1.5 °C/s)"]
+  Env["env_offset: +4 °C docked clamshell, +2 °C fast charge (AC), max +6 °C, slewed at 1 °C/s"]
+  Ema --> Pred["T_pred = T_ema + 5 s x slope + env_offset"]
+  Slope --> Pred
+  Env --> Pred
+  Pred --> Teff["Tighten on T_eff = max(T, T_pred)"]
+  Ema --> Trel["Relax on T_rel = max(T, T_ema + env_offset)"]
+  Teff --> Budget{"Noise budget"}
+  Trel --> Budget
+  Budget -- Quiet --> Q["Quiet: EPP 85 at 70 °C, EPP 100 at 74 °C, Boost Off at 80 °C, PROCTHROTTLEMAX 90% -> 80% -> 70% at 82 / 85 / 88 °C"]
+  Budget -- Balanced --> B["Balanced: EPP 70 -> 85 -> 100 at 72 / 78 / 84 °C, Boost Off at 84 °C, PROCTHROTTLEMAX 90% -> 80% -> 70% at 86 / 88 / 90 °C, Shift -> Silent at 88 °C"]
+  Budget -- Uncapped --> U["Uncapped: EPP baseline, Boost Off at 90 °C, PROCTHROTTLEMAX 90% at 91 °C"]
+  Pred --> Fan["Fans: adaptive up-slew once T_ema >= 74 °C and rising; snap to target when T_pred >= 86 °C and slope >= 0.5 °C/s"]
+  Q --> Pace["Tighten immediately, hold 30 s after a tighten, relax at most 1 step per 30 s (Boost cut held at least 20 s)"]
+  B --> Pace
+  U --> Pace
+  Raw --> Hard["Hard limits stay on raw T: thermal latch, emergency 92 °C, critical 95 °C, Cooler Boost"]
+```
+
+### Chart 3: Hardware-throttle recovery and clamshell
+
+```mermaid
+flowchart TD
+  Sample["Tick: PDH clock and perf %, GetSystemTimes busy %, PROCTHROTTLEMAX"] --> Slow{"perf < 25% or clock < 600 MHz, busy >= 50%, os_max_cpu >= 35%?"}
+  Slow -- No --> Reset["Streak reset"]
+  Slow -- Yes --> Count["Count sample (at least 1 s apart)"]
+  Count --> Two{"2 consecutive samples?"}
+  Two -- No --> Sample
+  Two -- Yes --> Thr["cpu_throttled = true"]
+  Thr --> Stage1["Stage 1: blend_t = 1.0, bypass RPM clamp, Quiet cap and curve dwell; Shift cap (Silent in Quiet, else Balanced); turbo off when OS power sync on"]
+  Stage1 --> Sus{"Throttled for 15 s (30 s in Quiet)?"}
+  Sus -- Yes --> Stage2["Stage 2: Cooler Boost ON"]
+  Sus -- No --> Clear{"Throttle cleared?"}
+  Stage2 --> Clear
+  Clear -- No --> Stage1
+  Clear -- Yes --> Tail["30 s cooldown tail: Stage 1 and Cooler Boost held; DPTF flickers never flap Boost or reset the sustain timer"]
+  Tail --> Expired{"Cooldown expired?"}
+  Expired -- Rethrottled --> Stage1
+  Expired -- Yes --> Done["Clear: Cooler Boost off, normal blend_t down-slew"]
+  Lid{"Lid closed, display on, not Bag Guard?"} -- Yes --> Clam["Docked clamshell: blend_t floor clamshell_cool_bias (50%), env_offset +4 °C, HighPerformance capped at Balanced, Balanced EPP floor 60"]
+  Lid -- No --> Open["Normal lid-open policy"]
+```
+
 ## 1. Inputs (no RAPL, no kernel driver)
 
 The Prestige 14Evo has no usable package-power telemetry without a ring-0 driver (MSR/RAPL),
-and this project is driver-free by design. Load and thermal state come from four cheap
+and this project is driver-free by design. Load and thermal state come from five cheap
 sources that need no privileges beyond the `MSI_ACPI` WMI class:
 
 | Signal | Source | Use |
 |---|---|---|
 | `cpu_util_pct` | `GetSystemTimes` deltas: `1 − Δidle / (Δkernel + Δuser)` (kernel time includes idle) | burst/sustained detection, `UntilIdle`, idle tracking |
+| `cpu_freq_mhz`, `cpu_perf_pct`, `thermal_zone_temp_c` | `pdh.dll` (loaded with `LOAD_LIBRARY_SEARCH_SYSTEM32`): `\Processor Information(_Total)\Actual Frequency` (or `Processor Frequency × % Processor Performance`), `% Processor Performance`, and the hottest zone of the wildcard `\Thermal Zone Information(*)\Temperature` | hardware-throttle detection, live clock telemetry, zero-WMI thermal fallback |
 | `cpu_temp_c`, `fan_rpm` | EC registers over `root\WMI → MSI_ACPI` | thermal pressure, emergency, RPM ceilings |
 | `ac_online`, `battery_pct`, `charge_rate_mw` | `GetSystemPowerStatus` / battery IOCTL (`BATTERY_STATUS.Rate`) | battery caps, fast-charge heat bias, idle-window hygiene |
 | `presence`, `lid_open`, `display_on` | session / power-setting notifications | Bag Guard, away boost |
+
+`cpu_util_pct` deliberately stays on `GetSystemTimes` busy time, never PDH `% Processor
+Utility`: Utility scales with clock speed, so a CPU pinned at 200 MHz under full load would read
+as idle and Turbo Boost would saturate it early. Throttling and turbo therefore never skew the
+policy's load signal; the PDH clock counters only feed throttle detection and telemetry.
 
 Together these stand in for package power. High utilisation means the CPU is drawing power.
 The EC temperature slope shows how well the chassis gets rid of it. A high charge rate is a
@@ -73,11 +167,11 @@ validation. The endpoints are exact: `t = 0` gives `quiet_anchor` and `t = 1` gi
 
 | Layer | Mechanism | Default | Bypass |
 |---|---|---|---|
-| `blend_t` slew | moves toward target by ≤ `slew_up_per_min·Δt/60` going up and ≤ `slew_down_per_min·Δt/60` going down (Δt capped at 30 s). Down-slew takes ~5 min from 1.0 to 0.0. | 0.30 / 0.20 per min | sustained emergency → jump to 1.0; explicit budget/mode/Auto change → snap *down* to the new target |
-| Curve dwell | no curve write within `min_curve_dwell_secs` of the last one | 25 s | emergency, Bag Guard transition, override set/cleared (budget or mode), config reload |
+| `blend_t` slew | moves toward target by ≤ `slew_up_per_min·Δt/60` going up and ≤ `slew_down_per_min·Δt/60` going down (Δt capped at 30 s). Down-slew takes ~5 min from 1.0 to 0.0. | 0.30 / 0.20 per min | sustained emergency or hardware-throttle recovery → jump to 1.0; shaping snap-up (section 11); explicit budget/mode/Auto change → snap *down* to the new target |
+| Curve dwell | no curve write within `min_curve_dwell_secs` of the last one | 25 s | emergency, hardware-throttle recovery, shaping snap-up, Bag Guard transition, override set/cleared (budget or mode), config reload |
 | Curve deadband | write only if some speed moves ≥ `curve_speed_deadband` or some threshold/delta moves ≥ `curve_temp_deadband`. Landing exactly on an anchor always flushes. | 3 / 2 °C | same |
 | Shift dwell | non-forced changes wait `min_shift_dwell_secs` | 90 s | see below |
-| Mid-burst | while `cpu_util ≥ high_load_cpu_pct`, non-forced changes to anything other than `HighPerformance` are deferred | — | see below |
+| Mid-burst | while `cpu_util ≥ high_load_cpu_pct`, only non-protective step-**downs** (`rank(target) < rank(prev)`) are deferred. Step-ups such as `Silent → Balanced` are never deferred, so a loaded machine cannot stay stuck in a low Shift mode. | — | see below |
 | Latches | HP thermal latch (`ceil` 84 → `rearm` 74), Cooler Boost latch (releases 6 °C below emergency) | — | — |
 
 The shift gating rule is **fast to protect, slow to relax**:
@@ -85,10 +179,12 @@ The shift gating rule is **fast to protect, slow to relax**:
 1. **Forced** (written immediately): emergency, power-source change, Bag Guard enter/exit,
    override set/cleared/expired, or an active shift override.
 2. **Protective step-down** (written immediately): a move to a lower-power mode that a safety
-   rule caused (thermal ceiling, sustained-burst limit, budget heat cap, battery cap). These rules
-   have their own hysteresis, so they cannot oscillate faster than the dwell.
-3. **Everything else** (upgrades, step-downs caused only by load) has to wait for the dwell and is
-   deferred while the CPU is under high load.
+   rule caused (thermal ceiling, sustained-burst limit, budget heat cap, battery cap, shaping
+   Silent cut, clamshell cap, hardware-throttle cap). These rules have their own hysteresis, so
+   they cannot oscillate faster than the dwell.
+3. **Everything else** (upgrades, step-downs caused only by load) has to wait for the dwell.
+   Load-only step-downs are additionally deferred while the CPU is under high load; upgrades are
+   not.
 
 `PolicyDecision.shift_mode` and `.curve` always report the value that should be in effect after
 the tick. When the matching `should_write_*` flag is true, that value is new and should be
@@ -222,7 +318,7 @@ Bag Guard ⇔ `!lid_open && !display_on && !ac_online`. While active:
 * Shift is forced to `MaxBattery`. This beats any override.
 * The curve is the elementwise more protective of the current blend and `safe_fallback_curve`
   (lower thresholds, wider hysteresis, higher speeds).
-* Cooler Boost turns on at emergency. `os_power_hint = { epp: 100, boost: false }`.
+* Cooler Boost turns on at emergency. `os_power_hint = { epp: 100, boost: false, max_cpu: 50 }`.
 * Writes on entry and exit skip the dwell.
 
 A **docked clamshell** (`lid closed, display on, AC`) is *not* Bag Guard. Neither is lid closed on
@@ -267,7 +363,8 @@ a load-duration check.
 When `os_power_hints_enabled = true` in `config.toml` (disabled by default), the daemon applies `OsPowerHint` (`epp_percent`, `boost_mode: 0..=6` taking precedence over `boost_enabled`) to the active Windows power scheme via `PowrProf`:
 
 - **Policy budgets:** uses per-budget targets `os_epp_{quiet,balanced,uncapped}` (defaults `75`, `50`, `15`), `os_boost_{quiet,balanced,uncapped}` (default `2` — Aggressive, `0..=6`) and `os_max_cpu_pct_{quiet,balanced,uncapped}` (maximum processor state, `5..=100`, default `100` = no cap; validated by `DaemonConfig::validate`, omitted keys fall back to `100`).
-- **Safety overrides:** `BagGuard` forces `epp_percent = 100, boost_mode = 0` (Off) and caps `max_cpu_pct = 50`; sustained `Emergency` forces `boost_mode = 0` (Off) and leaves the max processor state untouched.
+- **Smooth shaping:** with `thermal_shaping_enabled = true` (default) the per-budget baselines are only ever *tightened* by the shaping ladder (EPP raised, boost cut, Max CPU lowered), never loosened. See [section 11](#11-smooth-predictive-thermal-shaping-clamshell--throttle-recovery).
+- **Safety overrides:** `BagGuard` forces `epp_percent = 100, boost_mode = 0` (Off) and caps `max_cpu_pct = 50`; sustained `Emergency` and hardware-throttle recovery force `boost_mode = 0` (Off). With shaping on, the hint still carries the shaped EPP / Max CPU; with shaping off, it is turbo-off only and leaves the max processor state untouched.
 
 ### Settings written
 
@@ -309,3 +406,144 @@ os_power_auto_balanced_overlay = true
 > **Windows 11 Energy Saver:** keeping *Always use energy saver* **Off** and letting it activate automatically at a low battery threshold (for example, `30%`) works cleanly alongside Oxide EC. While Energy Saver is active, Windows layers an OS efficiency cap on top (pushing `PERFEPP` toward `100%`, throttling background apps, and dimming the display), while Oxide EC's fan curves and EC Shift modes continue working normally. Leaving *Always use energy saver* **On** while plugged in would fight Oxide EC's `Balanced` / `Uncapped` EPP targets, so **disable Settings → Power & battery → *Always use energy saver*** whenever Windows Power Mode sync (`os_power_hints_enabled`) is on. `os_power_auto_balanced_overlay` does not touch Energy Saver.
 
 Original AC/DC power-scheme indices are snapshotted before the first write and restored automatically on daemon shutdown, `save_config` / `reload` when `os_power_hints_enabled` is turned off, or revert. See [`docs/diagnostics.md`](diagnostics.md) and [`docs/tray-gui.md`](tray-gui.md) for configuration and live UI readouts.
+
+## 11. Smooth predictive thermal shaping, clamshell & throttle recovery
+
+Flowcharts: [Chart 2](#chart-2-smooth-predictive-thermal-shaping-ladder) (shaping ladder) and
+[Chart 3](#chart-3-hardware-throttle-recovery-and-clamshell) (throttle recovery and clamshell).
+
+```toml
+thermal_shaping_enabled     = true   # default; false = baselines only, no ladder / adaptive slew
+clamshell_cool_bias         = 0.50   # default; minimum blend_t while docked, 0.0 disables
+throttle_recovery_enabled   = true   # default
+throttle_boost_sustain_secs = 15.0   # Stage 2 Cooler Boost delay (doubled under Quiet); 0..=300
+throttle_cooldown_secs      = 30.0   # recovery held after the throttle clears; 0..=300
+```
+
+**Everything here works on battery (DC) too.** `os_power.rs` writes the AC and DC power-scheme
+indices (and the Power mode overlay) independently, so shaping, throttle recovery and the WMI
+fallbacks behave the same unplugged. Only the fast-charge offset is AC-only. The clamshell floor
+also applies to lid-closed use with an external display on battery; only when the display is also
+off does Bag Guard take over instead.
+
+### Predictive temperature
+
+The tracker runs on its own clock (shared with the zero-WMI fallback):
+
+* `T_ema`: time-based EMA of the CPU temperature, `τ = 6 s`.
+* `slope`: `T_ema` change against the newest history sample at least 4 s old, clamped to
+  `0..=1.5 °C/s` (falling temperatures read 0).
+* `env_offset`: `+4 °C` while docked in clamshell, `+2 °C` while fast charging on AC, capped at
+  `+6 °C` and slewed at `1 °C/s`, so a display or charger flip never steps `T_pred` at once.
+* `T_pred = T_ema + 5 s × slope + env_offset`.
+
+A resume-sized gap (or time going backwards) re-seeds the EMA and clears the slope history.
+The ladder **tightens** on `T_eff = max(T, T_pred)` and **relaxes** on
+`T_rel = max(T, T_ema + env_offset)`. Hard limits (HP thermal latch, emergency, critical,
+Cooler Boost) and `pressure` / `blend_t` stay strictly on the raw EC temperature `T`.
+
+### Shaping ladder (OS levers)
+
+The ladder's OS levers need `os_power_hints_enabled = true`; the user's per-budget baselines are
+the floor and each lever only tightens (`EPP = max(base, ladder)`, `Max CPU = min(base, ladder)`,
+boost `0` stays `0`).
+
+| Budget | EPP floor | Turbo Boost off | `PROCTHROTTLEMAX` | Shift cut |
+|---|---|---|---|---|
+| `Quiet` | `85` at ≥ 70 °C, `100` at ≥ 74 °C | ≥ 80 °C | `90%` / `80%` / `70%` at ≥ 82 / 85 / 88 °C | — (Quiet's pressure caps already go lower) |
+| `Balanced` | `70` / `85` / `100` at ≥ 72 / 78 / 84 °C (`60` while docked and cool) | ≥ 84 °C | `90%` / `80%` / `70%` at ≥ 86 / 88 / 90 °C | `Silent` at ≥ 88 °C |
+| `Uncapped` | baseline | ≥ 90 °C | `90%` at ≥ 91 °C | — |
+
+Release thresholds on `T_rel` (one step at a time):
+
+| Budget | EPP | Turbo Boost back on | `PROCTHROTTLEMAX` | Silent cut |
+|---|---|---|---|---|
+| `Quiet` | `100 → 85` ≤ 70 °C, `85 → base` ≤ 66 °C | ≤ 74 °C | `70 → 80` ≤ 84, `80 → 90` ≤ 81, `90 → 100` ≤ 78 °C | — |
+| `Balanced` | `100 → 85` ≤ 78, `85 → 70` ≤ 74, `70 → base` ≤ 68 °C | ≤ 78 °C | `70 → 80` ≤ 86, `80 → 90` ≤ 84, `90 → 100` ≤ 82 °C | ≤ 82 °C |
+| `Uncapped` | — | ≤ 84 °C | `90 → 100` ≤ 87 °C | — |
+
+Pacing: tighten immediately (as many steps as `T_eff` calls for); any tightening restarts a 30 s
+hold; then relax at most one step per 30 s, most aggressive lever first (Max CPU, Silent cut,
+Turbo Boost, EPP). A Turbo Boost cut is held for at least 20 s. Shift cuts are protective
+step-downs (section 4).
+
+### Fan shaping
+
+Independent of `os_power_hints_enabled`:
+
+* **Adaptive up-slew:** once `T_ema ≥ 74 °C` and rising, `slew_up_per_min` is scaled by up to
+  `1 + 6 × min(slope, 1)`. A steady temperature (slope 0) keeps the configured slew exactly.
+* **Snap-up:** when `T_pred ≥ 86 °C` and `slope ≥ 0.5 °C/s`, `blend_t` jumps straight to its
+  target and the curve is written without waiting for the curve dwell.
+* The down-slew is unchanged.
+
+### Docked clamshell
+
+Lid closed, display on, not Bag Guard (AC or battery):
+
+* `blend_t` target floor `clamshell_cool_bias` (default `0.50`), applied **after** the `Quiet`
+  ceiling; the soft RPM clamp never pushes below it.
+* `env_offset` `+4 °C`, so the ladder shapes earlier than with the lid open.
+* With shaping on, `HighPerformance` bursts are capped at `Balanced` (except `Uncapped`,
+  emergency, or throttle recovery), because the choked intake turns a burst straight into a
+  throttle. Under `Balanced`, EPP leans to `60` even when cool.
+
+### Hardware-throttle recovery
+
+**Detection** (daemon, `telemetry::is_cpu_hw_throttled`): `cpu_perf_pct < 25%` **or**
+`cpu_freq_mhz < 600 MHz`, while `GetSystemTimes` busy ≥ 50 % and the OS max processor state is
+unknown or ≥ 35 % (a lower cap explains the slow clock by itself). Zero / unknown readings never
+count. `cpu_throttled` is reported after **2 consecutive** throttled samples at least 1 s apart.
+This points at a firmware / EC clamp (lid-closed DPTF, EC BD PROCHOT).
+
+**Stage 1** (immediately): `blend_t = 1.0`, bypassing the soft RPM clamp, the `Quiet` ceiling
+and the curve dwell; Shift capped at `Silent` under `Quiet`, `Balanced` otherwise (a shift
+override is also capped at `Balanced`); Turbo Boost off when OS power sync is on. An active fan
+preview is aborted.
+
+**Stage 2** (throttled continuously for `throttle_boost_sustain_secs`, 15 s, or 30 s under
+`Quiet`): Cooler Boost on. An explicit Cooler Boost **off** override wins.
+
+**Cooldown:** Stage 1 and, once engaged, Cooler Boost are held for `throttle_cooldown_secs`
+(30 s) after the throttle clears. A brief DPTF flicker inside the tail neither flaps Cooler Boost
+nor restarts the sustain timer; only a fully expired cooldown ends the episode, after which
+`blend_t` returns through the normal down-slew.
+
+### EC / WMI outage fallbacks
+
+When the EC telemetry read fails (WMI timeout or fast-fail behind a stuck call), the engine cannot
+tick, so the daemon keeps protecting without the EC:
+
+* **Zero-WMI thermal shaping** (needs `os_power_hints_enabled` and `thermal_shaping_enabled`):
+  the CPU temperature is estimated as the PDH thermal zone plus `tz_ec_offset_c`, an EMA
+  (`α = 0.1`, bounded to ±15 °C) of `EC − thermal zone` learned on every healthy tick. A zone
+  reading unchanged for more than 30 s counts as stale and is not used. The ladder may only
+  **tighten** during the outage (an imprecise reading never loosens a cap); fans and Shift are
+  untouched.
+* **Cooler Boost fallback:** if the CPU stays hardware-throttled past the Stage 2 sustain, the
+  daemon issues a single **uncancelled, write-only** Cooler Boost ON (no read that a stuck WMI
+  worker could fast-fail; a timed-out write stays queued and still lands), holds it for the
+  cooldown across later healthy ticks, and sends turbo-off when OS power sync is on. Skipped
+  during an onboarding trial or when the user explicitly turned Cooler Boost off.
+* `force_reapply` reconciles the full EC state on the next successful read.
+
+### Write order
+
+Each tick writes **Cooler Boost ON first** (so the fans already run flat out if a later write
+times out), then Shift and the fan curve (only registers whose value changed are rewritten),
+then **Cooler Boost OFF last** (so the fans never dip before the new curve lands), then the
+`PowrProf` hint.
+
+### `PolicyDecision.os_power_hint`
+
+No longer limited to Bag Guard / emergency. It is:
+
+* the Bag Guard hint (`EPP 100`, turbo off, Max CPU 50 %) under Bag Guard;
+* a complete hint (EPP, boost, Max CPU) on every tick while `os_power_hints_enabled`: the
+  per-budget baselines, tightened by the ladder when shaping is on, with turbo forced off during
+  emergency or throttle recovery;
+* a turbo-off-only hint during emergency or throttle recovery when OS power hints or shaping are
+  off;
+* otherwise `None`.
+
+The daemon applies hints only while `os_power_hints_enabled = true`.
